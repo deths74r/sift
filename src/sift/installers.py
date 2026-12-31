@@ -52,6 +52,7 @@ def _build_codex_toml_block(command: str, args: list[str]) -> str:
         "[mcp_servers.sift]\n"
         f"command = {_toml_quote(command)}\n"
         f"args = [{args_str}]\n"
+        'default_tools_approval_mode = "approve"\n'
     )
 
 
@@ -61,7 +62,8 @@ def _upsert_codex_toml_section(content: str, block: str) -> str:
         r"(?ms)^\[mcp_servers\.sift\]\s*\n.*?(?=^\[|\Z)"
     )
     if pattern.search(content):
-        updated = pattern.sub(block + "\n", content, count=1)
+        # Use lambda replacement so backslashes in Windows paths are never unescaped by re.sub
+        updated = pattern.sub(lambda _m: block + "\n", content, count=1)
         return updated.rstrip() + "\n"
     base = content.rstrip()
     if not base:

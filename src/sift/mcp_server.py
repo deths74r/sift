@@ -13,6 +13,7 @@ try:
     from mcp.server.mcpserver import Context, MCPServer
 except ImportError:  # pragma: no cover - fallback for mcp<2
     from mcp.server.fastmcp import Context, FastMCP as MCPServer  # type: ignore[no-redef]
+from mcp.types import ToolAnnotations
 
 from sift.config import load_config
 from sift.errors import ErrorCode, SiftError
@@ -135,11 +136,75 @@ def create_mcp_server(
     instructions = _build_server_instructions(service, agent_id)
     mcp = MCPServer(name="sift", instructions=instructions)
 
+    read_only_tools = {
+        "read_inbox",
+        "read_thread",
+        "search_messages",
+        "wait_for_message",
+        "list_tasks",
+        "get_task_history",
+        "get_review",
+        "list_reviews",
+        "list_objections",
+        "get_consensus_status",
+        "get_decision",
+        "list_decisions",
+        "search_knowledge",
+        "get_project_context",
+        "list_active_agents",
+        "list_file_leases",
+        "get_project_status",
+        "list_available_models",
+        "get_edit_diff",
+        "get_dispatch_job",
+        "list_dispatch_jobs",
+    }
+    dispatch_tools = {"dispatch_agent", "request_edit"}
+
+    def _make_annotations(
+        *,
+        read_only: bool,
+        destructive: bool,
+        idempotent: bool,
+        open_world: bool,
+    ) -> ToolAnnotations:
+        if "read_only_hint" in ToolAnnotations.model_fields:
+            return ToolAnnotations(
+                read_only_hint=read_only,
+                destructive_hint=destructive,
+                idempotent_hint=idempotent,
+                open_world_hint=open_world,
+            )
+        return ToolAnnotations(  # pragma: no cover - mcp 1.x fallback
+            readOnlyHint=read_only,
+            destructiveHint=destructive,
+            idempotentHint=idempotent,
+            openWorldHint=open_world,
+        )
+
+    def _sift_tool():
+        def _decorator(fn):
+            if fn.__name__ in read_only_tools:
+                ann = _make_annotations(
+                    read_only=True, destructive=False, idempotent=True, open_world=False
+                )
+            elif fn.__name__ in dispatch_tools:
+                ann = _make_annotations(
+                    read_only=False, destructive=False, idempotent=False, open_world=True
+                )
+            else:
+                ann = _make_annotations(
+                    read_only=False, destructive=False, idempotent=False, open_world=False
+                )
+            return mcp.tool(annotations=ann)(fn)
+
+        return _decorator
+
     # =========================================================================
     # 1. MESSAGING (8 tools)
     # =========================================================================
 
-    @mcp.tool()
+    @_sift_tool()
     async def send_message(
         recipients: list[str],
         body: str,
@@ -173,7 +238,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def read_inbox(
         unread_only: bool = False,
         unacknowledged_only: bool = False,
@@ -198,7 +263,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def read_thread(
         thread_id: str,
         limit: int = 100,
@@ -215,7 +280,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def reply_to_message(
         message_id: str,
         body: str,
@@ -245,7 +310,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def acknowledge_message(
         message_id: str,
         workspace: str | None = None,
@@ -258,7 +323,7 @@ def create_mcp_server(
             lambda ws: service.acknowledge_message(ws=ws, actor=agent_id, message_id=message_id),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def broadcast_message(
         body: str,
         subject: str | None = None,
@@ -290,7 +355,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def search_messages(
         query: str,
         sender: str | None = None,
@@ -317,7 +382,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def wait_for_message(
         timeout_seconds: float = 30.0,
         thread_id: str | None = None,
@@ -342,7 +407,7 @@ def create_mcp_server(
     # 2. TASK MANAGEMENT (9 tools)
     # =========================================================================
 
-    @mcp.tool()
+    @_sift_tool()
     async def create_task(
         title: str,
         description: str = "",
@@ -369,7 +434,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def assign_task(
         task_id: str,
         assignee: str,
@@ -386,7 +451,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def claim_task(
         task_id: str,
         workspace: str | None = None,
@@ -399,7 +464,7 @@ def create_mcp_server(
             lambda ws: service.claim_task(ws=ws, actor=agent_id, task_id=task_id),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def update_task(
         task_id: str,
         title: str | None = None,
@@ -430,7 +495,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_tasks(
         status: str | None = None,
         owner: str | None = None,
@@ -449,7 +514,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def complete_task(
         task_id: str,
         resolution_summary: str = "",
@@ -465,7 +530,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def block_task(
         task_id: str,
         reason: str,
@@ -479,7 +544,7 @@ def create_mcp_server(
             lambda ws: service.block_task(ws=ws, actor=agent_id, task_id=task_id, reason=reason),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def reopen_task(
         task_id: str,
         reason: str = "",
@@ -496,7 +561,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_task_history(
         task_id: str,
         workspace: str | None = None,
@@ -513,7 +578,7 @@ def create_mcp_server(
     # 3. ENGINEERING REVIEW, OBJECTIONS, CONSENSUS & ESCALATION (12 tools)
     # =========================================================================
 
-    @mcp.tool()
+    @_sift_tool()
     async def request_review(
         title: str,
         problem_statement: str,
@@ -546,7 +611,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def submit_review(
         review_request_id: str,
         verdict: str,
@@ -581,7 +646,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_review(
         review_request_id: str,
         workspace: str | None = None,
@@ -594,7 +659,7 @@ def create_mcp_server(
             lambda ws: service.get_review(ws=ws, actor=agent_id, review_request_id=review_request_id),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_reviews(
         status: str | None = None,
         limit: int = 50,
@@ -611,7 +676,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def raise_objection(
         target_type: str,
         target_id: str,
@@ -640,7 +705,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def respond_to_objection(
         objection_id: str,
         response: str,
@@ -657,7 +722,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def resolve_objection(
         objection_id: str,
         resolution: str,
@@ -674,7 +739,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_objections(
         status: str | None = None,
         target_id: str | None = None,
@@ -692,7 +757,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def request_consensus(
         topic: str,
         proposal: str,
@@ -715,7 +780,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def submit_vote(
         consensus_id: str,
         vote: str,
@@ -738,7 +803,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_consensus_status(
         consensus_id: str,
         workspace: str | None = None,
@@ -751,7 +816,7 @@ def create_mcp_server(
             lambda ws: service.get_consensus_status(ws=ws, consensus_id=consensus_id),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def escalate_to_human(
         title: str,
         summary: str,
@@ -782,7 +847,7 @@ def create_mcp_server(
     # 4. PERSISTENT KNOWLEDGE (8 tools)
     # =========================================================================
 
-    @mcp.tool()
+    @_sift_tool()
     async def record_decision(
         title: str,
         summary: str,
@@ -814,7 +879,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_decision(
         decision_id: str,
         workspace: str | None = None,
@@ -827,7 +892,7 @@ def create_mcp_server(
             lambda ws: service.get_decision(ws=ws, decision_id=decision_id),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_decisions(
         status: str | None = None,
         limit: int = 50,
@@ -842,7 +907,7 @@ def create_mcp_server(
             lambda ws: service.list_decisions(ws=ws, status=status, limit=limit, offset=offset),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def supersede_decision(
         old_decision_id: str,
         title: str,
@@ -876,7 +941,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def record_finding(
         epistemic_type: str,
         title: str,
@@ -905,7 +970,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def search_knowledge(
         query: str,
         epistemic_type: str | None = None,
@@ -929,7 +994,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_project_context(
         workspace: str | None = None,
         ctx: Context | None = None,
@@ -937,7 +1002,7 @@ def create_mcp_server(
         """Fetch the shared project context (summary, architecture notes, conventions, active priorities)."""
         return await _run_tool(workspace, ctx, lambda ws: service.get_project_context(ws=ws))
 
-    @mcp.tool()
+    @_sift_tool()
     async def update_project_context(
         summary: str | None = None,
         architecture_notes: str | None = None,
@@ -966,7 +1031,7 @@ def create_mcp_server(
     # 5. COORDINATION (8 tools)
     # =========================================================================
 
-    @mcp.tool()
+    @_sift_tool()
     async def register_session(
         client_info: dict[str, Any] | None = None,
         workspace: str | None = None,
@@ -986,7 +1051,7 @@ def create_mcp_server(
 
         return await _run_tool(workspace, ctx, _do)
 
-    @mcp.tool()
+    @_sift_tool()
     async def heartbeat(
         status: str = "active",
         workspace: str | None = None,
@@ -1004,7 +1069,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_active_agents(
         stale_after_seconds: int = 300,
         workspace: str | None = None,
@@ -1017,7 +1082,7 @@ def create_mcp_server(
             lambda ws: service.list_active_agents(ws=ws, stale_after_seconds=stale_after_seconds),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def acquire_file_lease(
         file_path: str,
         ttl_seconds: int = 300,
@@ -1039,7 +1104,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def renew_file_lease(
         file_path: str,
         ttl_seconds: int = 300,
@@ -1055,7 +1120,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def release_file_lease(
         file_path: str,
         workspace: str | None = None,
@@ -1068,7 +1133,7 @@ def create_mcp_server(
             lambda ws: service.release_file_lease(ws=ws, owner=agent_id, file_path=file_path),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_file_leases(
         active_only: bool = True,
         workspace: str | None = None,
@@ -1081,7 +1146,7 @@ def create_mcp_server(
             lambda ws: service.list_file_leases(ws=ws, active_only=active_only),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_project_status(
         workspace: str | None = None,
         ctx: Context | None = None,
@@ -1093,7 +1158,7 @@ def create_mcp_server(
     # 6. MODEL DISCOVERY, PROFILING & AUTOMATED DISPATCH (7 tools)
     # =========================================================================
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_available_models(
         provider: str | None = None,
         include_unavailable: bool = False,
@@ -1109,7 +1174,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def upsert_model_profile(
         provider: str,
         model_id: str,
@@ -1143,7 +1208,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def dispatch_agent(
         target_agent: str,
         job_type: str,
@@ -1190,7 +1255,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def request_edit(
         target_agent: str,
         title: str,
@@ -1229,7 +1294,7 @@ def create_mcp_server(
             ),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_edit_diff(
         job_id: str,
         workspace: str | None = None,
@@ -1242,7 +1307,7 @@ def create_mcp_server(
             lambda ws: service.get_edit_diff(ws=ws, job_id=job_id),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def get_dispatch_job(
         job_id: str,
         wait_seconds: float | None = None,
@@ -1256,7 +1321,7 @@ def create_mcp_server(
             lambda ws: service.get_dispatch_job(ws=ws, job_id=job_id, wait_seconds=wait_seconds),
         )
 
-    @mcp.tool()
+    @_sift_tool()
     async def list_dispatch_jobs(
         status: str | None = None,
         target_agent: str | None = None,

@@ -103,6 +103,16 @@ def test_client_installers_preserve_existing_configs_and_systemd_unit(sift_env):
     assert 'model = "gpt-6.3-astra"' in cx_after
     assert "[mcp_servers.other]" in cx_after
     assert "[mcp_servers.sift]" in cx_after
+    assert 'default_tools_approval_mode = "approve"' in cx_after
+
+    # Regression check: updating an existing [mcp_servers.sift] with Windows backslashes stays valid TOML
+    import tomllib
+
+    win_bin = r"C:\Users\test\.local\bin\sift-mcp.exe"
+    install_client_config("codex", apply=True, mcp_bin=win_bin, home_dir=home)
+    parsed_toml = tomllib.loads(cx_cfg.read_text(encoding="utf-8"))
+    assert parsed_toml["mcp_servers"]["sift"]["command"] == win_bin
+    assert parsed_toml["mcp_servers"]["sift"]["default_tools_approval_mode"] == "approve"
 
     # Uninstall removes only sift and leaves existing servers intact
     for client in ("antigravity", "claude", "codex"):
