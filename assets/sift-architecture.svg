@@ -1,0 +1,278 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 840" width="1200" height="840" role="img" aria-label="Sift Architecture Flowchart">
+  <defs>
+    <!-- Subtle CRT scanlines -->
+    <pattern id="scanlines" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="4" height="2" fill="#00FF66" fill-opacity="0.025" />
+    </pattern>
+
+    <!-- Faint cybernetic dot-matrix grid -->
+    <pattern id="dotgrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="#00FF66" fill-opacity="0.11" />
+    </pattern>
+
+    <!-- Phosphor green glow -->
+    <filter id="glow-green" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3.2" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <!-- Subtle glow for hero core box -->
+    <filter id="glow-strong" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <!-- Amber glow for human authority node -->
+    <filter id="glow-amber" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3.2" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+
+    <!-- Card background gradients -->
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#050D08" />
+      <stop offset="50%" stop-color="#030805" />
+      <stop offset="100%" stop-color="#050B07" />
+    </linearGradient>
+
+    <linearGradient id="card-green" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#091D11" />
+      <stop offset="100%" stop-color="#05110A" />
+    </linearGradient>
+
+    <linearGradient id="card-core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0C2A18" />
+      <stop offset="100%" stop-color="#06170D" />
+    </linearGradient>
+
+    <linearGradient id="card-amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E1405" />
+      <stop offset="100%" stop-color="#100A03" />
+    </linearGradient>
+
+    <!-- Arrow markers -->
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#00FF66" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#FFB000" />
+    </marker>
+
+    <style>
+      .mono { font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'Courier New', monospace; }
+      .title { font-size: 16px; font-weight: 700; fill: #B8FFD6; letter-spacing: 0.4px; }
+      .title-hero { font-size: 20px; font-weight: 700; fill: #D4FFE6; letter-spacing: 1px; }
+      .title-amber { font-size: 17px; font-weight: 700; fill: #FFE2A3; letter-spacing: 0.6px; }
+      .sub { font-size: 12.5px; fill: #5CE692; opacity: 0.92; }
+      .sub-dim { font-size: 11.5px; fill: #3EBA70; opacity: 0.85; }
+      .sub-amber { font-size: 12.5px; fill: #FFB000; opacity: 0.92; }
+      .tag { font-size: 10px; font-weight: 700; fill: #00FF66; letter-spacing: 1.4px; }
+      .tag-amber { font-size: 10px; font-weight: 700; fill: #FFB000; letter-spacing: 1.4px; }
+      .pill-text { font-size: 11px; font-weight: 700; fill: #00FF66; letter-spacing: 0.8px; }
+      .hud { font-size: 11px; fill: #00FF66; opacity: 0.65; letter-spacing: 1.8px; }
+    </style>
+  </defs>
+
+  <!-- Outer CRT Canvas -->
+  <rect x="0" y="0" width="1200" height="840" rx="14" fill="url(#bg-grad)" />
+  <rect x="0" y="0" width="1200" height="840" rx="14" fill="url(#dotgrid)" />
+  <rect x="0" y="0" width="1200" height="840" rx="14" fill="url(#scanlines)" />
+
+  <!-- Outer technical HUD border & corner calipers -->
+  <rect x="16" y="16" width="1168" height="808" rx="8" fill="none" stroke="#00FF66" stroke-opacity="0.22" stroke-width="1" />
+  <g stroke="#00FF66" stroke-width="2" fill="none" opacity="0.75">
+    <path d="M 16 44 L 16 16 L 44 16" />
+    <path d="M 1156 16 L 1184 16 L 1184 44" />
+    <path d="M 16 796 L 16 824 L 44 824" />
+    <path d="M 1156 824 L 1184 824 L 1184 796" />
+  </g>
+
+  <!-- Top HUD telemetry bar -->
+  <text x="42" y="45" class="mono hud">SIFT // SYS.03 ARCHITECTURE TOPOLOGY</text>
+  <text x="1158" y="45" text-anchor="end" class="mono hud">LOCAL-FIRST · ZERO TELEMETRY · WAL SQLITE</text>
+  <line x1="40" y1="58" x2="1160" y2="58" stroke="#00FF66" stroke-opacity="0.22" stroke-width="1" />
+
+  <!-- ===================================================================== -->
+  <!-- ROW 1: AI CODING CLIENTS                                              -->
+  <!-- ===================================================================== -->
+  <text x="42" y="84" class="mono tag" opacity="0.75">01 // AI CODING CLIENTS</text>
+
+  <!-- Client 1: Antigravity App -->
+  <g transform="translate(70, 96)">
+    <rect width="300" height="84" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-width="1.5" filter="url(#glow-green)" />
+    <rect x="12" y="10" width="84" height="16" rx="2" fill="#00FF66" fill-opacity="0.12" stroke="#00FF66" stroke-opacity="0.45" stroke-width="0.8" />
+    <text x="54" y="21.5" text-anchor="middle" class="mono tag">CLIENT 01</text>
+    <circle cx="282" cy="18" r="3.5" fill="#00FF66" />
+    <text x="150" y="49" text-anchor="middle" class="mono title">Antigravity App</text>
+    <text x="150" y="69" text-anchor="middle" class="mono sub">(multi-workspace · roots/list)</text>
+  </g>
+
+  <!-- Client 2: Claude Code CLI -->
+  <g transform="translate(450, 96)">
+    <rect width="300" height="84" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-width="1.5" filter="url(#glow-green)" />
+    <rect x="12" y="10" width="84" height="16" rx="2" fill="#00FF66" fill-opacity="0.12" stroke="#00FF66" stroke-opacity="0.45" stroke-width="0.8" />
+    <text x="54" y="21.5" text-anchor="middle" class="mono tag">CLIENT 02</text>
+    <circle cx="282" cy="18" r="3.5" fill="#00FF66" />
+    <text x="150" y="49" text-anchor="middle" class="mono title">Claude Code CLI</text>
+    <text x="150" y="69" text-anchor="middle" class="mono sub">(pinned workspace)</text>
+  </g>
+
+  <!-- Client 3: OpenAI Codex CLI -->
+  <g transform="translate(830, 96)">
+    <rect width="300" height="84" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-width="1.5" filter="url(#glow-green)" />
+    <rect x="12" y="10" width="84" height="16" rx="2" fill="#00FF66" fill-opacity="0.12" stroke="#00FF66" stroke-opacity="0.45" stroke-width="0.8" />
+    <text x="54" y="21.5" text-anchor="middle" class="mono tag">CLIENT 03</text>
+    <circle cx="282" cy="18" r="3.5" fill="#00FF66" />
+    <text x="150" y="49" text-anchor="middle" class="mono title">OpenAI Codex CLI</text>
+    <text x="150" y="69" text-anchor="middle" class="mono sub">(pinned workspace)</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CONNECTORS: ROW 1 -> ROW 2 (stdio)                                    -->
+  <!-- ===================================================================== -->
+  <g stroke="#00FF66" stroke-width="1.8" fill="none">
+    <line x1="220" y1="180" x2="220" y2="238" marker-end="url(#arrow-green)" />
+    <line x1="600" y1="180" x2="600" y2="238" marker-end="url(#arrow-green)" />
+    <line x1="980" y1="180" x2="980" y2="238" marker-end="url(#arrow-green)" />
+  </g>
+  <!-- stdio pill labels -->
+  <g>
+    <rect x="186" y="198" width="68" height="20" rx="3" fill="#04120A" stroke="#00FF66" stroke-opacity="0.6" stroke-width="1" />
+    <text x="220" y="211.5" text-anchor="middle" class="mono pill-text">stdio</text>
+
+    <rect x="566" y="198" width="68" height="20" rx="3" fill="#04120A" stroke="#00FF66" stroke-opacity="0.6" stroke-width="1" />
+    <text x="600" y="211.5" text-anchor="middle" class="mono pill-text">stdio</text>
+
+    <rect x="946" y="198" width="68" height="20" rx="3" fill="#04120A" stroke="#00FF66" stroke-opacity="0.6" stroke-width="1" />
+    <text x="980" y="211.5" text-anchor="middle" class="mono pill-text">stdio</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- ROW 2: PER-CLIENT MCP STDIO SERVERS                                   -->
+  <!-- ===================================================================== -->
+  <text x="42" y="234" class="mono tag" opacity="0.75">02 // MCP STDIO</text>
+
+  <g transform="translate(80, 244)">
+    <rect width="280" height="72" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-opacity="0.85" stroke-width="1.4" />
+    <text x="140" y="31" text-anchor="middle" class="mono title">sift-mcp</text>
+    <text x="140" y="53" text-anchor="middle" class="mono sub">--agent antigravity</text>
+  </g>
+
+  <g transform="translate(460, 244)">
+    <rect width="280" height="72" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-opacity="0.85" stroke-width="1.4" />
+    <text x="140" y="31" text-anchor="middle" class="mono title">sift-mcp</text>
+    <text x="140" y="53" text-anchor="middle" class="mono sub">--agent claude</text>
+  </g>
+
+  <g transform="translate(840, 244)">
+    <rect width="280" height="72" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-opacity="0.85" stroke-width="1.4" />
+    <text x="140" y="31" text-anchor="middle" class="mono title">sift-mcp</text>
+    <text x="140" y="53" text-anchor="middle" class="mono sub">--agent codex</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- CONVERGING BUS: ROW 2 -> ROW 3 (SIEVE METAPHOR)                       -->
+  <!-- ===================================================================== -->
+  <g stroke="#00FF66" stroke-width="1.8" fill="none">
+    <path d="M 220 316 L 220 348 L 980 348 L 980 316" />
+    <line x1="600" y1="316" x2="600" y2="386" marker-end="url(#arrow-green)" />
+  </g>
+  <!-- Junction glow nodes -->
+  <circle cx="220" cy="348" r="3.5" fill="#00FF66" filter="url(#glow-green)" />
+  <circle cx="600" cy="348" r="4.5" fill="#B8FFD6" filter="url(#glow-green)" />
+  <circle cx="980" cy="348" r="3.5" fill="#00FF66" filter="url(#glow-green)" />
+
+  <!-- ===================================================================== -->
+  <!-- ROW 3: DOMAIN CORE HERO NODE                                          -->
+  <!-- ===================================================================== -->
+  <text x="42" y="382" class="mono tag" opacity="0.75">03 // DECOUPLED DOMAIN CORE</text>
+
+  <g transform="translate(330, 392)">
+    <!-- Outer subtle double frame -->
+    <rect x="-5" y="-5" width="550" height="106" rx="10" fill="none" stroke="#00FF66" stroke-opacity="0.32" stroke-width="1" stroke-dasharray="6 4" />
+    <rect width="540" height="96" rx="7" fill="url(#card-core)" stroke="#00FF66" stroke-width="2.2" filter="url(#glow-strong)" />
+    <rect x="16" y="12" width="128" height="17" rx="2" fill="#00FF66" fill-opacity="0.18" stroke="#00FF66" stroke-opacity="0.65" stroke-width="0.9" />
+    <text x="80" y="24" text-anchor="middle" class="mono tag">SIFT DOMAIN CORE</text>
+    <text x="524" y="24" text-anchor="end" class="mono tag" opacity="0.8">52 MCP TOOLS</text>
+    <text x="270" y="56" text-anchor="middle" class="mono title-hero">SiftService</text>
+    <text x="270" y="78" text-anchor="middle" class="mono sub">Messaging · Atomic Tasks · Blind Reviews · Leases · Decisions</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- BRANCHING BUS: ROW 3 -> ROW 4                                         -->
+  <!-- ===================================================================== -->
+  <g stroke="#00FF66" stroke-width="1.8" fill="none">
+    <line x1="600" y1="488" x2="600" y2="554" marker-end="url(#arrow-green)" />
+    <path d="M 220 554 L 220 524 L 980 524 L 980 554" />
+    <line x1="220" y1="542" x2="220" y2="554" marker-end="url(#arrow-green)" />
+    <line x1="980" y1="542" x2="980" y2="554" marker-end="url(#arrow-green)" />
+  </g>
+  <circle cx="600" cy="524" r="4" fill="#B8FFD6" filter="url(#glow-green)" />
+  <circle cx="220" cy="524" r="3" fill="#00FF66" />
+  <circle cx="980" cy="524" r="3" fill="#00FF66" />
+
+  <!-- ===================================================================== -->
+  <!-- ROW 4: STORAGE, CATALOG & DISPATCH WORKER                             -->
+  <!-- ===================================================================== -->
+  <text x="42" y="548" class="mono tag" opacity="0.75">04 // LOCAL SUBSYSTEMS</text>
+
+  <!-- Subsystem 1: SQLite WAL -->
+  <g transform="translate(70, 560)">
+    <rect width="300" height="96" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-width="1.5" filter="url(#glow-green)" />
+    <text x="150" y="29" text-anchor="middle" class="mono title">SQLite (WAL)</text>
+    <text x="150" y="52" text-anchor="middle" class="mono sub">sift.db · Migrations v1–v4</text>
+    <text x="150" y="74" text-anchor="middle" class="mono sub-dim">BEGIN IMMEDIATE · SHA-256 Backups</text>
+  </g>
+
+  <!-- Subsystem 2: ModelCatalogService -->
+  <g transform="translate(450, 560)">
+    <rect width="300" height="96" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-width="1.5" filter="url(#glow-green)" />
+    <text x="150" y="29" text-anchor="middle" class="mono title">ModelCatalogSvc</text>
+    <text x="150" y="52" text-anchor="middle" class="mono sub">Local Caches + Profiles DB</text>
+    <text x="150" y="74" text-anchor="middle" class="mono sub-dim">Claude · Codex · agy models</text>
+  </g>
+
+  <!-- Subsystem 3: DispatchWorker -->
+  <g transform="translate(830, 560)">
+    <rect width="300" height="96" rx="6" fill="url(#card-green)" stroke="#00FF66" stroke-width="1.5" filter="url(#glow-green)" />
+    <text x="150" y="29" text-anchor="middle" class="mono title">DispatchWorker</text>
+    <text x="150" y="52" text-anchor="middle" class="mono sub">claude / codex / agy (isolated)</text>
+    <text x="150" y="74" text-anchor="middle" class="mono sub-dim">+ Git Worktrees (sift/&lt;job_id&gt;)</text>
+  </g>
+
+  <!-- ===================================================================== -->
+  <!-- HUMAN AUTHORITY CONTROL BUS: ROW 5 -> ROW 4                           -->
+  <!-- ===================================================================== -->
+  <g stroke="#FFB000" stroke-width="1.8" fill="none">
+    <line x1="600" y1="718" x2="600" y2="662" marker-end="url(#arrow-amber)" />
+    <path d="M 220 662 L 220 688 L 980 688 L 980 662" />
+    <line x1="220" y1="674" x2="220" y2="662" marker-end="url(#arrow-amber)" />
+    <line x1="980" y1="674" x2="980" y2="662" marker-end="url(#arrow-amber)" />
+  </g>
+  <circle cx="600" cy="688" r="4" fill="#FFE2A3" filter="url(#glow-amber)" />
+  <circle cx="220" cy="688" r="3" fill="#FFB000" />
+  <circle cx="980" cy="688" r="3" fill="#FFB000" />
+
+  <!-- ===================================================================== -->
+  <!-- ROW 5: HUMAN ADMIN CLI                                                -->
+  <!-- ===================================================================== -->
+  <text x="42" y="710" class="mono tag-amber" opacity="0.85">05 // HUMAN ARBITRATION</text>
+
+  <g transform="translate(380, 720)">
+    <rect width="440" height="82" rx="7" fill="url(#card-amber)" stroke="#FFB000" stroke-width="1.9" filter="url(#glow-amber)" />
+    <rect x="14" y="10" width="114" height="16" rx="2" fill="#FFB000" fill-opacity="0.16" stroke="#FFB000" stroke-opacity="0.6" stroke-width="0.8" />
+    <text x="71" y="21.5" text-anchor="middle" class="mono tag-amber">FINAL AUTHORITY</text>
+    <text x="426" y="21.5" text-anchor="end" class="mono tag-amber" opacity="0.8">CLI ONLY · NO MCP</text>
+    <text x="220" y="48" text-anchor="middle" class="mono title-amber">Human Admin CLI (sift)</text>
+    <text x="220" y="69" text-anchor="middle" class="mono sub-amber">Decisions · Reveals · Worker Diff / Merge · Doctor</text>
+  </g>
+</svg>

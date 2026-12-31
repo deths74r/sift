@@ -4,39 +4,9 @@
 
 Sift is a local-first, vendor-independent Model Context Protocol (MCP) collaboration service built for multi-agent engineering across **Google Antigravity**, **Anthropic Claude Code**, and **OpenAI Codex CLI** under explicit human arbitration.
 
-```
-+-------------------+   +-------------------+   +-------------------+
-|  Antigravity App  |   |  Claude Code CLI  |   |  OpenAI Codex CLI |
-| (multi-workspace) |   | (pinned workspace)|   | (pinned workspace)|
-+---------+---------+   +---------+---------+   +---------+---------+
-          | stdio                 | stdio                 | stdio
-          v                       v                       v
-  +---------------+       +---------------+       +---------------+
-  | sift-mcp      |       | sift-mcp      |       | sift-mcp      |
-  | --agent agy   |       | --agent claude|       | --agent codex |
-  +-------+-------+       +-------+-------+       +-------+-------+
-          |                       |                       |
-          +-----------------------+-----------------------+
-                                  |
-                                  v
-                    +---------------------------+
-                    |  SiftService (Domain Core)|
-                    +-------------+-------------+
-                                  |
-          +-----------------------+-----------------------+
-          v                       v                       v
-  +---------------+     +-------------------+    +-----------------+
-  | SQLite (WAL)  |     | ModelCatalogSvc   |    | DispatchWorker  |
-  | sift.db       |     | Local caches + DB |    | claude/codex/agy|
-  +---------------+     +-------------------+    | + Git worktrees |
-                                                 +-----------------+
-                                  ^
-                                  |
-                       +----------+----------+
-                       |  Human Admin CLI    |
-                       |      (`sift`)       |
-                       +---------------------+
-```
+<p align="center">
+  <img src="../assets/sift-architecture.png" alt="Sift Architecture Flowchart" width="900" />
+</p>
 
 ## Layering & Decoupling
 

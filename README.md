@@ -31,39 +31,9 @@ Most multi-agent setups either rely on vendor lock-in, external cloud brokers, o
 
 ## Architecture Overview
 
-```
-+-------------------+   +-------------------+   +-------------------+
-|  Antigravity App  |   |  Claude Code CLI  |   |  OpenAI Codex CLI |
-| (multi-workspace) |   | (pinned workspace)|   | (pinned workspace)|
-+---------+---------+   +---------+---------+   +---------+---------+
-          | stdio                 | stdio                 | stdio
-          v                       v                       v
-  +---------------+       +---------------+       +---------------+
-  | sift-mcp      |       | sift-mcp      |       | sift-mcp      |
-  | --agent agy   |       | --agent claude|       | --agent codex |
-  +-------+-------+       +-------+-------+       +-------+-------+
-          |                       |                       |
-          +-----------------------+-----------------------+
-                                  |
-                                  v
-                    +---------------------------+
-                    |  SiftService (Domain Core)|
-                    +-------------+-------------+
-                                  |
-          +-----------------------+-----------------------+
-          v                       v                       v
-  +---------------+     +-------------------+    +-----------------+
-  | SQLite (WAL)  |     | ModelCatalogSvc   |    | DispatchWorker  |
-  | sift.db       |     | Local caches + DB |    | claude/codex/agy|
-  +---------------+     +-------------------+    | + Git worktrees |
-                                                 +-----------------+
-                                  ^
-                                  |
-                       +----------+----------+
-                       |  Human Admin CLI    |
-                       |      (`sift`)       |
-                       +---------------------+
-```
+<p align="center">
+  <img src="assets/sift-architecture.png" alt="Sift Architecture Flowchart" width="900" />
+</p>
 
 ---
 
