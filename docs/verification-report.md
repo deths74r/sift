@@ -25,7 +25,7 @@
 
 ## End-to-End 3-Agent Stdio Demo (`uv run python examples/three_agent_demo.py`)
 
-Verified live execution of 3 concurrent `sift-mcp` stdio processes (`antigravity`, `claude`, `codex`) communicating over a shared temporary SQLite WAL database, completing a blind review, raising/responding to an objection, escalating to human admin (`edwar`), approving a binding `human_approved_decision`, and verifying retrieval across all three agents.
+Verified live execution of 3 concurrent `sift-mcp` stdio processes (`antigravity`, `claude`, `codex`) communicating over a shared temporary SQLite WAL database, completing a blind review, raising/responding to an objection, escalating to human admin (`<human-admin>`), approving a binding `human_approved_decision`, and verifying retrieval across all three agents.
 
 ## Rename Hygiene Verification
 
