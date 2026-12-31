@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/sift-logo-banner.png" alt="Sift — Local-First Multi-Agent MCP Collaboration Service" width="840" />
-</p>
-
 ```text
    o   o   o      ███████╗██╗███████╗████████╗
   \::://\:::/     ██╔════╝██║██╔════╝╚══██╔══╝
