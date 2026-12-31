@@ -226,11 +226,16 @@ When `workspace_edit` is enabled and a peer invokes `request_edit` or `dispatch_
 
 ### Optional Persistent User Service (`systemd --user` & Windows Task Scheduler)
 
-Provide `sift worker systemd [--dry-run | --apply]` generating `~/.config/systemd/user/sift-worker.service` (never auto-enabled without user approval):
+Provide native OS background service installers (never auto-enabled without user approval):
 
-- Place top-level `--db` **before** the subcommand: `ExecStart=<sift_bin> --db <db_path> worker start --foreground`
-- Include `Restart=on-failure`, `RestartSec=10`, `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`.
-- **Important operational rule**: Never leave a detached `sift worker start` daemon running if spawned from inside an IDE agent tool subshell (which may attach a short-lived local `HTTPS_PROXY`/`SSL_CERT_FILE` that dies when the command finishes). Document and use a normal user terminal, `systemd --user` on Linux (`sift worker systemd --apply`), or Windows Task Scheduler on Windows (`sift worker windows-task --apply --start`, configured with `ExecutionTimeLimit = 0`, battery-friendly, restart-on-failure, and logon trigger) so the worker runs cleanly in the user's native environment and survives reboots.
+- **Linux (`systemd --user`)**: `sift worker systemd [--dry-run | --apply]` generates `~/.config/systemd/user/sift-worker.service` and runs `systemctl --user daemon-reload` when applied:
+  - Place top-level `--db` **before** the subcommand: `ExecStart=<sift_bin> --db <db_path> worker start --foreground`
+  - Include `Restart=on-failure`, `RestartSec=10`, `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`.
+  - Document activation & inspection commands: `systemctl --user enable --now sift-worker.service`, `systemctl --user status sift-worker.service`, and `journalctl --user -u sift-worker.service -f`.
+- **Windows (Task Scheduler)**: `sift worker windows-task [--dry-run | --apply [--start] | --remove]` writes `<config_dir>\hooks\sift-worker-start.ps1` invoking `& "<sift_bin>" --db "<db_path>" --config "<config_path>" worker start --foreground` and registers a per-user logon task named `SiftBackgroundWorker` via `Register-ScheduledTask`:
+  - Runs `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "<script_path>"` with an `AtLogOn` trigger for the current user, `ExecutionTimeLimit = 0`, `-AllowStartIfOnBatteries`, `-DontStopIfGoingOnBatteries`, `-RestartCount 3`, `-RestartInterval 1 min`, and `-MultipleInstances IgnoreNew`.
+  - `--start` immediately starts the task (`Start-ScheduledTask`), and `--remove --apply` stops and unregisters `SiftBackgroundWorker`.
+- **Important operational rule**: Never leave a detached `sift worker start` daemon running if spawned from inside an IDE agent tool subshell (which may attach a short-lived local `HTTPS_PROXY`/`SSL_CERT_FILE` that dies when the command finishes). Always run the worker from a normal user terminal, `systemd --user` on Linux, or Windows Task Scheduler (`SiftBackgroundWorker`) so it inherits the user's native environment and survives reboots.
 
 ---
 
@@ -288,5 +293,10 @@ Produce complete source code, lockfile, SQL migrations, automated tests, install
 ### Execution Instructions
 
 1. Inspect my environment first, briefly summarize what you found and your plan, then proceed directly with building the complete working system without stopping at scaffolding.
-2. After tests pass, ask before enabling the background worker, installing client configs/systemd units, or creating a private Git sync repo—or if I already said to set it all up, install globally (`uv tool install --editable .`), configure clients (`sift install --client all --apply`, with backups), sync and research capability profiles for my locally installed main models across Antigravity/Claude/Codex (`sift models sync`), optionally initialize cross-OS private Git sync (`sift sync init --remote <private-url> --label <os> --auto-push`, `sift sync push` / `sift sync pull`, `sift sync hooks`), enable the worker (with `--allow-edits` if requested), and run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
-3. Close with exact commands to check health (`sift doctor`), inspect/manage sync (`sift sync status|push|pull|auto|hooks`), inspect/manage the worker (`sift worker status|jobs|diff|merge|discard`), and start using Sift across all three agents.
+2. After tests pass, ask before enabling the background worker, installing client configs, hooks, or OS background services, or creating a private Git sync repo—or if I already said to set it all up:
+   - Install globally (`uv tool install --editable .`) and configure local MCP clients (`sift install --client all --apply`, with backups) plus Claude Code auto-check hooks (`sift install-hooks --client claude --apply`).
+   - Sync and research capability profiles for my locally installed main models across Antigravity, Claude, and Codex (`sift models sync`).
+   - Optionally initialize cross-OS private Git sync (`sift sync init --remote <private-url> --label <os> --auto-push`, `sift sync push` / `sift sync pull`, `sift sync hooks --apply`).
+   - Enable the background worker (with `--allow-edits` if requested) and install + start the native persistent background service for this OS (`sift worker windows-task --apply --start` on Windows, or `sift worker systemd --apply` followed by `systemctl --user enable --now sift-worker.service` on Linux).
+   - Run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
+3. Close with exact commands to check health (`sift doctor`), inspect/manage sync (`sift sync status|push|pull|auto|hooks`), inspect/manage the worker and OS service (`sift worker status|jobs|diff|merge|discard|systemd|windows-task`), and start using Sift across all three agents.
