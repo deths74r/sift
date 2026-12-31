@@ -91,9 +91,12 @@ If you switch between operating systems (for example, dual-booting Windows 11 an
 
 ```bash
 # One-time setup on each OS (point to a private GitHub repo, e.g. sift-state)
-sift sync init --remote git@github.com:<you>/sift-state.git --label windows-11
+sift sync init --remote git@github.com:<you>/sift-state.git --label windows-11 --auto-push
 
-# Push before rebooting / pull after booting the other OS
+# Turn debounced background auto-push on or off anytime (batches rapid writes, zero MCP slowdown)
+sift sync auto on --debounce 5
+
+# Manual push / pull / status anytime
 sift sync push
 sift sync pull
 sift sync status

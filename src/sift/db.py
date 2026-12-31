@@ -65,10 +65,23 @@ class Database:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
+        # Set busy_timeout FIRST so concurrent cold-start WAL negotiation waits cleanly
+        conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)};")
+        for attempt in range(self.write_retry_attempts):
+            try:
+                mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+                if mode != "wal":
+                    conn.execute("PRAGMA journal_mode = WAL;")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    if attempt + 1 < self.write_retry_attempts:
+                        time.sleep((self.write_retry_base_ms / 1000.0) * (2**attempt))
+                        continue
+                conn.close()
+                raise
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA synchronous = FULL;")
-        conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)};")
         set_private_file_permissions(self.db_path)
         return conn
 

@@ -80,6 +80,8 @@ class SyncConfig(BaseModel):
     remote_url: str | None = None
     branch: str = "main"
     auto_backup_before_pull: bool = True
+    auto_push: bool = False
+    auto_push_debounce_seconds: float = Field(default=5.0, ge=0.0, le=300.0)
     machine_label: str = Field(default_factory=default_machine_label)
 
 

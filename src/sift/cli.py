@@ -1112,13 +1112,21 @@ def cmd_sync_init(
     remote: str = typer.Option(..., "--remote", "-r", help="Private Git remote URL (e.g. git@github.com:<user>/sift-state.git)."),
     branch: str = typer.Option("main", "--branch", "-b", help="Sync branch name."),
     label: str | None = typer.Option(None, "--label", help="Machine/OS label (e.g. windows-11 or fedora-45)."),
+    auto_push: bool = typer.Option(False, "--auto-push", help="Automatically push debounced snapshots after local writes."),
+    debounce: float = typer.Option(5.0, "--debounce", help="Debounce quiet window in seconds for auto-push."),
 ) -> None:
     """Initialize private Git sync for dual-boot or multi-machine Sift state."""
     cli = _get_cli_ctx(ctx)
     try:
         svc = cli.make_service()
         sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
-        data = sync_svc.init(remote_url=remote, branch=branch, machine_label=label)
+        data = sync_svc.init(
+            remote_url=remote,
+            branch=branch,
+            machine_label=label,
+            auto_push=auto_push,
+            auto_push_debounce_seconds=debounce,
+        )
     except SiftError as exc:
         _handle_error(cli, exc)
         return
@@ -1128,6 +1136,40 @@ def cmd_sync_init(
         lambda d: console.print(
             f"[green]Sync initialized[/green] -> {d['remote_url']} ({d['branch']}, label={d['machine_label']})\n"
             f"Next: {d['next_action']}"
+        ),
+    )
+
+
+@sync_app.command("auto")
+def cmd_sync_auto(
+    ctx: typer.Context,
+    mode: str = typer.Argument(..., help="on | off"),
+    debounce: float | None = typer.Option(None, "--debounce", help="Debounce quiet window in seconds (default 5.0)."),
+) -> None:
+    """Enable or disable non-blocking debounced auto-push after local Sift writes."""
+    cli = _get_cli_ctx(ctx)
+    norm = mode.strip().lower()
+    if norm not in ("on", "off", "true", "false"):
+        _handle_error(cli, SiftError(ErrorCode.VALIDATION_ERROR, "Specify `on` or `off`."))
+        return
+    svc = cli.make_service()
+    cfg = load_config(svc.paths.config_path, create_if_missing=True)
+    cfg.sync.auto_push = norm in ("on", "true")
+    if debounce is not None:
+        cfg.sync.auto_push_debounce_seconds = float(debounce)
+    save_config(cfg, svc.paths.config_path)
+    data = {
+        "auto_push": cfg.sync.auto_push,
+        "auto_push_debounce_seconds": cfg.sync.auto_push_debounce_seconds,
+        "enabled": cfg.sync.enabled,
+        "remote_url": cfg.sync.remote_url,
+    }
+    _emit(
+        cli,
+        data,
+        lambda d: console.print(
+            f"[green]Auto-push {'enabled' if d['auto_push'] else 'disabled'}[/green] "
+            f"(debounce={d['auto_push_debounce_seconds']}s)"
         ),
     )
 
@@ -1157,6 +1199,10 @@ def cmd_sync_status(
         table.add_row("Branch", str(d.get("branch") or "-"))
         table.add_row("Machine Label", str(d.get("machine_label") or "-"))
         if d["enabled"]:
+            table.add_row(
+                "Auto-Push",
+                f"{d.get('auto_push', False)} (debounce={d.get('auto_push_debounce_seconds', 5.0)}s)",
+            )
             table.add_row("Local Generation", str(d.get("local_generation", 0)))
             table.add_row("Remote Generation", str(d.get("remote_generation", 0)))
             rm = d.get("remote_manifest") or {}
@@ -1175,13 +1221,14 @@ def cmd_sync_push(
     ctx: typer.Context,
     force: bool = typer.Option(False, "--force", help="Overwrite remote even if remote is ahead."),
     if_changed: bool = typer.Option(False, "--if-changed", help="Skip commit/push if local DB matches last synced snapshot."),
+    debounce: float = typer.Option(0.0, "--debounce", help="Wait until local writes stay quiet for N seconds before pushing."),
 ) -> None:
     """Checkpoint local SQLite DB and push a verified snapshot to the private Git sync repo."""
     cli = _get_cli_ctx(ctx)
     try:
         svc = cli.make_service()
         sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
-        data = sync_svc.push(force=force, if_changed=if_changed)
+        data = sync_svc.push(force=force, if_changed=if_changed, debounce_seconds=debounce)
     except SiftError as exc:
         _handle_error(cli, exc)
         return
@@ -1334,6 +1381,8 @@ def cmd_doctor(ctx: typer.Context) -> None:
         "remote_url": sync_cfg.remote_url,
         "branch": sync_cfg.branch,
         "machine_label": sync_cfg.machine_label,
+        "auto_push": sync_cfg.auto_push,
+        "auto_push_debounce_seconds": sync_cfg.auto_push_debounce_seconds,
         "last_synced_generation": sync_state.get("last_synced_generation"),
         "last_synced_at": sync_state.get("last_synced_at"),
     }
@@ -1378,7 +1427,7 @@ def cmd_doctor(ctx: typer.Context) -> None:
         table.add_row(
             "Git Sync",
             "[green]CONFIGURED[/green]" if d["sync"]["enabled"] else "[dim]disabled[/dim]",
-            f"remote={d['sync']['remote_url'] or '-'}, gen={d['sync']['last_synced_generation'] or 0}, label={d['sync']['machine_label']}",
+            f"remote={d['sync']['remote_url'] or '-'}, gen={d['sync']['last_synced_generation'] or 0}, auto_push={d['sync']['auto_push']}, label={d['sync']['machine_label']}",
         )
         console.print(table)
 

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +21,7 @@ from sift.config import SiftConfig, load_config, save_config
 from sift.db import Database
 from sift.errors import ErrorCode, SiftError
 from sift.installers import resolve_sift_executable
+from sift.logging_utils import log_event
 from sift.models import utc_now_iso
 from sift.paths import (
     SiftPaths,
@@ -25,6 +30,7 @@ from sift.paths import (
     set_private_file_permissions,
 )
 
+logger = logging.getLogger("sift.sync")
 SNAPSHOT_FILENAME = "sift_latest.db"
 MANIFEST_FILENAME = "sift_latest.db.manifest.json"
 
@@ -117,6 +123,166 @@ def _compute_local_db_snapshot_sha(db: Database) -> str:
         return str(info["sha256"])
 
 
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def _sync_process_lock(lock_path: Path, timeout_seconds: float = 30.0):
+    """Cross-process exclusive lock file so concurrent sync pushes never collide on git."""
+    ensure_private_dir(lock_path.parent)
+    deadline = time.monotonic() + timeout_seconds
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(fd)
+            fd = None
+            set_private_file_permissions(lock_path)
+            break
+        except FileExistsError:
+            # Reclaim stale lock if owning PID is dead
+            try:
+                owner_pid = int(lock_path.read_text(encoding="utf-8").strip())
+                if not _is_pid_running(owner_pid):
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except Exception:
+                # Stale or half-written lock older than 60s
+                try:
+                    if time.time() - lock_path.stat().st_mtime > 60:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise SiftError(
+                    ErrorCode.CONFLICT,
+                    "Timed out waiting for another sift sync operation to finish.",
+                )
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def schedule_auto_push(paths: SiftPaths, config: SiftConfig) -> bool:
+    """Non-blocking debounced auto-push trigger safe to call after local DB writes.
+
+    Touches a tiny dirty marker (~0.1ms) and spawns at most one detached one-shot pusher
+    process that waits for writes to settle before running `sift sync push --if-changed`.
+    """
+    if not config.sync.enabled or not config.sync.auto_push or not config.sync.remote_url:
+        return False
+    if os.environ.get("SIFT_DISABLE_AUTO_PUSH") == "1":
+        return False
+
+    try:
+        ensure_private_dir(paths.state_dir)
+        atomic_write_text(paths.sync_dirty_marker_path, f"{time.time():.6f}\n")
+
+        # If a debounced pusher process is already alive, touching the marker is enough!
+        if paths.sync_push_pid_path.exists():
+            try:
+                pid = int(paths.sync_push_pid_path.read_text(encoding="utf-8").strip())
+                if _is_pid_running(pid):
+                    return True
+            except Exception:
+                pass
+
+        debounce = float(config.sync.auto_push_debounce_seconds)
+        cmd = [
+            sys.executable,
+            "-m",
+            "sift",
+            "--db",
+            str(paths.db_path),
+            "--config",
+            str(paths.config_path),
+            "sync",
+            "push",
+            "--if-changed",
+            "--debounce",
+            str(debounce),
+        ]
+        env = dict(os.environ)
+        env["SIFT_DISABLE_AUTO_PUSH"] = "1"
+        env["SIFT_DATA_DIR"] = str(paths.data_dir)
+        env["SIFT_STATE_DIR"] = str(paths.state_dir)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "env": env,
+        }
+        if os.name == "nt":
+            creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            popen_kwargs["creationflags"] = creationflags | create_no_window
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        atomic_write_text(paths.sync_push_pid_path, f"{proc.pid}\n")
+        return True
+    except Exception as exc:
+        log_event(logger, logging.WARNING, "Failed to schedule auto-push", error=str(exc))
+        return False
+
+
+def wait_for_debounce(marker_path: Path, debounce_seconds: float, max_wait_seconds: float = 30.0) -> None:
+    """Wait until marker_path has remained quiet for debounce_seconds (capped at max_wait_seconds)."""
+    if debounce_seconds <= 0:
+        return
+    start = time.monotonic()
+    while True:
+        now_wall = time.time()
+        elapsed = time.monotonic() - start
+        if elapsed >= max_wait_seconds:
+            return
+        try:
+            last_touch = float(marker_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            try:
+                last_touch = marker_path.stat().st_mtime
+            except OSError:
+                return
+        quiet_for = now_wall - last_touch
+        if quiet_for >= debounce_seconds:
+            return
+        remaining = min(debounce_seconds - quiet_for, max_wait_seconds - elapsed)
+        time.sleep(max(0.05, min(0.25, remaining)))
+
+
 class GitSyncService:
     """Synchronizes Sift's local SQLite database across OS boots/machines via a private Git repo."""
 
@@ -202,6 +368,8 @@ class GitSyncService:
         remote_url: str,
         branch: str = "main",
         machine_label: str | None = None,
+        auto_push: bool | None = None,
+        auto_push_debounce_seconds: float | None = None,
     ) -> dict[str, Any]:
         if not remote_url or not remote_url.strip():
             raise SiftError(ErrorCode.VALIDATION_ERROR, "remote_url is required.")
@@ -211,6 +379,10 @@ class GitSyncService:
         cfg.sync.branch = branch.strip() or "main"
         if machine_label:
             cfg.sync.machine_label = machine_label.strip()
+        if auto_push is not None:
+            cfg.sync.auto_push = bool(auto_push)
+        if auto_push_debounce_seconds is not None:
+            cfg.sync.auto_push_debounce_seconds = float(auto_push_debounce_seconds)
         save_config(cfg, self.paths.config_path)
         self.config = cfg
 
@@ -299,6 +471,8 @@ class GitSyncService:
             "remote_url": cfg.sync.remote_url,
             "branch": cfg.sync.branch,
             "machine_label": cfg.sync.machine_label,
+            "auto_push": cfg.sync.auto_push,
+            "auto_push_debounce_seconds": cfg.sync.auto_push_debounce_seconds,
             "local_db_sha256": local_sha,
             "local_generation": local_gen,
             "remote_generation": remote_gen,
@@ -308,7 +482,28 @@ class GitSyncService:
             "local_state": local_state,
         }
 
-    def push(self, force: bool = False, if_changed: bool = False) -> dict[str, Any]:
+    def push(
+        self,
+        force: bool = False,
+        if_changed: bool = False,
+        debounce_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        if debounce_seconds > 0:
+            wait_for_debounce(self.paths.sync_dirty_marker_path, debounce_seconds)
+
+        with _sync_process_lock(self.paths.sync_lock_path):
+            try:
+                return self._push_locked(force=force, if_changed=if_changed)
+            finally:
+                # Clear our PID marker if we were the debounced helper
+                if self.paths.sync_push_pid_path.exists():
+                    try:
+                        if self.paths.sync_push_pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                            self.paths.sync_push_pid_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    def _push_locked(self, force: bool = False, if_changed: bool = False) -> dict[str, Any]:
         remote_url, branch = self._require_configured()
         repo = self._ensure_local_mirror(remote_url, branch)
         local_state = self._load_local_state()
@@ -426,6 +621,10 @@ class GitSyncService:
         }
 
     def pull(self, force: bool = False, if_newer: bool = False) -> dict[str, Any]:
+        with _sync_process_lock(self.paths.sync_lock_path):
+            return self._pull_locked(force=force, if_newer=if_newer)
+
+    def _pull_locked(self, force: bool = False, if_newer: bool = False) -> dict[str, Any]:
         remote_url, branch = self._require_configured()
         repo = self._ensure_local_mirror(remote_url, branch)
         local_state = self._load_local_state()

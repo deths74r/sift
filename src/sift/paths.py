@@ -131,6 +131,18 @@ class SiftPaths:
     def sync_state_path(self) -> Path:
         return self.state_dir / "sync_state.json"
 
+    @property
+    def sync_dirty_marker_path(self) -> Path:
+        return self.state_dir / "sync_dirty.marker"
+
+    @property
+    def sync_push_pid_path(self) -> Path:
+        return self.state_dir / "sync_push.pid"
+
+    @property
+    def sync_lock_path(self) -> Path:
+        return self.state_dir / "sync_push.lock"
+
     def ensure_all(self) -> None:
         ensure_private_dir(self.data_dir)
         ensure_private_dir(self.config_dir)

@@ -272,3 +272,45 @@ def test_sync_cli_and_hooks_generation(sift_env):
     win_hooks = install_sync_hooks(paths, apply=True, home_dir=sift_env["home_dir"], target_os="windows")
     assert win_hooks["applied"] is True
     assert all(Path(p).exists() for p in win_hooks["files"])
+
+
+def test_debounced_auto_push_after_durable_writes(tmp_path: Path):
+    import time
+
+    sync_remote = tmp_path / "auto-sync.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(sync_remote)], check=True, capture_output=True)
+
+    paths, svc = _make_os_instance(tmp_path, "auto_os")
+    ws_dir = tmp_path / "auto_repo"
+    init_git_repo(ws_dir)
+    ws = ResolvedWorkspace(compute_workspace_id(ws_dir), ws_dir, ws_dir.name)
+
+    sync_svc = GitSyncService(paths, svc.db, svc.config)
+    sync_svc.init(str(sync_remote), branch="main", machine_label="windows-11", auto_push=True, auto_push_debounce_seconds=0.3)
+
+    # Ephemeral calls (register_session, heartbeat) should NOT touch dirty marker
+    sess = svc.register_session(ws, agent_id="codex")
+    svc.heartbeat(ws, agent_id="codex", session_id=sess.session_id)
+    assert not paths.sync_dirty_marker_path.exists()
+
+    # Burst of 3 durable writes returns immediately (non-blocking) and batches into background push
+    t0 = time.monotonic()
+    svc.create_task(ws=ws, actor="antigravity", title="Auto-pushed task")
+    svc.send_message(ws=ws, sender="antigravity", recipients=["claude"], body="Auto-pushed msg")
+    svc.record_finding(ws=ws, actor="claude", epistemic_type="verified_fact", title="Auto fact", content="ok")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+    assert paths.sync_dirty_marker_path.exists()
+
+    # Wait up to 12s for the detached debounced pusher to complete generation 1 on remote
+    deadline = time.monotonic() + 12.0
+    st = {}
+    while time.monotonic() < deadline:
+        st = sync_svc.status()
+        if st.get("remote_generation", 0) >= 1 and st.get("state") == "in_sync":
+            break
+        time.sleep(0.25)
+
+    assert st.get("remote_generation", 0) >= 1
+    assert st.get("state") == "in_sync"
+

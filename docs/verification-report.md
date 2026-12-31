@@ -10,7 +10,7 @@
 
 ## Automated Test Suite (`uv run pytest -v`)
 
-**Result:** `26 passed, 3 skipped` (the 3 skipped tests are opt-in live provider tests gated by `SIFT_RUN_LIVE=1`), `0 failed`, `0 warnings` in `25.88s`.
+**Result:** `27 passed, 3 skipped` (the 3 skipped tests are opt-in live provider tests gated by `SIFT_RUN_LIVE=1`), `0 failed`, `0 warnings` in `28.64s`.
 
 | Test Module | Scenarios Covered | Result |
 | --- | --- | --- |

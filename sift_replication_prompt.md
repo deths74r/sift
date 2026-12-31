@@ -92,7 +92,7 @@ Support dual-boot and multi-machine workflows (e.g., Windows 11 + Linux/Fedora o
 - **Private Git Sync (`sift sync`)**: Sync Sift's local SQLite state across OS boots/machines through a user-owned private Git repository (`<data_dir>/sync_repo/`), keeping OS-specific files (`config.json`, `worker.pid`, `sift.log`, `worktrees/`, `antigravity_models_cache.json`) strictly local per OS:
   - Always checkpoint WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and export a clean single-file SQLite snapshot (`sift_latest.db`, `journal_mode = DELETE`, zero `-wal`/`-shm` files committed) alongside a SHA-256 + `sync_generation` manifest (`sift_latest.db.manifest.json`).
   - Enforce generation/SHA conflict guards so neither OS silently overwrites newer remote commits or unsynced local changes (requiring explicit `--force`, with an automatic local `pre-sync-pull` backup before restoring).
-  - Support idempotent `--if-changed` (push) and `--if-newer` (pull) flags plus `sift sync hooks [--dry-run | --apply]` generating Linux `systemd --user` login-pull / shutdown-push units and Windows PowerShell/Task Scheduler scripts.
+  - Support idempotent `--if-changed` (push) and `--if-newer` (pull) flags, opt-in non-blocking debounced auto-push after durable local writes (`sync.auto_push`, default 5s quiet window, serialized via cross-process lockfile and skipping noisy heartbeats/reads so MCP calls stay zero-latency and offline-safe), plus `sift sync hooks [--dry-run | --apply]` generating Linux `systemd --user` login-pull / shutdown-push units and Windows PowerShell/Task Scheduler scripts.
 
 ---
 
@@ -239,7 +239,7 @@ Provide readable terminal output (Rich tables/panels) AND `--json` output across
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
 - `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`)
-- `sift sync` (`init --remote <git_url> [--branch main] [--label <os>]`, `status [--offline]`, `push [--force] [--if-changed]`, `pull [--force] [--if-newer]`, `hooks [--dry-run|--apply] [--os linux|windows]`)
+- `sift sync` (`init --remote <git_url> [--branch main] [--label <os>] [--auto-push] [--debounce 5]`, `auto <on|off> [--debounce 5]`, `status [--offline]`, `push [--force] [--if-changed] [--debounce N]`, `pull [--force] [--if-newer]`, `hooks [--dry-run|--apply] [--os linux|windows]`)
 - `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]` and `sift uninstall`
 - `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, and all 3 provider adapters)
 - `sift backup`, `sift restore`, `sift export` (Markdown export of threads, reviews, decisions, and project summaries)

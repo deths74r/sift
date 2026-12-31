@@ -147,6 +147,22 @@ class SiftService:
     def config(self) -> SiftConfig:
         return self._config
 
+    def _notify_durable_write(self) -> None:
+        """Schedule a non-blocking debounced Git auto-push if sync.auto_push is enabled."""
+        try:
+            cfg = self.reload_config()
+            if cfg.sync.enabled and cfg.sync.auto_push and cfg.sync.remote_url:
+                from sift.sync import schedule_auto_push
+
+                schedule_auto_push(self.paths, cfg)
+        except Exception:
+            pass
+
+    def _run_durable_write(self, fn):
+        result = self.db.run_write(fn)
+        self._notify_durable_write()
+        return result
+
     # ---- Workspace & Participant helpers ----
 
     def ensure_workspace(self, conn: sqlite3.Connection, ws: ResolvedWorkspace) -> None:
@@ -426,7 +442,10 @@ class SiftService:
                 "deduplicated": False,
             }
 
-        return self.db.run_write(_tx)
+        res = self.db.run_write(_tx)
+        if not res.get("deduplicated"):
+            self._notify_durable_write()
+        return res
 
     def broadcast_message(
         self,
@@ -644,7 +663,7 @@ class SiftService:
                 "acknowledged": True,
             }
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def read_thread(
         self,
@@ -961,7 +980,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
             return self._row_to_task(row)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def assign_task(
         self,
@@ -995,7 +1014,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def claim_task(
         self,
@@ -1045,7 +1064,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def update_task(
         self,
@@ -1105,7 +1124,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def list_tasks(
         self,
@@ -1175,7 +1194,7 @@ class SiftService:
                 conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             )
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def block_task(
         self,
@@ -1206,7 +1225,7 @@ class SiftService:
                 conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             )
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def reopen_task(
         self,
@@ -1245,7 +1264,7 @@ class SiftService:
                 conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             )
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def get_task_history(
         self,
@@ -1390,7 +1409,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM review_requests WHERE id = ?", (rid,)).fetchone()
             return self._row_to_review(conn, row, viewer=actor)
 
-        review = self.db.run_write(_tx)
+        review = self._run_durable_write(_tx)
         dispatched_jobs: list[DispatchJobRecord] = []
         dispatch_skipped: list[dict[str, str]] = []
 
@@ -1608,7 +1627,7 @@ class SiftService:
                 "revealed_now": revealed_now,
             }
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def get_review(
         self,
@@ -1685,7 +1704,7 @@ class SiftService:
             ).fetchone()
             return self._row_to_review(conn, updated, viewer=actor)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def _row_to_submission(self, row: sqlite3.Row) -> ReviewSubmissionRecord:
         return ReviewSubmissionRecord(
@@ -1798,7 +1817,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM objections WHERE id = ?", (oid,)).fetchone()
             return self._row_to_objection(row)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def respond_to_objection(
         self,
@@ -1832,7 +1851,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM objections WHERE id = ?", (objection_id,)).fetchone()
             return self._row_to_objection(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def resolve_objection(
         self,
@@ -1872,7 +1891,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM objections WHERE id = ?", (objection_id,)).fetchone()
             return self._row_to_objection(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def list_objections(
         self,
@@ -1955,7 +1974,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM consensus_requests WHERE id = ?", (cid,)).fetchone()
             return self._row_to_consensus(conn, row)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def submit_vote(
         self,
@@ -2038,7 +2057,7 @@ class SiftService:
             ).fetchone()
             return self._row_to_consensus(conn, updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def get_consensus_status(
         self,
@@ -2165,7 +2184,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM escalations WHERE id = ?", (eid,)).fetchone()
             return self._row_to_escalation(row)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def list_escalations(
         self,
@@ -2220,7 +2239,7 @@ class SiftService:
             ).fetchone()
             return self._row_to_escalation(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     @staticmethod
     def _row_to_escalation(row: sqlite3.Row) -> EscalationRecord:
@@ -2304,7 +2323,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
             return self._row_to_decision(row)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def approve_decision(
         self,
@@ -2343,7 +2362,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
             return self._row_to_decision(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def get_decision(self, ws: ResolvedWorkspace, decision_id: str) -> DecisionRecord:
         with self.db.read_connection() as conn:
@@ -2464,7 +2483,7 @@ class SiftService:
                 "new_decision": self._row_to_decision(new_row),
             }
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     @staticmethod
     def _row_to_decision(row: sqlite3.Row) -> DecisionRecord:
@@ -2537,7 +2556,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM findings WHERE id = ?", (fid,)).fetchone()
             return self._row_to_finding(row)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def search_knowledge(
         self,
@@ -2711,7 +2730,7 @@ class SiftService:
                 updated_at=row["updated_at"],
             )
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     # =========================================================================
     # 5. COORDINATION (8 tools)
@@ -3161,7 +3180,7 @@ class SiftService:
         effort_by_task: dict[str, str] | None = None,
         source_urls: list[str] | None = None,
     ) -> ModelProfileRecord:
-        return self.catalog.upsert_profile(
+        rec = self.catalog.upsert_profile(
             provider=provider,
             model_id=model_id,
             profile_summary=profile_summary,
@@ -3174,6 +3193,8 @@ class SiftService:
             source_urls=source_urls,
             profiled_by=actor,
         )
+        self._notify_durable_write()
+        return rec
 
     def _is_workspace_allowlisted_for_worker(self, ws_path: Path, cfg: SiftConfig) -> bool:
         for allowed in cfg.worker.allowed_workspaces:
@@ -3402,7 +3423,7 @@ class SiftService:
             row = conn.execute("SELECT * FROM dispatch_jobs WHERE id = ?", (jid,)).fetchone()
             return self._row_to_job(row)
 
-        job = self.db.run_write(_tx)
+        job = self._run_durable_write(_tx)
         if wait_seconds is not None and wait_seconds > 0:
             return self.get_dispatch_job(ws, job.id, wait_seconds=wait_seconds)
         return job
@@ -3604,7 +3625,7 @@ class SiftService:
             updated = conn.execute("SELECT * FROM dispatch_jobs WHERE id = ?", (job_id,)).fetchone()
             return self._row_to_job(updated)
 
-        return self.db.run_write(_tx)
+        return self._run_durable_write(_tx)
 
     def merge_edit_job(
         self,
@@ -3634,7 +3655,7 @@ class SiftService:
             keep_worktree=keep_worktree,
         )
         new_wt_status = "merged" if not keep_worktree else "merged_kept"
-        self.db.run_write(
+        self._run_durable_write(
             lambda conn: conn.execute(
                 "UPDATE dispatch_jobs SET worktree_status = ?, updated_at = ? WHERE id = ?",
                 (new_wt_status, utc_now_iso(), job_id),
@@ -3656,7 +3677,7 @@ class SiftService:
             branch_name=job.worktree_branch,
             delete_branch=True,
         )
-        self.db.run_write(
+        self._run_durable_write(
             lambda conn: conn.execute(
                 "UPDATE dispatch_jobs SET worktree_status = 'discarded', updated_at = ? WHERE id = ?",
                 (utc_now_iso(), job_id),

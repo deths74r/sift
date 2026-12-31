@@ -37,7 +37,8 @@ When `DispatchWorker` starts, it automatically inspects any jobs left in `status
 For dual-boot (e.g., Windows 11 + Fedora) or multi-machine setups, `sift sync` synchronizes Sift's SQLite state through a private Git repository while keeping `config.json`, `worker.pid`, `worktrees/`, and `sift.log` local to each OS:
 
 ```bash
-sift sync init --remote git@github.com:<you>/sift-state.git --label fedora-45
+sift sync init --remote git@github.com:<you>/sift-state.git --label fedora-45 --auto-push
+sift sync auto on --debounce 5   # non-blocking debounced push after durable local writes
 sift sync pull    # verifies SHA-256 + integrity, takes a pre-sync-pull backup, restores atomically
 sift sync push    # checkpoints WAL, exports clean DELETE-mode snapshot + manifest, commits & pushes
 sift sync status  # shows in_sync | local_ahead | remote_ahead | diverged
