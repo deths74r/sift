@@ -1,0 +1,43 @@
+# Client Integrations
+
+Sift prefers the globally installed `sift-mcp` executable (`uv tool install --editable <repo>`).
+
+## Preview & Apply with `sift install`
+
+Always preview first (dry-run is the default):
+
+```bash
+sift install --client all --dry-run
+sift install --client all --apply
+```
+
+`sift install` creates a timestamped backup (`*.sift-backup.<timestamp>`) before modifying any file and strictly preserves all existing MCP servers, settings, and credentials.
+
+## Client Config Locations
+
+| Client | Config File | Workspace Mode |
+| --- | --- | --- |
+| **Google Antigravity** | `~/.gemini/config/mcp_config.json` | `--agent antigravity --multi-workspace --workspace-base <home>` |
+| **Anthropic Claude Code** | `~/.claude.json` (`mcpServers.sift`) | `--agent claude` (pinned to repo `cwd`) |
+| **OpenAI Codex CLI** | `~/.codex/config.toml` (`[mcp_servers.sift]`) | `--agent codex` (pinned to repo `cwd`) |
+
+## Verified Provider Dispatch Flags
+
+### Claude Code (`claude` 2.1.x)
+- **Read-only**: `claude -p --restricted --strict-mcp-config --mcp-config <empty.json> --permission-mode dontAsk --permission-prompts none --tools Read,Glob,Grep --disable-slash-commands --no-session-persistence --output-format json` (prompt on `stdin`).
+- **Worktree edit**: Adds ephemeral `--settings <sandbox.json>` (`sandbox.enabled=true`, `autoAllowBashIfSandboxed=true`, `allowUnsandboxedCommands=false`, denying `Bash(git push*)` and `Bash(sudo*)`) with `--permission-mode acceptEdits --tools Read,Glob,Grep,Edit,Write,Bash --allowedTools Read,Glob,Grep,Edit,Write,Bash`.
+
+### OpenAI Codex CLI (`codex` 0.180.x)
+- **Read-only**: `codex exec --sandbox read-only -c approval_policy="never" --ignore-user-config --ignore-rules --ephemeral --no-read-memories --no-subagents --web-search disabled --skip-git-repo-check -C <dir> -o <out.txt> -` (prompt on `stdin`).
+- **Worktree edit**: Same flags with `--sandbox workspace-write`.
+
+### Google Antigravity CLI (`agy` 1.6.x)
+- **Read-only**: `agy --no-server --sandbox --disable-slash-commands --settings <ro.json> --input-format stream-json --output-format stream-json`, sending `{"event": "user", "message": {"content": prompt}}\n` on `stdin`.
+- **Worktree edit**: Same flags with ephemeral `accept-edits` + `proceed-in-sandbox` settings scoped to `<worktree>` and denying `mcp(*)`, `read_url(*)`, `execute_url(*)`, `command(git push)`, and `command(sudo)`.
+
+## Instruction Templates
+
+Copy the templates from `templates/` into your target repositories:
+- `templates/AGENTS.md` -> `<repo>/AGENTS.md`
+- `templates/CLAUDE.md` -> `<repo>/CLAUDE.md`
+- `templates/antigravity-sift-rule.md` -> `<repo>/.agents/rules/sift.md`

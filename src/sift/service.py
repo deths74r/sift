@@ -1,0 +1,3711 @@
+"""Core domain logic for Sift, strictly decoupled from MCP stdio, CLI, and background worker."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from sift.catalog import ModelCatalogService
+from sift.config import ALL_JOB_TYPES, ALLOWED_PROVIDERS, SiftConfig, load_config
+from sift.db import Database
+from sift.errors import ErrorCode, SiftError
+from sift.models import (
+    AgentSessionRecord,
+    ConsensusRecord,
+    DecisionRecord,
+    DispatchJobRecord,
+    EscalationRecord,
+    FileLeaseRecord,
+    FindingRecord,
+    MessageRecord,
+    ModelProfileRecord,
+    ObjectionRecord,
+    ProjectContextRecord,
+    ReviewRequestRecord,
+    ReviewSubmissionRecord,
+    TaskEventRecord,
+    TaskRecord,
+    utc_now_iso,
+)
+from sift.paths import SiftPaths, atomic_write_text
+from sift.providers import ProviderAdapter, default_provider_registry
+from sift.workspace import (
+    ResolvedWorkspace,
+    canonicalize_path,
+    is_path_within,
+    normalize_relative_path,
+)
+from sift.worktree import (
+    merge_job_branch,
+    remove_job_worktree,
+    validate_git_workspace,
+)
+
+VALID_PRIORITIES = {"low", "normal", "high", "urgent"}
+VALID_EPISTEMIC_TYPES = {"observation", "verified_fact", "assumption", "hypothesis"}
+VALID_VERDICTS = {
+    "approve",
+    "approve_with_comments",
+    "request_changes",
+    "reject",
+    "abstain",
+    "needs_discussion",
+}
+VALID_SEVERITIES = {"info", "minor", "major", "critical", "blocker"}
+VALID_VOTES = {"approve", "reject", "abstain", "approve_with_conditions"}
+TERMINAL_JOB_STATUSES = {
+    "completed",
+    "failed",
+    "cancelled",
+    "ambiguous_review_required",
+}
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def _parse_iso(ts: str) -> datetime:
+    cleaned = ts.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(cleaned)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Cross-platform check whether a local OS PID is alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+
+class SiftService:
+    """Single source of truth for all Sift collaboration workflows."""
+
+    def __init__(
+        self,
+        paths: SiftPaths,
+        config: SiftConfig | None = None,
+        db: Database | None = None,
+        catalog: ModelCatalogService | None = None,
+        provider_registry: dict[str, ProviderAdapter] | None = None,
+        home_dir: Path | None = None,
+    ) -> None:
+        self.paths = paths
+        self.paths.ensure_all()
+        self._config = config or load_config(self.paths.config_path, create_if_missing=True)
+        self.db = db or Database(
+            self.paths.db_path,
+            busy_timeout_ms=self._config.database.busy_timeout_ms,
+            write_retry_attempts=self._config.database.write_retry_attempts,
+            write_retry_base_ms=self._config.database.write_retry_base_ms,
+        )
+        self.db.initialize()
+        self.catalog = catalog or ModelCatalogService(
+            db=self.db,
+            antigravity_cache_path=self.paths.antigravity_models_cache_path,
+            home_dir=home_dir,
+        )
+        self.provider_registry = provider_registry or default_provider_registry()
+
+    def reload_config(self) -> SiftConfig:
+        """Reload config.json dynamically so live MCP servers pick up worker allowlist updates."""
+        if self.paths.config_path.exists():
+            self._config = load_config(self.paths.config_path, create_if_missing=False)
+        return self._config
+
+    @property
+    def config(self) -> SiftConfig:
+        return self._config
+
+    # ---- Workspace & Participant helpers ----
+
+    def ensure_workspace(self, conn: sqlite3.Connection, ws: ResolvedWorkspace) -> None:
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO workspaces (workspace_id, workspace_path, project_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id) DO UPDATE SET
+                workspace_path = excluded.workspace_path,
+                project_name = excluded.project_name,
+                updated_at = excluded.updated_at
+            """,
+            (ws.workspace_id, str(ws.workspace_path), ws.project_name, now, now),
+        )
+
+    def _ensure_thread(
+        self,
+        conn: sqlite3.Connection,
+        ws: ResolvedWorkspace,
+        thread_id: str | None,
+        title: str,
+        created_by: str,
+    ) -> str:
+        now = utc_now_iso()
+        if thread_id:
+            row = conn.execute(
+                "SELECT id FROM threads WHERE id = ? AND workspace_id = ?",
+                (thread_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(
+                    ErrorCode.NOT_FOUND,
+                    f"Thread '{thread_id}' not found in workspace '{ws.project_name}'.",
+                    {"thread_id": thread_id, "workspace_id": ws.workspace_id},
+                )
+            conn.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (now, thread_id))
+            return thread_id
+        tid = _new_id("thr")
+        conn.execute(
+            """
+            INSERT INTO threads (id, workspace_id, title, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (tid, ws.workspace_id, title or "General discussion", created_by, now, now),
+        )
+        return tid
+
+    def _auto_reveal_expired_reviews(self, conn: sqlite3.Connection, workspace_id: str) -> None:
+        now = utc_now_iso()
+        expired = conn.execute(
+            """
+            SELECT id FROM review_requests
+            WHERE workspace_id = ?
+              AND visibility_state = 'sealed'
+              AND reveal_deadline IS NOT NULL
+              AND reveal_deadline <= ?
+            """,
+            (workspace_id, now),
+        ).fetchall()
+        for row in expired:
+            self._reveal_review_tx(conn, row["id"], revealed_by="system:deadline")
+
+    def _reveal_review_tx(
+        self,
+        conn: sqlite3.Connection,
+        review_id: str,
+        revealed_by: str,
+    ) -> None:
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE review_requests
+            SET visibility_state = 'visible', revealed_at = COALESCE(revealed_at, ?),
+                revealed_by = COALESCE(revealed_by, ?), updated_at = ?
+            WHERE id = ?
+            """,
+            (now, revealed_by, now, review_id),
+        )
+        conn.execute(
+            """
+            UPDATE review_submissions
+            SET visibility_state = 'visible', updated_at = ?
+            WHERE review_request_id = ?
+            """,
+            (now, review_id),
+        )
+        conn.execute(
+            """
+            UPDATE messages
+            SET visibility_state = 'visible'
+            WHERE review_request_id = ? AND visibility_state = 'sealed'
+            """,
+            (review_id,),
+        )
+
+    def _can_see_sealed(self, actor: str, owner: str) -> bool:
+        return actor == owner or self.reload_config().is_human_admin(actor)
+
+    # =========================================================================
+    # 1. MESSAGING (8 tools)
+    # =========================================================================
+
+    def send_message(
+        self,
+        ws: ResolvedWorkspace,
+        sender: str,
+        recipients: list[str],
+        body: str,
+        subject: str | None = None,
+        thread_id: str | None = None,
+        parent_message_id: str | None = None,
+        priority: str = "normal",
+        kind: str = "direct",
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        sender_session_id: str | None = None,
+        visibility_state: str = "visible",
+        review_request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if priority not in VALID_PRIORITIES:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid priority '{priority}'. Allowed: {sorted(VALID_PRIORITIES)}.",
+            )
+        if not body or not body.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Message body cannot be empty.")
+        clean_recipients = sorted({r.strip() for r in recipients if r and r.strip()})
+        if not clean_recipients:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "At least one recipient is required.")
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self.ensure_workspace(conn, ws)
+            if idempotency_key:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE workspace_id = ? AND sender = ? AND idempotency_key = ?
+                    """,
+                    (ws.workspace_id, sender, idempotency_key),
+                ).fetchone()
+                if existing is not None:
+                    return {
+                        "message": self._row_to_message(conn, existing),
+                        "deduplicated": True,
+                    }
+
+            resolved_thread_id = thread_id
+            if parent_message_id:
+                parent = conn.execute(
+                    "SELECT thread_id FROM messages WHERE id = ? AND workspace_id = ?",
+                    (parent_message_id, ws.workspace_id),
+                ).fetchone()
+                if parent is None:
+                    raise SiftError(
+                        ErrorCode.NOT_FOUND,
+                        f"Parent message '{parent_message_id}' not found.",
+                    )
+                resolved_thread_id = parent["thread_id"]
+
+            tid = self._ensure_thread(
+                conn, ws, resolved_thread_id, subject or body[:80], sender
+            )
+            mid = _new_id("msg")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, workspace_id, thread_id, parent_message_id, sender,
+                    sender_session_id, subject, body, priority, kind,
+                    correlation_id, idempotency_key, references_json,
+                    visibility_state, review_request_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    ws.workspace_id,
+                    tid,
+                    parent_message_id,
+                    sender,
+                    sender_session_id,
+                    subject,
+                    body,
+                    priority,
+                    kind,
+                    correlation_id,
+                    idempotency_key,
+                    json.dumps(references or []),
+                    visibility_state,
+                    review_request_id,
+                    now,
+                ),
+            )
+            for rec in clean_recipients:
+                conn.execute(
+                    "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
+                    (mid, rec),
+                )
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
+            return {
+                "message": self._row_to_message(conn, row),
+                "deduplicated": False,
+            }
+
+        return self.db.run_write(_tx)
+
+    def broadcast_message(
+        self,
+        ws: ResolvedWorkspace,
+        sender: str,
+        body: str,
+        subject: str | None = None,
+        thread_id: str | None = None,
+        priority: str = "normal",
+        include_human: bool = True,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        sender_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.reload_config()
+        recipients = [
+            p.id
+            for p in cfg.participants
+            if p.id != sender and (include_human or p.role != "human_admin")
+        ]
+        if not recipients:
+            recipients = [sender]
+        return self.send_message(
+            ws=ws,
+            sender=sender,
+            recipients=recipients,
+            body=body,
+            subject=subject,
+            thread_id=thread_id,
+            priority=priority,
+            kind="broadcast",
+            correlation_id=correlation_id,
+            idempotency_key=idempotency_key,
+            references=references,
+            sender_session_id=sender_session_id,
+        )
+
+    def reply_to_message(
+        self,
+        ws: ResolvedWorkspace,
+        sender: str,
+        message_id: str,
+        body: str,
+        recipients: list[str] | None = None,
+        priority: str = "normal",
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        sender_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self.db.read_connection() as conn:
+            parent = conn.execute(
+                "SELECT * FROM messages WHERE id = ? AND workspace_id = ?",
+                (message_id, ws.workspace_id),
+            ).fetchone()
+            if parent is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Message '{message_id}' not found.")
+            if parent["visibility_state"] == "sealed" and not self._can_see_sealed(
+                sender, parent["sender"]
+            ):
+                raise SiftError(
+                    ErrorCode.SEALED_REVIEW_ERROR,
+                    "Cannot reply to a sealed blind-review message before reveal.",
+                )
+            existing_recs = [
+                r["recipient"]
+                for r in conn.execute(
+                    "SELECT recipient FROM message_recipients WHERE message_id = ?",
+                    (message_id,),
+                ).fetchall()
+            ]
+        target_recipients = recipients or sorted(
+            {parent["sender"], *[r for r in existing_recs if r != sender]}
+        )
+        return self.send_message(
+            ws=ws,
+            sender=sender,
+            recipients=target_recipients,
+            body=body,
+            subject=parent["subject"],
+            thread_id=parent["thread_id"],
+            parent_message_id=message_id,
+            priority=priority,
+            kind="reply",
+            correlation_id=correlation_id or parent["correlation_id"],
+            idempotency_key=idempotency_key,
+            references=references,
+            sender_session_id=sender_session_id,
+        )
+
+    def read_inbox(
+        self,
+        ws: ResolvedWorkspace,
+        recipient: str,
+        unread_only: bool = False,
+        unacknowledged_only: bool = False,
+        mark_read: bool = True,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        offset = max(0, offset)
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            is_admin = self.reload_config().is_human_admin(recipient)
+            clauses = ["m.workspace_id = ?", "mr.recipient = ?"]
+            params: list[Any] = [ws.workspace_id, recipient]
+            if unread_only:
+                clauses.append("mr.read_at IS NULL")
+            if unacknowledged_only:
+                clauses.append("mr.acknowledged_at IS NULL")
+            if not is_admin:
+                clauses.append("(m.visibility_state != 'sealed' OR m.sender = ?)")
+                params.append(recipient)
+
+            where = " AND ".join(clauses)
+            total = conn.execute(
+                f"""
+                SELECT COUNT(*) AS c
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                WHERE {where}
+                """,
+                params,
+            ).fetchone()["c"]
+
+            rows = conn.execute(
+                f"""
+                SELECT m.*, mr.read_at AS r_read_at, mr.acknowledged_at AS r_ack_at
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                WHERE {where}
+                ORDER BY m.created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+            now = utc_now_iso()
+            messages: list[MessageRecord] = []
+            for row in rows:
+                read_at = row["r_read_at"]
+                if mark_read and read_at is None:
+                    conn.execute(
+                        """
+                        UPDATE message_recipients
+                        SET read_at = ?
+                        WHERE message_id = ? AND recipient = ? AND read_at IS NULL
+                        """,
+                        (now, row["id"], recipient),
+                    )
+                    read_at = now
+                messages.append(
+                    self._row_to_message(
+                        conn, row, read_at=read_at, acknowledged_at=row["r_ack_at"]
+                    )
+                )
+            return {
+                "recipient": recipient,
+                "messages": messages,
+                "total": int(total),
+                "limit": limit,
+                "offset": offset,
+            }
+
+        return self.db.run_write(_tx)
+
+    def acknowledge_message(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        message_id: str,
+    ) -> dict[str, Any]:
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            row = conn.execute(
+                """
+                SELECT m.*, mr.read_at AS r_read_at, mr.acknowledged_at AS r_ack_at
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                WHERE m.id = ? AND m.workspace_id = ? AND mr.recipient = ?
+                """,
+                (message_id, ws.workspace_id, actor),
+            ).fetchone()
+            if row is None:
+                raise SiftError(
+                    ErrorCode.NOT_FOUND,
+                    f"Message '{message_id}' not found in '{actor}' inbox.",
+                )
+            if row["visibility_state"] == "sealed" and not self._can_see_sealed(
+                actor, row["sender"]
+            ):
+                raise SiftError(
+                    ErrorCode.SEALED_REVIEW_ERROR,
+                    "Cannot acknowledge a sealed message before reveal.",
+                )
+            now = utc_now_iso()
+            read_at = row["r_read_at"] or now
+            ack_at = row["r_ack_at"] or now
+            conn.execute(
+                """
+                UPDATE message_recipients
+                SET read_at = COALESCE(read_at, ?),
+                    acknowledged_at = COALESCE(acknowledged_at, ?)
+                WHERE message_id = ? AND recipient = ?
+                """,
+                (read_at, ack_at, message_id, actor),
+            )
+            return {
+                "message": self._row_to_message(
+                    conn, row, read_at=read_at, acknowledged_at=ack_at
+                ),
+                "acknowledged": True,
+            }
+
+        return self.db.run_write(_tx)
+
+    def read_thread(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        thread_id: str,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            thread = conn.execute(
+                "SELECT * FROM threads WHERE id = ? AND workspace_id = ?",
+                (thread_id, ws.workspace_id),
+            ).fetchone()
+            if thread is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Thread '{thread_id}' not found.")
+
+            is_admin = self.reload_config().is_human_admin(actor)
+            params: list[Any] = [ws.workspace_id, thread_id]
+            sealed_clause = ""
+            if not is_admin:
+                sealed_clause = "AND (visibility_state != 'sealed' OR sender = ?)"
+                params.append(actor)
+
+            hidden_count = 0
+            if not is_admin:
+                hidden_count = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) AS c FROM messages
+                        WHERE workspace_id = ? AND thread_id = ?
+                          AND visibility_state = 'sealed' AND sender != ?
+                        """,
+                        (ws.workspace_id, thread_id, actor),
+                    ).fetchone()["c"]
+                )
+
+            rows = conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE workspace_id = ? AND thread_id = ? {sealed_clause}
+                ORDER BY created_at ASC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+            msgs = [self._row_to_message(conn, r, viewer=actor) for r in rows]
+            return {
+                "thread": dict(thread),
+                "messages": msgs,
+                "sealed_hidden_count": hidden_count,
+                "limit": limit,
+                "offset": offset,
+            }
+
+        return self.db.run_write(_tx)
+
+    def list_threads(
+        self,
+        ws: ResolvedWorkspace,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*,
+                       (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.id) AS message_count
+                FROM threads t
+                WHERE t.workspace_id = ?
+                ORDER BY t.updated_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (ws.workspace_id, limit, offset),
+            ).fetchall()
+        return {"threads": [dict(r) for r in rows], "limit": limit, "offset": offset}
+
+    def search_messages(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        query: str,
+        sender: str | None = None,
+        thread_id: str | None = None,
+        priority: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        limit = max(1, min(limit, 200))
+        offset = max(0, offset)
+        like = f"%{query}%"
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            is_admin = self.reload_config().is_human_admin(actor)
+            clauses = [
+                "workspace_id = ?",
+                "(body LIKE ? OR COALESCE(subject, '') LIKE ?)",
+            ]
+            params: list[Any] = [ws.workspace_id, like, like]
+            if sender:
+                clauses.append("sender = ?")
+                params.append(sender)
+            if thread_id:
+                clauses.append("thread_id = ?")
+                params.append(thread_id)
+            if priority:
+                clauses.append("priority = ?")
+                params.append(priority)
+            if not is_admin:
+                clauses.append("(visibility_state != 'sealed' OR sender = ?)")
+                params.append(actor)
+
+            where = " AND ".join(clauses)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE {where}
+                ORDER BY created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+            return {
+                "query": query,
+                "messages": [self._row_to_message(conn, r, viewer=actor) for r in rows],
+                "limit": limit,
+                "offset": offset,
+            }
+
+        return self.db.run_write(_tx)
+
+    def wait_for_message(
+        self,
+        ws: ResolvedWorkspace,
+        recipient: str,
+        timeout_seconds: float = 30.0,
+        thread_id: str | None = None,
+        since: str | None = None,
+        poll_interval: float = 0.25,
+    ) -> dict[str, Any]:
+        bounded_timeout = max(0.1, min(float(timeout_seconds), 120.0))
+        deadline = time.monotonic() + bounded_timeout
+        is_admin = self.reload_config().is_human_admin(recipient)
+
+        while True:
+            with self.db.read_connection() as conn:
+                clauses = ["m.workspace_id = ?", "mr.recipient = ?", "mr.acknowledged_at IS NULL"]
+                params: list[Any] = [ws.workspace_id, recipient]
+                if thread_id:
+                    clauses.append("m.thread_id = ?")
+                    params.append(thread_id)
+                if since:
+                    clauses.append("m.created_at > ?")
+                    params.append(since)
+                if not is_admin:
+                    clauses.append("(m.visibility_state != 'sealed' OR m.sender = ?)")
+                    params.append(recipient)
+                where = " AND ".join(clauses)
+                rows = conn.execute(
+                    f"""
+                    SELECT m.*, mr.read_at AS r_read_at, mr.acknowledged_at AS r_ack_at
+                    FROM messages m
+                    JOIN message_recipients mr ON mr.message_id = m.id
+                    WHERE {where}
+                    ORDER BY m.created_at ASC
+                    LIMIT 20
+                    """,
+                    params,
+                ).fetchall()
+                if rows:
+                    return {
+                        "timed_out": False,
+                        "messages": [
+                            self._row_to_message(
+                                conn, r, read_at=r["r_read_at"], acknowledged_at=r["r_ack_at"]
+                            )
+                            for r in rows
+                        ],
+                    }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"timed_out": True, "messages": []}
+            time.sleep(min(poll_interval, remaining))
+
+    def _row_to_message(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        read_at: str | None = None,
+        acknowledged_at: str | None = None,
+        viewer: str | None = None,
+    ) -> MessageRecord:
+        recs = conn.execute(
+            "SELECT recipient, read_at, acknowledged_at FROM message_recipients WHERE message_id = ?",
+            (row["id"],),
+        ).fetchall()
+        rec_names = [r["recipient"] for r in recs]
+        if viewer and read_at is None and acknowledged_at is None:
+            for r in recs:
+                if r["recipient"] == viewer:
+                    read_at = r["read_at"]
+                    acknowledged_at = r["acknowledged_at"]
+                    break
+        return MessageRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            thread_id=row["thread_id"],
+            parent_message_id=row["parent_message_id"],
+            sender=row["sender"],
+            sender_session_id=row["sender_session_id"],
+            recipients=rec_names,
+            subject=row["subject"],
+            body=row["body"],
+            priority=row["priority"],
+            kind=row["kind"],
+            correlation_id=row["correlation_id"],
+            idempotency_key=row["idempotency_key"],
+            references=json.loads(row["references_json"] or "[]"),
+            visibility_state=row["visibility_state"],
+            review_request_id=row["review_request_id"],
+            created_at=row["created_at"],
+            read_at=read_at,
+            acknowledged_at=acknowledged_at,
+        )
+
+    # =========================================================================
+    # 2. TASK MANAGEMENT (9 tools)
+    # =========================================================================
+
+    def _record_task_event(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        workspace_id: str,
+        actor: str,
+        event_type: str,
+        details: dict[str, Any],
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO task_events (id, task_id, workspace_id, actor, event_type, details_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _new_id("tev"),
+                task_id,
+                workspace_id,
+                actor,
+                event_type,
+                json.dumps(details),
+                utc_now_iso(),
+            ),
+        )
+
+    def create_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        title: str,
+        description: str = "",
+        priority: str = "normal",
+        owner: str | None = None,
+        dependencies: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+    ) -> TaskRecord:
+        if priority not in VALID_PRIORITIES:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, f"Invalid priority '{priority}'.")
+        if not title or not title.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Task title is required.")
+
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            self.ensure_workspace(conn, ws)
+            tid = _new_id("tsk")
+            now = utc_now_iso()
+            status = "assigned" if owner else "open"
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    id, workspace_id, title, description, status, priority,
+                    created_by, owner, dependencies_json, acceptance_criteria_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    ws.workspace_id,
+                    title.strip(),
+                    description,
+                    status,
+                    priority,
+                    actor,
+                    owner,
+                    json.dumps(dependencies or []),
+                    json.dumps(acceptance_criteria or []),
+                    now,
+                    now,
+                ),
+            )
+            self._record_task_event(
+                conn,
+                tid,
+                ws.workspace_id,
+                actor,
+                "created",
+                {"title": title.strip(), "owner": owner, "priority": priority},
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+            return self._row_to_task(row)
+
+        return self.db.run_write(_tx)
+
+    def assign_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        task_id: str,
+        assignee: str,
+        note: str | None = None,
+    ) -> TaskRecord:
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            now = utc_now_iso()
+            new_status = "assigned" if row["status"] in ("open", "reopened") else row["status"]
+            conn.execute(
+                "UPDATE tasks SET owner = ?, status = ?, updated_at = ? WHERE id = ?",
+                (assignee, new_status, now, task_id),
+            )
+            self._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                actor,
+                "assigned",
+                {"previous_owner": row["owner"], "assignee": assignee, "note": note},
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(updated)
+
+        return self.db.run_write(_tx)
+
+    def claim_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        task_id: str,
+    ) -> TaskRecord:
+        """Atomically claim an unowned open/reopened task inside BEGIN IMMEDIATE."""
+
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            existing = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if existing is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+
+            now = utc_now_iso()
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET owner = ?, status = 'in_progress', updated_at = ?
+                WHERE id = ? AND workspace_id = ?
+                  AND (owner IS NULL OR (owner = ? AND status = 'assigned'))
+                  AND status IN ('open', 'reopened', 'assigned')
+                """,
+                (actor, now, task_id, ws.workspace_id, actor),
+            )
+            if cur.rowcount != 1:
+                raise SiftError(
+                    ErrorCode.TASK_CLAIM_CONFLICT,
+                    f"Task '{task_id}' cannot be claimed (owner={existing['owner']}, status={existing['status']}).",
+                    {
+                        "task_id": task_id,
+                        "current_owner": existing["owner"],
+                        "current_status": existing["status"],
+                    },
+                )
+            self._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                actor,
+                "claimed",
+                {"owner": actor},
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(updated)
+
+        return self.db.run_write(_tx)
+
+    def update_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        task_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        priority: str | None = None,
+        status: str | None = None,
+        dependencies: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        note: str | None = None,
+    ) -> TaskRecord:
+        if priority is not None and priority not in VALID_PRIORITIES:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, f"Invalid priority '{priority}'.")
+
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            now = utc_now_iso()
+            updates: dict[str, Any] = {}
+            if title is not None:
+                updates["title"] = title.strip()
+            if description is not None:
+                updates["description"] = description
+            if priority is not None:
+                updates["priority"] = priority
+            if status is not None:
+                updates["status"] = status
+            if dependencies is not None:
+                updates["dependencies_json"] = json.dumps(dependencies)
+            if acceptance_criteria is not None:
+                updates["acceptance_criteria_json"] = json.dumps(acceptance_criteria)
+
+            if updates:
+                set_clause = ", ".join(f"{k} = ?" for k in updates)
+                conn.execute(
+                    f"UPDATE tasks SET {set_clause}, updated_at = ? WHERE id = ?",
+                    [*updates.values(), now, task_id],
+                )
+            else:
+                conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now, task_id))
+
+            self._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                actor,
+                "updated",
+                {"fields": list(updates.keys()), "note": note},
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(updated)
+
+        return self.db.run_write(_tx)
+
+    def list_tasks(
+        self,
+        ws: ResolvedWorkspace,
+        status: str | None = None,
+        owner: str | None = None,
+        priority: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws.workspace_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if owner:
+            clauses.append("owner = ?")
+            params.append(owner)
+        if priority:
+            clauses.append("priority = ?")
+            params.append(priority)
+        where = " AND ".join(clauses)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM tasks
+                WHERE {where}
+                ORDER BY updated_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+        return {"tasks": [self._row_to_task(r) for r in rows], "limit": limit, "offset": offset}
+
+    def complete_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        task_id: str,
+        resolution_summary: str = "",
+    ) -> TaskRecord:
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'completed', resolution_summary = ?, blocked_reason = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (resolution_summary, now, task_id),
+            )
+            self._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                actor,
+                "completed",
+                {"resolution_summary": resolution_summary},
+            )
+            return self._row_to_task(
+                conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            )
+
+        return self.db.run_write(_tx)
+
+    def block_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        task_id: str,
+        reason: str,
+    ) -> TaskRecord:
+        if not reason or not reason.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Block reason is required.")
+
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', blocked_reason = ?, updated_at = ? WHERE id = ?",
+                (reason.strip(), now, task_id),
+            )
+            self._record_task_event(
+                conn, task_id, ws.workspace_id, actor, "blocked", {"reason": reason.strip()}
+            )
+            return self._row_to_task(
+                conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            )
+
+        return self.db.run_write(_tx)
+
+    def reopen_task(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        task_id: str,
+        reason: str = "",
+        clear_owner: bool = False,
+    ) -> TaskRecord:
+        def _tx(conn: sqlite3.Connection) -> TaskRecord:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            now = utc_now_iso()
+            new_owner = None if clear_owner else row["owner"]
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'reopened', owner = ?, blocked_reason = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_owner, now, task_id),
+            )
+            self._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                actor,
+                "reopened",
+                {"reason": reason, "clear_owner": clear_owner},
+            )
+            return self._row_to_task(
+                conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            )
+
+        return self.db.run_write(_tx)
+
+    def get_task_history(
+        self,
+        ws: ResolvedWorkspace,
+        task_id: str,
+    ) -> dict[str, Any]:
+        with self.db.read_connection() as conn:
+            task = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if task is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            events = conn.execute(
+                """
+                SELECT * FROM task_events
+                WHERE task_id = ? AND workspace_id = ?
+                ORDER BY created_at ASC
+                """,
+                (task_id, ws.workspace_id),
+            ).fetchall()
+        return {
+            "task": self._row_to_task(task),
+            "events": [
+                TaskEventRecord(
+                    id=e["id"],
+                    task_id=e["task_id"],
+                    workspace_id=e["workspace_id"],
+                    actor=e["actor"],
+                    event_type=e["event_type"],
+                    details=json.loads(e["details_json"] or "{}"),
+                    created_at=e["created_at"],
+                )
+                for e in events
+            ],
+        }
+
+    @staticmethod
+    def _row_to_task(row: sqlite3.Row) -> TaskRecord:
+        return TaskRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            title=row["title"],
+            description=row["description"],
+            status=row["status"],
+            priority=row["priority"],
+            created_by=row["created_by"],
+            owner=row["owner"],
+            dependencies=json.loads(row["dependencies_json"] or "[]"),
+            acceptance_criteria=json.loads(row["acceptance_criteria_json"] or "[]"),
+            blocked_reason=row["blocked_reason"],
+            resolution_summary=row["resolution_summary"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # =========================================================================
+    # 3. ENGINEERING REVIEW, OBJECTIONS, CONSENSUS & ESCALATION (12 tools)
+    # =========================================================================
+
+    def request_review(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        title: str,
+        problem_statement: str,
+        reviewers: list[str],
+        independent: bool = True,
+        reveal_deadline: str | None = None,
+        thread_id: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        auto_dispatch: bool = False,
+        model_selections: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        clean_reviewers = sorted({r.strip() for r in reviewers if r and r.strip()})
+        if not clean_reviewers:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "At least one reviewer is required.")
+
+        def _tx(conn: sqlite3.Connection) -> ReviewRequestRecord:
+            self.ensure_workspace(conn, ws)
+            tid = self._ensure_thread(conn, ws, thread_id, f"Review: {title}", actor)
+            rid = _new_id("rev")
+            now = utc_now_iso()
+            vis = "sealed" if independent else "visible"
+            conn.execute(
+                """
+                INSERT INTO review_requests (
+                    id, workspace_id, thread_id, requested_by, title, problem_statement,
+                    reviewers_json, independent, visibility_state, reveal_deadline,
+                    status, references_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                """,
+                (
+                    rid,
+                    ws.workspace_id,
+                    tid,
+                    actor,
+                    title.strip(),
+                    problem_statement,
+                    json.dumps(clean_reviewers),
+                    1 if independent else 0,
+                    vis,
+                    reveal_deadline,
+                    json.dumps(references or []),
+                    now,
+                    now,
+                ),
+            )
+
+            # Notify all reviewers with the identical problem statement
+            mid = _new_id("msg")
+            mode_label = "BLIND INDEPENDENT REVIEW" if independent else "PEER REVIEW"
+            body = (
+                f"[{mode_label}] {title.strip()}\n"
+                f"Review ID: {rid}\n"
+                f"Problem Statement:\n{problem_statement}"
+            )
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, workspace_id, thread_id, sender, subject, body,
+                    priority, kind, references_json, visibility_state, review_request_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'high', 'review_request', ?, 'visible', ?, ?)
+                """,
+                (
+                    mid,
+                    ws.workspace_id,
+                    tid,
+                    actor,
+                    f"Review request: {title.strip()}",
+                    body,
+                    json.dumps(references or []),
+                    rid,
+                    now,
+                ),
+            )
+            for rev in clean_reviewers:
+                conn.execute(
+                    "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
+                    (mid, rev),
+                )
+            row = conn.execute("SELECT * FROM review_requests WHERE id = ?", (rid,)).fetchone()
+            return self._row_to_review(conn, row, viewer=actor)
+
+        review = self.db.run_write(_tx)
+        dispatched_jobs: list[DispatchJobRecord] = []
+        dispatch_skipped: list[dict[str, str]] = []
+
+        if auto_dispatch:
+            cfg = self.reload_config()
+            job_type = "independent_review" if independent else "read_only_review"
+            selections = model_selections or {}
+            for reviewer in clean_reviewers:
+                if reviewer == actor:
+                    dispatch_skipped.append({"reviewer": reviewer, "reason": "skipped_self"})
+                    continue
+                if reviewer not in ALLOWED_PROVIDERS:
+                    dispatch_skipped.append({"reviewer": reviewer, "reason": "not_dispatchable_provider"})
+                    continue
+                if not cfg.worker.enabled or reviewer not in cfg.worker.allowed_agents:
+                    dispatch_skipped.append({"reviewer": reviewer, "reason": "not_allowlisted_or_worker_disabled"})
+                    continue
+                sel = selections.get(reviewer) or {}
+                prompt = (
+                    f"Perform an independent engineering review for Sift review request {review.id}.\n"
+                    f"Title: {review.title}\n"
+                    f"Problem Statement:\n{review.problem_statement}\n\n"
+                    "Provide an evidence-based assessment with verdict, severity, file/line references, "
+                    "reproduction steps (if applicable), alternatives, confidence (0-1), and unresolved concerns."
+                )
+                try:
+                    job = self.dispatch_agent(
+                        ws=ws,
+                        actor=actor,
+                        target_agent=reviewer,
+                        job_type=job_type,
+                        prompt=prompt,
+                        thread_id=review.thread_id,
+                        review_request_id=review.id,
+                        root_request_id=review.id,
+                        model=sel.get("model"),
+                        effort=sel.get("effort"),
+                        selection_rationale=sel.get("rationale"),
+                    )
+                    dispatched_jobs.append(job)
+                except SiftError as exc:
+                    dispatch_skipped.append({"reviewer": reviewer, "reason": f"{exc.code}: {exc.message}"})
+
+        return {
+            "review": review,
+            "dispatched_jobs": dispatched_jobs,
+            "dispatch_skipped": dispatch_skipped,
+        }
+
+    def submit_review(
+        self,
+        ws: ResolvedWorkspace,
+        reviewer: str,
+        review_request_id: str,
+        verdict: str,
+        summary: str,
+        severity: str = "info",
+        evidence: list[str] | None = None,
+        file_refs: list[dict[str, Any]] | None = None,
+        reproduction_steps: list[str] | None = None,
+        alternative_implementations: list[str] | None = None,
+        confidence: float = 0.7,
+        unresolved_concerns: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if verdict not in VALID_VERDICTS:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid verdict '{verdict}'. Allowed: {sorted(VALID_VERDICTS)}.",
+            )
+        if severity not in VALID_SEVERITIES:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid severity '{severity}'. Allowed: {sorted(VALID_SEVERITIES)}.",
+            )
+        if not (0.0 <= float(confidence) <= 1.0):
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Confidence must be between 0.0 and 1.0.")
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            req = conn.execute(
+                "SELECT * FROM review_requests WHERE id = ? AND workspace_id = ?",
+                (review_request_id, ws.workspace_id),
+            ).fetchone()
+            if req is None:
+                raise SiftError(
+                    ErrorCode.NOT_FOUND, f"Review request '{review_request_id}' not found."
+                )
+            requested_reviewers = json.loads(req["reviewers_json"] or "[]")
+            is_admin = self.reload_config().is_human_admin(reviewer)
+            if reviewer not in requested_reviewers and not is_admin:
+                raise SiftError(
+                    ErrorCode.AUTHORIZATION_ERROR,
+                    f"'{reviewer}' is not a requested reviewer for '{review_request_id}'.",
+                )
+
+            now = utc_now_iso()
+            vis = req["visibility_state"]
+            existing = conn.execute(
+                """
+                SELECT id FROM review_submissions
+                WHERE review_request_id = ? AND reviewer = ?
+                """,
+                (review_request_id, reviewer),
+            ).fetchone()
+
+            if existing:
+                sub_id = existing["id"]
+                conn.execute(
+                    """
+                    UPDATE review_submissions
+                    SET verdict = ?, severity = ?, summary = ?, evidence_json = ?,
+                        file_refs_json = ?, reproduction_steps_json = ?,
+                        alternative_implementations_json = ?, confidence = ?,
+                        unresolved_concerns_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        verdict,
+                        severity,
+                        summary,
+                        json.dumps(evidence or []),
+                        json.dumps(file_refs or []),
+                        json.dumps(reproduction_steps or []),
+                        json.dumps(alternative_implementations or []),
+                        float(confidence),
+                        json.dumps(unresolved_concerns or []),
+                        now,
+                        sub_id,
+                    ),
+                )
+            else:
+                sub_id = _new_id("sub")
+                conn.execute(
+                    """
+                    INSERT INTO review_submissions (
+                        id, review_request_id, workspace_id, reviewer, verdict, severity,
+                        summary, evidence_json, file_refs_json, reproduction_steps_json,
+                        alternative_implementations_json, confidence, unresolved_concerns_json,
+                        visibility_state, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sub_id,
+                        review_request_id,
+                        ws.workspace_id,
+                        reviewer,
+                        verdict,
+                        severity,
+                        summary,
+                        json.dumps(evidence or []),
+                        json.dumps(file_refs or []),
+                        json.dumps(reproduction_steps or []),
+                        json.dumps(alternative_implementations or []),
+                        float(confidence),
+                        json.dumps(unresolved_concerns or []),
+                        vis,
+                        now,
+                        now,
+                    ),
+                )
+
+            # Record a corresponding thread message (sealed while review is sealed!)
+            mid = _new_id("msg")
+            msg_body = (
+                f"[REVIEW SUBMISSION by {reviewer}] Verdict: {verdict} (severity: {severity}, "
+                f"confidence: {confidence:.2f})\n{summary}"
+            )
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, workspace_id, thread_id, sender, subject, body,
+                    priority, kind, references_json, visibility_state, review_request_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'normal', 'review_submission', ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    ws.workspace_id,
+                    req["thread_id"],
+                    reviewer,
+                    f"Review submission: {req['title']}",
+                    msg_body,
+                    json.dumps(file_refs or []),
+                    vis,
+                    review_request_id,
+                    now,
+                ),
+            )
+            recipients = sorted({req["requested_by"], *requested_reviewers} - {reviewer})
+            for rec in recipients:
+                conn.execute(
+                    "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
+                    (mid, rec),
+                )
+
+            # Auto-reveal when ALL requested reviewers have submitted
+            submitted_rows = conn.execute(
+                "SELECT reviewer FROM review_submissions WHERE review_request_id = ?",
+                (review_request_id,),
+            ).fetchall()
+            submitted_set = {r["reviewer"] for r in submitted_rows}
+            revealed_now = False
+            if vis == "sealed" and set(requested_reviewers).issubset(submitted_set):
+                self._reveal_review_tx(conn, review_request_id, revealed_by="system:all_submitted")
+                revealed_now = True
+
+            updated_req = conn.execute(
+                "SELECT * FROM review_requests WHERE id = ?", (review_request_id,)
+            ).fetchone()
+            sub_row = conn.execute(
+                "SELECT * FROM review_submissions WHERE id = ?", (sub_id,)
+            ).fetchone()
+            return {
+                "submission": self._row_to_submission(sub_row),
+                "review": self._row_to_review(conn, updated_req, viewer=reviewer),
+                "revealed_now": revealed_now,
+            }
+
+        return self.db.run_write(_tx)
+
+    def get_review(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        review_request_id: str,
+    ) -> ReviewRequestRecord:
+        def _tx(conn: sqlite3.Connection) -> ReviewRequestRecord:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            row = conn.execute(
+                "SELECT * FROM review_requests WHERE id = ? AND workspace_id = ?",
+                (review_request_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(
+                    ErrorCode.NOT_FOUND, f"Review request '{review_request_id}' not found."
+                )
+            return self._row_to_review(conn, row, viewer=actor)
+
+        return self.db.run_write(_tx)
+
+    def list_reviews(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+            clauses = ["workspace_id = ?"]
+            params: list[Any] = [ws.workspace_id]
+            if status:
+                clauses.append("status = ?")
+                params.append(status)
+            where = " AND ".join(clauses)
+            rows = conn.execute(
+                f"SELECT * FROM review_requests WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+            return {
+                "reviews": [self._row_to_review(conn, r, viewer=actor) for r in rows],
+                "limit": limit,
+                "offset": offset,
+            }
+
+        return self.db.run_write(_tx)
+
+    def reveal_review(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        review_request_id: str,
+    ) -> ReviewRequestRecord:
+        if not self.reload_config().is_human_admin(actor):
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can reveal a sealed review early.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> ReviewRequestRecord:
+            row = conn.execute(
+                "SELECT * FROM review_requests WHERE id = ? AND workspace_id = ?",
+                (review_request_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(
+                    ErrorCode.NOT_FOUND, f"Review request '{review_request_id}' not found."
+                )
+            self._reveal_review_tx(conn, review_request_id, revealed_by=actor)
+            updated = conn.execute(
+                "SELECT * FROM review_requests WHERE id = ?", (review_request_id,)
+            ).fetchone()
+            return self._row_to_review(conn, updated, viewer=actor)
+
+        return self.db.run_write(_tx)
+
+    def _row_to_submission(self, row: sqlite3.Row) -> ReviewSubmissionRecord:
+        return ReviewSubmissionRecord(
+            id=row["id"],
+            review_request_id=row["review_request_id"],
+            workspace_id=row["workspace_id"],
+            reviewer=row["reviewer"],
+            verdict=row["verdict"],
+            severity=row["severity"],
+            summary=row["summary"],
+            evidence=json.loads(row["evidence_json"] or "[]"),
+            file_refs=json.loads(row["file_refs_json"] or "[]"),
+            reproduction_steps=json.loads(row["reproduction_steps_json"] or "[]"),
+            alternative_implementations=json.loads(row["alternative_implementations_json"] or "[]"),
+            confidence=float(row["confidence"]),
+            unresolved_concerns=json.loads(row["unresolved_concerns_json"] or "[]"),
+            visibility_state=row["visibility_state"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _row_to_review(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        viewer: str,
+    ) -> ReviewRequestRecord:
+        reviewers = json.loads(row["reviewers_json"] or "[]")
+        sub_rows = conn.execute(
+            "SELECT * FROM review_submissions WHERE review_request_id = ? ORDER BY created_at ASC",
+            (row["id"],),
+        ).fetchall()
+        submitted = [r["reviewer"] for r in sub_rows]
+        pending = [r for r in reviewers if r not in submitted]
+
+        is_admin = self.reload_config().is_human_admin(viewer)
+        visible_subs: list[ReviewSubmissionRecord] = []
+        for sr in sub_rows:
+            if row["visibility_state"] == "sealed" and not is_admin and sr["reviewer"] != viewer:
+                continue
+            visible_subs.append(self._row_to_submission(sr))
+
+        return ReviewRequestRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            thread_id=row["thread_id"],
+            requested_by=row["requested_by"],
+            title=row["title"],
+            problem_statement=row["problem_statement"],
+            reviewers=reviewers,
+            independent=bool(row["independent"]),
+            visibility_state=row["visibility_state"],
+            reveal_deadline=row["reveal_deadline"],
+            revealed_at=row["revealed_at"],
+            revealed_by=row["revealed_by"],
+            status=row["status"],
+            references=json.loads(row["references_json"] or "[]"),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            submissions=visible_subs,
+            submitted_reviewers=submitted,
+            pending_reviewers=pending,
+        )
+
+    # ---- Objections ----
+
+    def raise_objection(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        target_type: str,
+        target_id: str,
+        summary: str,
+        rationale: str,
+        severity: str = "major",
+        evidence: list[str] | None = None,
+        thread_id: str | None = None,
+    ) -> ObjectionRecord:
+        if severity not in VALID_SEVERITIES:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, f"Invalid severity '{severity}'.")
+
+        def _tx(conn: sqlite3.Connection) -> ObjectionRecord:
+            self.ensure_workspace(conn, ws)
+            tid = self._ensure_thread(conn, ws, thread_id, f"Objection: {summary[:60]}", actor)
+            oid = _new_id("obj")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO objections (
+                    id, workspace_id, thread_id, target_type, target_id, raised_by,
+                    severity, summary, rationale, evidence_json, status, responses_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '[]', ?, ?)
+                """,
+                (
+                    oid,
+                    ws.workspace_id,
+                    tid,
+                    target_type,
+                    target_id,
+                    actor,
+                    severity,
+                    summary.strip(),
+                    rationale,
+                    json.dumps(evidence or []),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM objections WHERE id = ?", (oid,)).fetchone()
+            return self._row_to_objection(row)
+
+        return self.db.run_write(_tx)
+
+    def respond_to_objection(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        objection_id: str,
+        response: str,
+        evidence: list[str] | None = None,
+    ) -> ObjectionRecord:
+        def _tx(conn: sqlite3.Connection) -> ObjectionRecord:
+            row = conn.execute(
+                "SELECT * FROM objections WHERE id = ? AND workspace_id = ?",
+                (objection_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Objection '{objection_id}' not found.")
+            responses = json.loads(row["responses_json"] or "[]")
+            now = utc_now_iso()
+            responses.append(
+                {
+                    "actor": actor,
+                    "response": response,
+                    "evidence": evidence or [],
+                    "created_at": now,
+                }
+            )
+            conn.execute(
+                "UPDATE objections SET responses_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(responses), now, objection_id),
+            )
+            updated = conn.execute("SELECT * FROM objections WHERE id = ?", (objection_id,)).fetchone()
+            return self._row_to_objection(updated)
+
+        return self.db.run_write(_tx)
+
+    def resolve_objection(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        objection_id: str,
+        resolution: str,
+        status: str = "resolved",
+    ) -> ObjectionRecord:
+        if status not in {"resolved", "withdrawn", "overruled_by_human"}:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                "status must be one of: resolved, withdrawn, overruled_by_human.",
+            )
+        if status == "overruled_by_human" and not self.reload_config().is_human_admin(actor):
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can mark an objection as overruled_by_human.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> ObjectionRecord:
+            row = conn.execute(
+                "SELECT * FROM objections WHERE id = ? AND workspace_id = ?",
+                (objection_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Objection '{objection_id}' not found.")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE objections
+                SET status = ?, resolution = ?, resolved_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, resolution, actor, now, objection_id),
+            )
+            updated = conn.execute("SELECT * FROM objections WHERE id = ?", (objection_id,)).fetchone()
+            return self._row_to_objection(updated)
+
+        return self.db.run_write(_tx)
+
+    def list_objections(
+        self,
+        ws: ResolvedWorkspace,
+        status: str | None = None,
+        target_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws.workspace_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if target_id:
+            clauses.append("target_id = ?")
+            params.append(target_id)
+        where = " AND ".join(clauses)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM objections WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return {
+            "objections": [self._row_to_objection(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @staticmethod
+    def _row_to_objection(row: sqlite3.Row) -> ObjectionRecord:
+        return ObjectionRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            thread_id=row["thread_id"],
+            target_type=row["target_type"],
+            target_id=row["target_id"],
+            raised_by=row["raised_by"],
+            severity=row["severity"],
+            summary=row["summary"],
+            rationale=row["rationale"],
+            evidence=json.loads(row["evidence_json"] or "[]"),
+            status=row["status"],
+            responses=json.loads(row["responses_json"] or "[]"),
+            resolution=row["resolution"],
+            resolved_by=row["resolved_by"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # ---- Consensus ----
+
+    def request_consensus(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        topic: str,
+        proposal: str,
+        participants: list[str],
+        thread_id: str | None = None,
+    ) -> ConsensusRecord:
+        clean_parts = sorted({p.strip() for p in participants if p and p.strip()})
+        if not clean_parts:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "At least one participant is required.")
+
+        def _tx(conn: sqlite3.Connection) -> ConsensusRecord:
+            self.ensure_workspace(conn, ws)
+            tid = self._ensure_thread(conn, ws, thread_id, f"Consensus: {topic[:60]}", actor)
+            cid = _new_id("con")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO consensus_requests (
+                    id, workspace_id, thread_id, created_by, topic, proposal,
+                    participants_json, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                """,
+                (cid, ws.workspace_id, tid, actor, topic.strip(), proposal, json.dumps(clean_parts), now, now),
+            )
+            row = conn.execute("SELECT * FROM consensus_requests WHERE id = ?", (cid,)).fetchone()
+            return self._row_to_consensus(conn, row)
+
+        return self.db.run_write(_tx)
+
+    def submit_vote(
+        self,
+        ws: ResolvedWorkspace,
+        voter: str,
+        consensus_id: str,
+        vote: str,
+        rationale: str,
+        conditions: list[str] | None = None,
+    ) -> ConsensusRecord:
+        if vote not in VALID_VOTES:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid vote '{vote}'. Allowed: {sorted(VALID_VOTES)}.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> ConsensusRecord:
+            req = conn.execute(
+                "SELECT * FROM consensus_requests WHERE id = ? AND workspace_id = ?",
+                (consensus_id, ws.workspace_id),
+            ).fetchone()
+            if req is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Consensus '{consensus_id}' not found.")
+            now = utc_now_iso()
+            existing = conn.execute(
+                "SELECT id FROM consensus_votes WHERE consensus_id = ? AND voter = ?",
+                (consensus_id, voter),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE consensus_votes
+                    SET vote = ?, rationale = ?, conditions_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (vote, rationale, json.dumps(conditions or []), now, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO consensus_votes (
+                        id, consensus_id, workspace_id, voter, vote, rationale,
+                        conditions_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        _new_id("vot"),
+                        consensus_id,
+                        ws.workspace_id,
+                        voter,
+                        vote,
+                        rationale,
+                        json.dumps(conditions or []),
+                        now,
+                        now,
+                    ),
+                )
+
+            # Recompute consensus status
+            participants = set(json.loads(req["participants_json"] or "[]"))
+            votes = conn.execute(
+                "SELECT voter, vote FROM consensus_votes WHERE consensus_id = ?",
+                (consensus_id,),
+            ).fetchall()
+            voters = {v["voter"] for v in votes}
+            vote_values = [v["vote"] for v in votes]
+            if participants.issubset(voters):
+                if "reject" in vote_values:
+                    new_status = "deadlocked"
+                elif all(v in ("approve", "approve_with_conditions") for v in vote_values):
+                    new_status = "reached"
+                else:
+                    new_status = "completed_mixed"
+                conn.execute(
+                    "UPDATE consensus_requests SET status = ?, updated_at = ? WHERE id = ?",
+                    (new_status, now, consensus_id),
+                )
+            updated = conn.execute(
+                "SELECT * FROM consensus_requests WHERE id = ?", (consensus_id,)
+            ).fetchone()
+            return self._row_to_consensus(conn, updated)
+
+        return self.db.run_write(_tx)
+
+    def get_consensus_status(
+        self,
+        ws: ResolvedWorkspace,
+        consensus_id: str,
+    ) -> ConsensusRecord:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM consensus_requests WHERE id = ? AND workspace_id = ?",
+                (consensus_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Consensus '{consensus_id}' not found.")
+            return self._row_to_consensus(conn, row)
+
+    @staticmethod
+    def _row_to_consensus(conn: sqlite3.Connection, row: sqlite3.Row) -> ConsensusRecord:
+        participants = json.loads(row["participants_json"] or "[]")
+        vote_rows = conn.execute(
+            "SELECT * FROM consensus_votes WHERE consensus_id = ? ORDER BY created_at ASC",
+            (row["id"],),
+        ).fetchall()
+        votes = [
+            {
+                "id": v["id"],
+                "voter": v["voter"],
+                "vote": v["vote"],
+                "rationale": v["rationale"],
+                "conditions": json.loads(v["conditions_json"] or "[]"),
+                "created_at": v["created_at"],
+                "updated_at": v["updated_at"],
+            }
+            for v in vote_rows
+        ]
+        counts: dict[str, int] = {}
+        for v in votes:
+            counts[v["vote"]] = counts.get(v["vote"], 0) + 1
+        voted = {v["voter"] for v in votes}
+        return ConsensusRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            thread_id=row["thread_id"],
+            created_by=row["created_by"],
+            topic=row["topic"],
+            proposal=row["proposal"],
+            participants=participants,
+            status=row["status"],
+            votes=votes,
+            summary={
+                "counts": counts,
+                "pending_voters": [p for p in participants if p not in voted],
+            },
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # ---- Escalations ----
+
+    def escalate_to_human(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        title: str,
+        summary: str,
+        options: list[str] | None = None,
+        positions: dict[str, Any] | None = None,
+        priority: str = "high",
+        thread_id: str | None = None,
+    ) -> EscalationRecord:
+        if priority not in VALID_PRIORITIES:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, f"Invalid priority '{priority}'.")
+        admin_id = self.reload_config().human_admin_id
+
+        def _tx(conn: sqlite3.Connection) -> EscalationRecord:
+            self.ensure_workspace(conn, ws)
+            tid = self._ensure_thread(conn, ws, thread_id, f"Escalation: {title[:60]}", actor)
+            eid = _new_id("esc")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO escalations (
+                    id, workspace_id, thread_id, escalated_by, title, summary,
+                    options_json, positions_json, priority, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                """,
+                (
+                    eid,
+                    ws.workspace_id,
+                    tid,
+                    actor,
+                    title.strip(),
+                    summary,
+                    json.dumps(options or []),
+                    json.dumps(positions or {}),
+                    priority,
+                    now,
+                    now,
+                ),
+            )
+            # Also deliver an inbox message to the human administrator
+            mid = _new_id("msg")
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, workspace_id, thread_id, sender, subject, body,
+                    priority, kind, visibility_state, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'escalation', 'visible', ?)
+                """,
+                (
+                    mid,
+                    ws.workspace_id,
+                    tid,
+                    actor,
+                    f"[ESCALATION] {title.strip()}",
+                    f"Escalation ID: {eid}\n\n{summary}",
+                    priority,
+                    now,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
+                (mid, admin_id),
+            )
+            row = conn.execute("SELECT * FROM escalations WHERE id = ?", (eid,)).fetchone()
+            return self._row_to_escalation(row)
+
+        return self.db.run_write(_tx)
+
+    def list_escalations(
+        self,
+        ws: ResolvedWorkspace,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws.workspace_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM escalations WHERE {where} ORDER BY created_at DESC LIMIT ?",
+                [*params, limit],
+            ).fetchall()
+        return {"escalations": [self._row_to_escalation(r) for r in rows]}
+
+    def resolve_escalation(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        escalation_id: str,
+        resolution: str,
+    ) -> EscalationRecord:
+        if not self.reload_config().is_human_admin(actor):
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can resolve escalations.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> EscalationRecord:
+            row = conn.execute(
+                "SELECT * FROM escalations WHERE id = ? AND workspace_id = ?",
+                (escalation_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Escalation '{escalation_id}' not found.")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE escalations
+                SET status = 'resolved', resolution = ?, resolved_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (resolution, actor, now, escalation_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM escalations WHERE id = ?", (escalation_id,)
+            ).fetchone()
+            return self._row_to_escalation(updated)
+
+        return self.db.run_write(_tx)
+
+    @staticmethod
+    def _row_to_escalation(row: sqlite3.Row) -> EscalationRecord:
+        return EscalationRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            thread_id=row["thread_id"],
+            escalated_by=row["escalated_by"],
+            title=row["title"],
+            summary=row["summary"],
+            options=json.loads(row["options_json"] or "[]"),
+            positions=json.loads(row["positions_json"] or "{}"),
+            priority=row["priority"],
+            status=row["status"],
+            resolution=row["resolution"],
+            resolved_by=row["resolved_by"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # =========================================================================
+    # 4. PERSISTENT KNOWLEDGE (8 tools)
+    # =========================================================================
+
+    def record_decision(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        title: str,
+        summary: str,
+        rationale: str,
+        alternatives: list[str] | None = None,
+        tradeoffs: list[str] | None = None,
+        evidence: list[str] | None = None,
+        participants: list[str] | None = None,
+        dissenting_opinions: list[dict[str, Any]] | None = None,
+        approve_immediately: bool = False,
+    ) -> DecisionRecord:
+        is_admin = self.reload_config().is_human_admin(actor)
+        if approve_immediately and not is_admin:
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can create binding human_approved_decision records.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> DecisionRecord:
+            self.ensure_workspace(conn, ws)
+            did = _new_id("dec")
+            now = utc_now_iso()
+            status = "approved" if approve_immediately else "proposed"
+            decision_type = "human_approved_decision" if approve_immediately else "proposal"
+            approved_by = actor if approve_immediately else None
+            approved_at = now if approve_immediately else None
+            conn.execute(
+                """
+                INSERT INTO decisions (
+                    id, workspace_id, title, status, decision_type, summary, rationale,
+                    alternatives_json, tradeoffs_json, evidence_json, participants_json,
+                    dissenting_opinions_json, proposed_by, approved_by, approved_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did,
+                    ws.workspace_id,
+                    title.strip(),
+                    status,
+                    decision_type,
+                    summary,
+                    rationale,
+                    json.dumps(alternatives or []),
+                    json.dumps(tradeoffs or []),
+                    json.dumps(evidence or []),
+                    json.dumps(participants or [actor]),
+                    json.dumps(dissenting_opinions or []),
+                    actor,
+                    approved_by,
+                    approved_at,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
+            return self._row_to_decision(row)
+
+        return self.db.run_write(_tx)
+
+    def approve_decision(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        decision_id: str,
+    ) -> DecisionRecord:
+        if not self.reload_config().is_human_admin(actor):
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can approve binding decisions.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> DecisionRecord:
+            row = conn.execute(
+                "SELECT * FROM decisions WHERE id = ? AND workspace_id = ?",
+                (decision_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Decision '{decision_id}' not found.")
+            if row["status"] == "superseded":
+                raise SiftError(
+                    ErrorCode.CONFLICT,
+                    f"Decision '{decision_id}' was already superseded by '{row['superseded_by_decision_id']}'.",
+                )
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE decisions
+                SET status = 'approved', decision_type = 'human_approved_decision',
+                    approved_by = ?, approved_at = ?
+                WHERE id = ?
+                """,
+                (actor, now, decision_id),
+            )
+            updated = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+            return self._row_to_decision(updated)
+
+        return self.db.run_write(_tx)
+
+    def get_decision(self, ws: ResolvedWorkspace, decision_id: str) -> DecisionRecord:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM decisions WHERE id = ? AND workspace_id = ?",
+                (decision_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Decision '{decision_id}' not found.")
+            return self._row_to_decision(row)
+
+    def list_decisions(
+        self,
+        ws: ResolvedWorkspace,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws.workspace_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM decisions WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return {
+            "decisions": [self._row_to_decision(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def supersede_decision(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        old_decision_id: str,
+        title: str,
+        summary: str,
+        rationale: str,
+        alternatives: list[str] | None = None,
+        tradeoffs: list[str] | None = None,
+        evidence: list[str] | None = None,
+        participants: list[str] | None = None,
+        dissenting_opinions: list[dict[str, Any]] | None = None,
+        approve_immediately: bool = False,
+    ) -> dict[str, Any]:
+        """Append-only supersession: old decision stays immutable except status/link."""
+        is_admin = self.reload_config().is_human_admin(actor)
+        if approve_immediately and not is_admin:
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can approve a superseding decision immediately.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            old = conn.execute(
+                "SELECT * FROM decisions WHERE id = ? AND workspace_id = ?",
+                (old_decision_id, ws.workspace_id),
+            ).fetchone()
+            if old is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Decision '{old_decision_id}' not found.")
+            if old["superseded_by_decision_id"]:
+                raise SiftError(
+                    ErrorCode.CONFLICT,
+                    f"Decision '{old_decision_id}' is already superseded by '{old['superseded_by_decision_id']}'.",
+                )
+            new_id = _new_id("dec")
+            now = utc_now_iso()
+            status = "approved" if approve_immediately else "proposed"
+            decision_type = "human_approved_decision" if approve_immediately else "proposal"
+            conn.execute(
+                """
+                INSERT INTO decisions (
+                    id, workspace_id, title, status, decision_type, summary, rationale,
+                    alternatives_json, tradeoffs_json, evidence_json, participants_json,
+                    dissenting_opinions_json, proposed_by, approved_by, approved_at,
+                    supersedes_decision_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    ws.workspace_id,
+                    title.strip(),
+                    status,
+                    decision_type,
+                    summary,
+                    rationale,
+                    json.dumps(alternatives or []),
+                    json.dumps(tradeoffs or []),
+                    json.dumps(evidence or []),
+                    json.dumps(participants or [actor]),
+                    json.dumps(dissenting_opinions or []),
+                    actor,
+                    actor if approve_immediately else None,
+                    now if approve_immediately else None,
+                    old_decision_id,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE decisions
+                SET status = 'superseded', superseded_by_decision_id = ?
+                WHERE id = ?
+                """,
+                (new_id, old_decision_id),
+            )
+            old_updated = conn.execute(
+                "SELECT * FROM decisions WHERE id = ?", (old_decision_id,)
+            ).fetchone()
+            new_row = conn.execute("SELECT * FROM decisions WHERE id = ?", (new_id,)).fetchone()
+            return {
+                "superseded_decision": self._row_to_decision(old_updated),
+                "new_decision": self._row_to_decision(new_row),
+            }
+
+        return self.db.run_write(_tx)
+
+    @staticmethod
+    def _row_to_decision(row: sqlite3.Row) -> DecisionRecord:
+        return DecisionRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            title=row["title"],
+            status=row["status"],
+            decision_type=row["decision_type"],
+            summary=row["summary"],
+            rationale=row["rationale"],
+            alternatives=json.loads(row["alternatives_json"] or "[]"),
+            tradeoffs=json.loads(row["tradeoffs_json"] or "[]"),
+            evidence=json.loads(row["evidence_json"] or "[]"),
+            participants=json.loads(row["participants_json"] or "[]"),
+            dissenting_opinions=json.loads(row["dissenting_opinions_json"] or "[]"),
+            proposed_by=row["proposed_by"],
+            approved_by=row["approved_by"],
+            approved_at=row["approved_at"],
+            supersedes_decision_id=row["supersedes_decision_id"],
+            superseded_by_decision_id=row["superseded_by_decision_id"],
+            created_at=row["created_at"],
+        )
+
+    def record_finding(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        epistemic_type: str,
+        title: str,
+        content: str,
+        evidence: list[str] | None = None,
+        file_refs: list[dict[str, Any]] | None = None,
+        tags: list[str] | None = None,
+        confidence: float = 0.7,
+    ) -> FindingRecord:
+        if epistemic_type not in VALID_EPISTEMIC_TYPES:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid epistemic_type '{epistemic_type}'. Must be one of {sorted(VALID_EPISTEMIC_TYPES)}.",
+            )
+        if not (0.0 <= float(confidence) <= 1.0):
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Confidence must be between 0.0 and 1.0.")
+
+        def _tx(conn: sqlite3.Connection) -> FindingRecord:
+            self.ensure_workspace(conn, ws)
+            fid = _new_id("fnd")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO findings (
+                    id, workspace_id, author, epistemic_type, title, content,
+                    evidence_json, file_refs_json, tags_json, confidence, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fid,
+                    ws.workspace_id,
+                    actor,
+                    epistemic_type,
+                    title.strip(),
+                    content,
+                    json.dumps(evidence or []),
+                    json.dumps(file_refs or []),
+                    json.dumps(tags or []),
+                    float(confidence),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM findings WHERE id = ?", (fid,)).fetchone()
+            return self._row_to_finding(row)
+
+        return self.db.run_write(_tx)
+
+    def search_knowledge(
+        self,
+        ws: ResolvedWorkspace,
+        query: str,
+        epistemic_type: str | None = None,
+        include_decisions: bool = True,
+        include_findings: bool = True,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        like = f"%{query}%"
+        decisions: list[DecisionRecord] = []
+        findings: list[FindingRecord] = []
+        with self.db.read_connection() as conn:
+            if include_decisions:
+                d_rows = conn.execute(
+                    """
+                    SELECT * FROM decisions
+                    WHERE workspace_id = ?
+                      AND (title LIKE ? OR summary LIKE ? OR rationale LIKE ?)
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (ws.workspace_id, like, like, like, limit),
+                ).fetchall()
+                decisions = [self._row_to_decision(r) for r in d_rows]
+
+            if include_findings:
+                clauses = [
+                    "workspace_id = ?",
+                    "(title LIKE ? OR content LIKE ? OR tags_json LIKE ?)",
+                ]
+                params: list[Any] = [ws.workspace_id, like, like, like]
+                if epistemic_type:
+                    clauses.append("epistemic_type = ?")
+                    params.append(epistemic_type)
+                where = " AND ".join(clauses)
+                f_rows = conn.execute(
+                    f"SELECT * FROM findings WHERE {where} ORDER BY created_at DESC LIMIT ?",
+                    [*params, limit],
+                ).fetchall()
+                findings = [self._row_to_finding(r) for r in f_rows]
+
+        return {"query": query, "decisions": decisions, "findings": findings}
+
+    @staticmethod
+    def _row_to_finding(row: sqlite3.Row) -> FindingRecord:
+        return FindingRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            author=row["author"],
+            epistemic_type=row["epistemic_type"],
+            title=row["title"],
+            content=row["content"],
+            evidence=json.loads(row["evidence_json"] or "[]"),
+            file_refs=json.loads(row["file_refs_json"] or "[]"),
+            tags=json.loads(row["tags_json"] or "[]"),
+            confidence=float(row["confidence"]),
+            created_at=row["created_at"],
+        )
+
+    def get_project_context(self, ws: ResolvedWorkspace) -> ProjectContextRecord:
+        def _tx(conn: sqlite3.Connection) -> ProjectContextRecord:
+            self.ensure_workspace(conn, ws)
+            row = conn.execute(
+                "SELECT * FROM project_context WHERE workspace_id = ?", (ws.workspace_id,)
+            ).fetchone()
+            if row is None:
+                now = utc_now_iso()
+                conn.execute(
+                    """
+                    INSERT INTO project_context (workspace_id, updated_at)
+                    VALUES (?, ?)
+                    """,
+                    (ws.workspace_id, now),
+                )
+                row = conn.execute(
+                    "SELECT * FROM project_context WHERE workspace_id = ?", (ws.workspace_id,)
+                ).fetchone()
+            return ProjectContextRecord(
+                workspace_id=ws.workspace_id,
+                workspace_path=str(ws.workspace_path),
+                project_name=ws.project_name,
+                summary=row["summary"],
+                architecture_notes=row["architecture_notes"],
+                conventions=json.loads(row["conventions_json"] or "[]"),
+                active_priorities=json.loads(row["active_priorities_json"] or "[]"),
+                metadata=json.loads(row["metadata_json"] or "{}"),
+                updated_by=row["updated_by"],
+                updated_at=row["updated_at"],
+            )
+
+        return self.db.run_write(_tx)
+
+    def update_project_context(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        summary: str | None = None,
+        architecture_notes: str | None = None,
+        conventions: list[str] | None = None,
+        active_priorities: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ProjectContextRecord:
+        def _tx(conn: sqlite3.Connection) -> ProjectContextRecord:
+            self.ensure_workspace(conn, ws)
+            existing = conn.execute(
+                "SELECT * FROM project_context WHERE workspace_id = ?", (ws.workspace_id,)
+            ).fetchone()
+            now = utc_now_iso()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO project_context (
+                        workspace_id, summary, architecture_notes, conventions_json,
+                        active_priorities_json, metadata_json, updated_by, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ws.workspace_id,
+                        summary or "",
+                        architecture_notes or "",
+                        json.dumps(conventions or []),
+                        json.dumps(active_priorities or []),
+                        json.dumps(metadata or {}),
+                        actor,
+                        now,
+                    ),
+                )
+            else:
+                new_summary = summary if summary is not None else existing["summary"]
+                new_arch = (
+                    architecture_notes
+                    if architecture_notes is not None
+                    else existing["architecture_notes"]
+                )
+                new_conv = (
+                    json.dumps(conventions)
+                    if conventions is not None
+                    else existing["conventions_json"]
+                )
+                new_prio = (
+                    json.dumps(active_priorities)
+                    if active_priorities is not None
+                    else existing["active_priorities_json"]
+                )
+                new_meta = (
+                    json.dumps(metadata) if metadata is not None else existing["metadata_json"]
+                )
+                conn.execute(
+                    """
+                    UPDATE project_context
+                    SET summary = ?, architecture_notes = ?, conventions_json = ?,
+                        active_priorities_json = ?, metadata_json = ?, updated_by = ?, updated_at = ?
+                    WHERE workspace_id = ?
+                    """,
+                    (new_summary, new_arch, new_conv, new_prio, new_meta, actor, now, ws.workspace_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM project_context WHERE workspace_id = ?", (ws.workspace_id,)
+            ).fetchone()
+            return ProjectContextRecord(
+                workspace_id=ws.workspace_id,
+                workspace_path=str(ws.workspace_path),
+                project_name=ws.project_name,
+                summary=row["summary"],
+                architecture_notes=row["architecture_notes"],
+                conventions=json.loads(row["conventions_json"] or "[]"),
+                active_priorities=json.loads(row["active_priorities_json"] or "[]"),
+                metadata=json.loads(row["metadata_json"] or "{}"),
+                updated_by=row["updated_by"],
+                updated_at=row["updated_at"],
+            )
+
+        return self.db.run_write(_tx)
+
+    # =========================================================================
+    # 5. COORDINATION (8 tools)
+    # =========================================================================
+
+    def register_session(
+        self,
+        ws: ResolvedWorkspace,
+        agent_id: str,
+        session_id: str | None = None,
+        pid: int | None = None,
+        client_info: dict[str, Any] | None = None,
+    ) -> AgentSessionRecord:
+        sid = session_id or _new_id("ses")
+
+        def _tx(conn: sqlite3.Connection) -> AgentSessionRecord:
+            self.ensure_workspace(conn, ws)
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO agent_sessions (
+                    session_id, agent_id, workspace_id, pid, client_info_json,
+                    status, started_at, last_heartbeat_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    pid = excluded.pid,
+                    client_info_json = excluded.client_info_json,
+                    status = 'active',
+                    last_heartbeat_at = excluded.last_heartbeat_at
+                """,
+                (
+                    sid,
+                    agent_id,
+                    ws.workspace_id,
+                    pid or os.getpid(),
+                    json.dumps(client_info or {}),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM agent_sessions WHERE session_id = ?", (sid,)
+            ).fetchone()
+            return self._row_to_session(row, ws)
+
+        return self.db.run_write(_tx)
+
+    def heartbeat(
+        self,
+        ws: ResolvedWorkspace,
+        agent_id: str,
+        session_id: str,
+        status: str = "active",
+    ) -> AgentSessionRecord:
+        def _tx(conn: sqlite3.Connection) -> AgentSessionRecord:
+            row = conn.execute(
+                "SELECT * FROM agent_sessions WHERE session_id = ? AND workspace_id = ?",
+                (session_id, ws.workspace_id),
+            ).fetchone()
+            if row is None:
+                return self.register_session(ws, agent_id=agent_id, session_id=session_id)
+            if row["agent_id"] != agent_id:
+                raise SiftError(
+                    ErrorCode.AUTHORIZATION_ERROR,
+                    f"Session '{session_id}' belongs to '{row['agent_id']}', not '{agent_id}'.",
+                )
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE agent_sessions SET status = ?, last_heartbeat_at = ? WHERE session_id = ?",
+                (status, now, session_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM agent_sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            return self._row_to_session(updated, ws)
+
+        return self.db.run_write(_tx)
+
+    def list_active_agents(
+        self,
+        ws: ResolvedWorkspace,
+        stale_after_seconds: int = 300,
+    ) -> dict[str, Any]:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)
+        ).isoformat().replace("+00:00", "Z")
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agent_sessions
+                WHERE workspace_id = ? AND last_heartbeat_at >= ?
+                ORDER BY last_heartbeat_at DESC
+                """,
+                (ws.workspace_id, cutoff),
+            ).fetchall()
+        return {
+            "workspace_id": ws.workspace_id,
+            "project_name": ws.project_name,
+            "sessions": [self._row_to_session(r, ws) for r in rows],
+            "stale_after_seconds": stale_after_seconds,
+        }
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row, ws: ResolvedWorkspace) -> AgentSessionRecord:
+        return AgentSessionRecord(
+            session_id=row["session_id"],
+            agent_id=row["agent_id"],
+            workspace_id=row["workspace_id"],
+            workspace_path=str(ws.workspace_path),
+            project_name=ws.project_name,
+            pid=row["pid"],
+            client_info=json.loads(row["client_info_json"] or "{}"),
+            status=row["status"],
+            started_at=row["started_at"],
+            last_heartbeat_at=row["last_heartbeat_at"],
+        )
+
+    # ---- Advisory File Leases ----
+
+    def _expire_stale_leases(self, conn: sqlite3.Connection, workspace_id: str) -> int:
+        now = utc_now_iso()
+        cur = conn.execute(
+            """
+            UPDATE file_leases
+            SET status = 'expired', released_at = ?
+            WHERE workspace_id = ? AND status = 'active' AND expires_at <= ?
+            """,
+            (now, workspace_id, now),
+        )
+        return cur.rowcount
+
+    def acquire_file_lease(
+        self,
+        ws: ResolvedWorkspace,
+        owner: str,
+        file_path: str,
+        ttl_seconds: int = 300,
+        purpose: str = "",
+        session_id: str | None = None,
+    ) -> FileLeaseRecord:
+        norm_path = normalize_relative_path(file_path)
+        if ttl_seconds < 1 or ttl_seconds > 86400:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "ttl_seconds must be between 1 and 86400.")
+
+        def _tx(conn: sqlite3.Connection) -> FileLeaseRecord:
+            self.ensure_workspace(conn, ws)
+            self._expire_stale_leases(conn, ws.workspace_id)
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat().replace("+00:00", "Z")
+            expires_at = (now_dt + timedelta(seconds=ttl_seconds)).isoformat().replace("+00:00", "Z")
+
+            existing = conn.execute(
+                """
+                SELECT * FROM file_leases
+                WHERE workspace_id = ? AND file_path = ? AND status = 'active'
+                """,
+                (ws.workspace_id, norm_path),
+            ).fetchone()
+            if existing is not None:
+                if existing["owner"] == owner:
+                    conn.execute(
+                        """
+                        UPDATE file_leases
+                        SET expires_at = ?, purpose = ?, session_id = COALESCE(?, session_id)
+                        WHERE id = ?
+                        """,
+                        (expires_at, purpose or existing["purpose"], session_id, existing["id"]),
+                    )
+                    updated = conn.execute(
+                        "SELECT * FROM file_leases WHERE id = ?", (existing["id"],)
+                    ).fetchone()
+                    return self._row_to_lease(updated)
+                raise SiftError(
+                    ErrorCode.LEASE_CONFLICT,
+                    f"File '{norm_path}' is currently leased by '{existing['owner']}' until {existing['expires_at']}.",
+                    {
+                        "file_path": norm_path,
+                        "current_owner": existing["owner"],
+                        "expires_at": existing["expires_at"],
+                        "lease_id": existing["id"],
+                    },
+                )
+
+            lid = _new_id("lse")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO file_leases (
+                        id, workspace_id, file_path, owner, session_id,
+                        purpose, status, acquired_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    """,
+                    (lid, ws.workspace_id, norm_path, owner, session_id, purpose, now, expires_at),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise SiftError(
+                    ErrorCode.LEASE_CONFLICT,
+                    f"Concurrent lease acquisition conflict for '{norm_path}'.",
+                    {"file_path": norm_path},
+                ) from exc
+            row = conn.execute("SELECT * FROM file_leases WHERE id = ?", (lid,)).fetchone()
+            return self._row_to_lease(row)
+
+        return self.db.run_write(_tx)
+
+    def renew_file_lease(
+        self,
+        ws: ResolvedWorkspace,
+        owner: str,
+        file_path: str,
+        ttl_seconds: int = 300,
+    ) -> FileLeaseRecord:
+        norm_path = normalize_relative_path(file_path)
+        if ttl_seconds < 1 or ttl_seconds > 86400:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "ttl_seconds must be between 1 and 86400.")
+
+        def _tx(conn: sqlite3.Connection) -> FileLeaseRecord:
+            self._expire_stale_leases(conn, ws.workspace_id)
+            row = conn.execute(
+                """
+                SELECT * FROM file_leases
+                WHERE workspace_id = ? AND file_path = ? AND status = 'active'
+                """,
+                (ws.workspace_id, norm_path),
+            ).fetchone()
+            if row is None:
+                raise SiftError(
+                    ErrorCode.NOT_FOUND, f"No active lease found for '{norm_path}'."
+                )
+            if row["owner"] != owner and not self.reload_config().is_human_admin(owner):
+                raise SiftError(
+                    ErrorCode.AUTHORIZATION_ERROR,
+                    f"Lease for '{norm_path}' is owned by '{row['owner']}', not '{owner}'.",
+                )
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+            ).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "UPDATE file_leases SET expires_at = ? WHERE id = ?", (expires_at, row["id"])
+            )
+            updated = conn.execute(
+                "SELECT * FROM file_leases WHERE id = ?", (row["id"],)
+            ).fetchone()
+            return self._row_to_lease(updated)
+
+        return self.db.run_write(_tx)
+
+    def release_file_lease(
+        self,
+        ws: ResolvedWorkspace,
+        owner: str,
+        file_path: str,
+    ) -> dict[str, Any]:
+        norm_path = normalize_relative_path(file_path)
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._expire_stale_leases(conn, ws.workspace_id)
+            row = conn.execute(
+                """
+                SELECT * FROM file_leases
+                WHERE workspace_id = ? AND file_path = ? AND status = 'active'
+                """,
+                (ws.workspace_id, norm_path),
+            ).fetchone()
+            if row is None:
+                return {"released": False, "file_path": norm_path, "reason": "no_active_lease"}
+            if row["owner"] != owner and not self.reload_config().is_human_admin(owner):
+                raise SiftError(
+                    ErrorCode.AUTHORIZATION_ERROR,
+                    f"Cannot release lease owned by '{row['owner']}'.",
+                )
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE file_leases SET status = 'released', released_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            updated = conn.execute(
+                "SELECT * FROM file_leases WHERE id = ?", (row["id"],)
+            ).fetchone()
+            return {"released": True, "lease": self._row_to_lease(updated)}
+
+        return self.db.run_write(_tx)
+
+    def list_file_leases(
+        self,
+        ws: ResolvedWorkspace,
+        active_only: bool = True,
+    ) -> dict[str, Any]:
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._expire_stale_leases(conn, ws.workspace_id)
+            clause = "AND status = 'active'" if active_only else ""
+            rows = conn.execute(
+                f"""
+                SELECT * FROM file_leases
+                WHERE workspace_id = ? {clause}
+                ORDER BY acquired_at DESC
+                """,
+                (ws.workspace_id,),
+            ).fetchall()
+            return {
+                "advisory_notice": "File leases are advisory locks for cooperating agents.",
+                "leases": [self._row_to_lease(r) for r in rows],
+            }
+
+        return self.db.run_write(_tx)
+
+    @staticmethod
+    def _row_to_lease(row: sqlite3.Row) -> FileLeaseRecord:
+        return FileLeaseRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            file_path=row["file_path"],
+            owner=row["owner"],
+            session_id=row["session_id"],
+            purpose=row["purpose"],
+            status=row["status"],
+            acquired_at=row["acquired_at"],
+            expires_at=row["expires_at"],
+            released_at=row["released_at"],
+        )
+
+    def get_project_status(self, ws: ResolvedWorkspace) -> dict[str, Any]:
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self.ensure_workspace(conn, ws)
+            self._expire_stale_leases(conn, ws.workspace_id)
+            self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+
+            def _count(sql: str, *args: Any) -> int:
+                return int(conn.execute(sql, args).fetchone()[0])
+
+            return {
+                "workspace_id": ws.workspace_id,
+                "workspace_path": str(ws.workspace_path),
+                "project_name": ws.project_name,
+                "counts": {
+                    "threads": _count(
+                        "SELECT COUNT(*) FROM threads WHERE workspace_id = ?", ws.workspace_id
+                    ),
+                    "messages": _count(
+                        "SELECT COUNT(*) FROM messages WHERE workspace_id = ?", ws.workspace_id
+                    ),
+                    "open_tasks": _count(
+                        "SELECT COUNT(*) FROM tasks WHERE workspace_id = ? AND status NOT IN ('completed')",
+                        ws.workspace_id,
+                    ),
+                    "open_reviews": _count(
+                        "SELECT COUNT(*) FROM review_requests WHERE workspace_id = ? AND status = 'open'",
+                        ws.workspace_id,
+                    ),
+                    "sealed_reviews": _count(
+                        "SELECT COUNT(*) FROM review_requests WHERE workspace_id = ? AND visibility_state = 'sealed'",
+                        ws.workspace_id,
+                    ),
+                    "open_objections": _count(
+                        "SELECT COUNT(*) FROM objections WHERE workspace_id = ? AND status = 'open'",
+                        ws.workspace_id,
+                    ),
+                    "open_escalations": _count(
+                        "SELECT COUNT(*) FROM escalations WHERE workspace_id = ? AND status = 'open'",
+                        ws.workspace_id,
+                    ),
+                    "approved_decisions": _count(
+                        "SELECT COUNT(*) FROM decisions WHERE workspace_id = ? AND status = 'approved'",
+                        ws.workspace_id,
+                    ),
+                    "active_leases": _count(
+                        "SELECT COUNT(*) FROM file_leases WHERE workspace_id = ? AND status = 'active'",
+                        ws.workspace_id,
+                    ),
+                    "queued_dispatch_jobs": _count(
+                        "SELECT COUNT(*) FROM dispatch_jobs WHERE workspace_id = ? AND status IN ('queued', 'running')",
+                        ws.workspace_id,
+                    ),
+                },
+                "worker": self.worker_status_summary(),
+            }
+
+        return self.db.run_write(_tx)
+
+    # =========================================================================
+    # 6. MODEL DISCOVERY, PROFILING & AUTOMATED DISPATCH (7 tools)
+    # =========================================================================
+
+    def worker_status_summary(self) -> dict[str, Any]:
+        cfg = self.reload_config()
+        pid = None
+        running = False
+        if self.paths.worker_pid_path.exists():
+            try:
+                pid = int(self.paths.worker_pid_path.read_text(encoding="utf-8").strip())
+                running = is_pid_alive(pid)
+            except Exception:
+                pid = None
+                running = False
+        return {
+            "enabled": cfg.worker.enabled,
+            "running": running,
+            "pid": pid if running else None,
+            "allowed_agents": cfg.worker.allowed_agents,
+            "allowed_workspaces": cfg.worker.allowed_workspaces,
+            "allowed_workspace_bases": cfg.worker.allowed_workspace_bases,
+            "allowed_job_types": cfg.worker.allowed_job_types,
+            "allowed_models": cfg.worker.allowed_models,
+            "max_effort": cfg.worker.max_effort,
+            "max_discussion_rounds": cfg.worker.max_discussion_rounds,
+            "max_concurrent_jobs": cfg.worker.max_concurrent_jobs,
+        }
+
+    def list_available_models(
+        self,
+        provider: str | None = None,
+        include_unavailable: bool = False,
+    ) -> dict[str, Any]:
+        models = self.catalog.list_models(
+            provider=provider,
+            include_unavailable=include_unavailable,
+            sync_passive=True,
+        )
+        unprofiled_main = [
+            {"provider": m.provider, "model_id": m.model_id, "display_name": m.display_name}
+            for m in models
+            if m.section == "main" and not m.profile_summary and m.is_available
+        ]
+        probes = {
+            name: adapter.probe()
+            for name, adapter in self.provider_registry.items()
+            if provider is None or name == provider
+        }
+        return {
+            "models": models,
+            "unprofiled_main_models": unprofiled_main,
+            "providers": probes,
+            "worker": self.worker_status_summary(),
+        }
+
+    def upsert_model_profile(
+        self,
+        actor: str,
+        provider: str,
+        model_id: str,
+        profile_summary: str,
+        strengths: list[str] | None = None,
+        weaknesses: list[str] | None = None,
+        recommended_tasks: list[str] | None = None,
+        speed_tier: str | None = None,
+        cost_tier: str | None = None,
+        effort_by_task: dict[str, str] | None = None,
+        source_urls: list[str] | None = None,
+    ) -> ModelProfileRecord:
+        return self.catalog.upsert_profile(
+            provider=provider,
+            model_id=model_id,
+            profile_summary=profile_summary,
+            strengths=strengths,
+            weaknesses=weaknesses,
+            recommended_tasks=recommended_tasks,
+            speed_tier=speed_tier,
+            cost_tier=cost_tier,
+            effort_by_task=effort_by_task,
+            source_urls=source_urls,
+            profiled_by=actor,
+        )
+
+    def _is_workspace_allowlisted_for_worker(self, ws_path: Path, cfg: SiftConfig) -> bool:
+        for allowed in cfg.worker.allowed_workspaces:
+            if canonicalize_path(allowed) == ws_path:
+                return True
+        for base in cfg.worker.allowed_workspace_bases:
+            if is_path_within(ws_path, canonicalize_path(base)):
+                return True
+        return False
+
+    def dispatch_agent(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        target_agent: str,
+        job_type: str,
+        prompt: str,
+        thread_id: str | None = None,
+        review_request_id: str | None = None,
+        task_id: str | None = None,
+        root_request_id: str | None = None,
+        parent_job_id: str | None = None,
+        delegation_depth: int = 0,
+        model: str | None = None,
+        effort: str | None = None,
+        selection_rationale: str | None = None,
+        base_ref: str | None = None,
+        target_files: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        wait_seconds: float | None = None,
+        bypass_enabled_check: bool = False,
+    ) -> DispatchJobRecord:
+        # 1. No recursive delegation guard
+        if (
+            os.environ.get("SIFT_AUTOMATED_DISPATCH") == "1"
+            or parent_job_id is not None
+            or int(delegation_depth) > 0
+        ):
+            raise SiftError(
+                ErrorCode.RECURSIVE_DELEGATION_ERROR,
+                "Recursive automated dispatch is strictly forbidden.",
+                {
+                    "parent_job_id": parent_job_id,
+                    "delegation_depth": delegation_depth,
+                    "env_flag": os.environ.get("SIFT_AUTOMATED_DISPATCH"),
+                },
+            )
+
+        cfg = self.reload_config()
+        if not bypass_enabled_check and not cfg.worker.enabled:
+            raise SiftError(
+                ErrorCode.DISPATCH_DISABLED,
+                "Background dispatch worker is disabled. Enable it via `sift worker enable`.",
+            )
+        if target_agent not in ALLOWED_PROVIDERS:
+            raise SiftError(
+                ErrorCode.DISPATCH_POLICY_ERROR,
+                f"Invalid target_agent '{target_agent}'. Allowed providers: {ALLOWED_PROVIDERS}.",
+            )
+        if job_type not in ALL_JOB_TYPES:
+            raise SiftError(
+                ErrorCode.DISPATCH_POLICY_ERROR,
+                f"Invalid job_type '{job_type}'. Allowed: {ALL_JOB_TYPES}.",
+            )
+        if not bypass_enabled_check:
+            if target_agent not in cfg.worker.allowed_agents:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Agent '{target_agent}' is not in worker.allowed_agents.",
+                    {"target_agent": target_agent, "allowed_agents": cfg.worker.allowed_agents},
+                )
+            if job_type not in cfg.worker.allowed_job_types:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Job type '{job_type}' is not enabled in worker.allowed_job_types.",
+                    {"job_type": job_type, "allowed_job_types": cfg.worker.allowed_job_types},
+                )
+            if not self._is_workspace_allowlisted_for_worker(ws.workspace_path, cfg):
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Workspace '{ws.workspace_path}' is not in worker allowlists.",
+                    {"workspace": str(ws.workspace_path)},
+                )
+
+        if not prompt or not prompt.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Dispatch prompt cannot be empty.")
+
+        # Validate model & effort against local catalog and worker limits
+        resolved_model, resolved_effort = self.catalog.validate_and_resolve_selection(
+            provider=target_agent,
+            model=model,
+            effort=effort,
+            worker_cfg=cfg.worker,
+        )
+
+        # Validate git worktree requirements up front for workspace_edit
+        resolved_base_ref = None
+        resolved_base_sha = None
+        norm_target_files: list[str] = []
+        if job_type == "workspace_edit":
+            resolved_base_ref = (base_ref or "HEAD").strip()
+            _, resolved_base_sha = validate_git_workspace(ws.workspace_path, resolved_base_ref)
+            if target_files:
+                norm_target_files = [normalize_relative_path(f) for f in target_files]
+
+        effective_root_id = root_request_id or review_request_id or thread_id or _new_id("root")
+
+        def _tx(conn: sqlite3.Connection) -> DispatchJobRecord:
+            self.ensure_workspace(conn, ws)
+
+            # Hourly per-project rate limit
+            hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace(
+                "+00:00", "Z"
+            )
+            recent_count = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM dispatch_jobs
+                    WHERE workspace_id = ? AND created_at >= ?
+                    """,
+                    (ws.workspace_id, hour_ago),
+                ).fetchone()[0]
+            )
+            if recent_count >= cfg.worker.max_invocations_per_project_per_hour:
+                raise SiftError(
+                    ErrorCode.RATE_LIMIT_ERROR,
+                    (
+                        f"Project dispatch rate limit exceeded "
+                        f"({cfg.worker.max_invocations_per_project_per_hour}/hour)."
+                    ),
+                    {"recent_count": recent_count},
+                )
+
+            # Discussion round accounting:
+            # - For parallel independent_review fan-out, count per target_agent so 2-3 simultaneous
+            #   reviewers all start at round 1.
+            # - For sequential discussions (read_only_review / workspace_edit), count total jobs
+            #   across root_request_id to prevent infinite ping-pong loops.
+            if job_type == "independent_review":
+                prev_rounds = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM dispatch_jobs
+                        WHERE root_request_id = ? AND target_agent = ?
+                          AND status NOT IN ('cancelled')
+                        """,
+                        (effective_root_id, target_agent),
+                    ).fetchone()[0]
+                )
+            else:
+                prev_rounds = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM dispatch_jobs
+                        WHERE root_request_id = ? AND status NOT IN ('cancelled')
+                        """,
+                        (effective_root_id,),
+                    ).fetchone()[0]
+                )
+
+            next_round = prev_rounds + 1
+            if next_round > cfg.worker.max_discussion_rounds:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    (
+                        f"Discussion round limit exceeded (round {next_round} > "
+                        f"max_discussion_rounds={cfg.worker.max_discussion_rounds}). "
+                        "Escalate to human administrator instead."
+                    ),
+                    {
+                        "root_request_id": effective_root_id,
+                        "discussion_round": next_round,
+                        "max_discussion_rounds": cfg.worker.max_discussion_rounds,
+                    },
+                )
+
+            jid = _new_id("job")
+            now = utc_now_iso()
+            prompt_file = self.paths.dispatch_prompts_dir / f"{jid}.txt"
+            atomic_write_text(prompt_file, prompt)
+
+            conn.execute(
+                """
+                INSERT INTO dispatch_jobs (
+                    id, workspace_id, workspace_path, requested_by, target_agent,
+                    job_type, status, thread_id, review_request_id, task_id,
+                    root_request_id, parent_job_id, delegation_depth, discussion_round,
+                    model, effort, selection_rationale, prompt, prompt_path,
+                    base_ref, base_sha, target_files_json, acceptance_criteria_json,
+                    created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, 'queued', ?, ?, ?,
+                    ?, ?, 0, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?
+                )
+                """,
+                (
+                    jid,
+                    ws.workspace_id,
+                    str(ws.workspace_path),
+                    actor,
+                    target_agent,
+                    job_type,
+                    thread_id,
+                    review_request_id,
+                    task_id,
+                    effective_root_id,
+                    parent_job_id,
+                    next_round,
+                    resolved_model,
+                    resolved_effort,
+                    selection_rationale,
+                    prompt,
+                    str(prompt_file),
+                    resolved_base_ref,
+                    resolved_base_sha,
+                    json.dumps(norm_target_files),
+                    json.dumps(acceptance_criteria or []),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM dispatch_jobs WHERE id = ?", (jid,)).fetchone()
+            return self._row_to_job(row)
+
+        job = self.db.run_write(_tx)
+        if wait_seconds is not None and wait_seconds > 0:
+            return self.get_dispatch_job(ws, job.id, wait_seconds=wait_seconds)
+        return job
+
+    def request_edit(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        target_agent: str,
+        title: str,
+        instructions: str,
+        base_ref: str = "HEAD",
+        target_files: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        task_id: str | None = None,
+        thread_id: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        selection_rationale: str | None = None,
+        wait_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        # Validate git repo & target files up front before creating a task
+        validate_git_workspace(ws.workspace_path, base_ref)
+        norm_files = [normalize_relative_path(f) for f in (target_files or [])]
+
+        # Also validate worker policy before creating a task so failed policy leaves no orphan task
+        cfg = self.reload_config()
+        if not cfg.worker.enabled:
+            raise SiftError(
+                ErrorCode.DISPATCH_DISABLED,
+                "Background dispatch worker is disabled. Enable it via `sift worker enable --allow-edits`.",
+            )
+        if "workspace_edit" not in cfg.worker.allowed_job_types:
+            raise SiftError(
+                ErrorCode.DISPATCH_POLICY_ERROR,
+                "workspace_edit jobs are not enabled. Re-enable worker with `--allow-edits`.",
+            )
+
+        linked_task: TaskRecord
+        if task_id:
+            with self.db.read_connection() as conn:
+                trow = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                    (task_id, ws.workspace_id),
+                ).fetchone()
+                if trow is None:
+                    raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+                linked_task = self._row_to_task(trow)
+        else:
+            linked_task = self.create_task(
+                ws=ws,
+                actor=actor,
+                title=title,
+                description=instructions,
+                owner=target_agent,
+                acceptance_criteria=acceptance_criteria or [],
+            )
+
+        prompt_parts = [
+            f"Task ID: {linked_task.id}",
+            f"Title: {title}",
+            f"Base Ref: {base_ref}",
+        ]
+        if norm_files:
+            prompt_parts.append("Target Files:\n" + "\n".join(f"- {f}" for f in norm_files))
+        if acceptance_criteria:
+            prompt_parts.append(
+                "Acceptance Criteria:\n" + "\n".join(f"- {c}" for c in acceptance_criteria)
+            )
+        prompt_parts.append(f"Instructions:\n{instructions}")
+        prompt_parts.append(
+            "Make your edits directly in the isolated worktree and run relevant tests. "
+            "Do NOT run git push."
+        )
+
+        job = self.dispatch_agent(
+            ws=ws,
+            actor=actor,
+            target_agent=target_agent,
+            job_type="workspace_edit",
+            prompt="\n\n".join(prompt_parts),
+            thread_id=thread_id,
+            task_id=linked_task.id,
+            root_request_id=linked_task.id,
+            model=model,
+            effort=effort,
+            selection_rationale=selection_rationale,
+            base_ref=base_ref,
+            target_files=norm_files,
+            acceptance_criteria=acceptance_criteria,
+            wait_seconds=wait_seconds,
+        )
+        return {"task": linked_task, "job": job}
+
+    def get_dispatch_job(
+        self,
+        ws: ResolvedWorkspace | None,
+        job_id: str,
+        wait_seconds: float | None = None,
+    ) -> DispatchJobRecord:
+        bounded = max(0.0, min(float(wait_seconds or 0.0), 120.0))
+        deadline = time.monotonic() + bounded
+
+        while True:
+            with self.db.read_connection() as conn:
+                if ws is not None:
+                    row = conn.execute(
+                        "SELECT * FROM dispatch_jobs WHERE id = ? AND workspace_id = ?",
+                        (job_id, ws.workspace_id),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM dispatch_jobs WHERE id = ?", (job_id,)
+                    ).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Dispatch job '{job_id}' not found.")
+            job = self._row_to_job(row)
+            if job.status in TERMINAL_JOB_STATUSES or bounded <= 0 or time.monotonic() >= deadline:
+                return job
+            time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+
+    def get_edit_diff(
+        self,
+        ws: ResolvedWorkspace | None,
+        job_id: str,
+    ) -> dict[str, Any]:
+        job = self.get_dispatch_job(ws, job_id)
+        if job.job_type != "workspace_edit":
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Job '{job_id}' is of type '{job.job_type}', not 'workspace_edit'.",
+            )
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "target_agent": job.target_agent,
+            "base_ref": job.base_ref,
+            "base_sha": job.base_sha,
+            "worktree_path": job.worktree_path,
+            "worktree_branch": job.worktree_branch,
+            "worktree_commit_sha": job.worktree_commit_sha,
+            "worktree_status": job.worktree_status,
+            "changed_files": job.changed_files,
+            "diff_summary": job.diff_summary,
+            "diff_patch": job.diff_patch,
+        }
+
+    def list_dispatch_jobs(
+        self,
+        ws: ResolvedWorkspace | None = None,
+        status: str | None = None,
+        target_agent: str | None = None,
+        job_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ws is not None:
+            clauses.append("workspace_id = ?")
+            params.append(ws.workspace_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if target_agent:
+            clauses.append("target_agent = ?")
+            params.append(target_agent)
+        if job_type:
+            clauses.append("job_type = ?")
+            params.append(job_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM dispatch_jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return {
+            "jobs": [self._row_to_job(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def cancel_dispatch_job(self, job_id: str) -> DispatchJobRecord:
+        def _tx(conn: sqlite3.Connection) -> DispatchJobRecord:
+            row = conn.execute("SELECT * FROM dispatch_jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise SiftError(ErrorCode.NOT_FOUND, f"Dispatch job '{job_id}' not found.")
+            if row["status"] in TERMINAL_JOB_STATUSES:
+                return self._row_to_job(row)
+            now = utc_now_iso()
+            conn.execute(
+                """
+                UPDATE dispatch_jobs
+                SET status = 'cancelled', finished_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, job_id),
+            )
+            updated = conn.execute("SELECT * FROM dispatch_jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_job(updated)
+
+        return self.db.run_write(_tx)
+
+    def merge_edit_job(
+        self,
+        job_id: str,
+        ff_only: bool = False,
+        no_ff: bool = False,
+        keep_worktree: bool = False,
+    ) -> dict[str, Any]:
+        job = self.get_dispatch_job(None, job_id)
+        if job.job_type != "workspace_edit":
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Job '{job_id}' is not a workspace_edit job.",
+            )
+        if not job.worktree_branch or not job.worktree_commit_sha:
+            raise SiftError(
+                ErrorCode.WORKTREE_ERROR,
+                f"Job '{job_id}' has no committed worktree branch to merge.",
+            )
+        repo_root, _ = validate_git_workspace(Path(job.workspace_path), "HEAD")
+        res = merge_job_branch(
+            repo_root=repo_root,
+            branch_name=job.worktree_branch,
+            worktree_path=Path(job.worktree_path) if job.worktree_path else None,
+            ff_only=ff_only,
+            no_ff=no_ff,
+            keep_worktree=keep_worktree,
+        )
+        new_wt_status = "merged" if not keep_worktree else "merged_kept"
+        self.db.run_write(
+            lambda conn: conn.execute(
+                "UPDATE dispatch_jobs SET worktree_status = ?, updated_at = ? WHERE id = ?",
+                (new_wt_status, utc_now_iso(), job_id),
+            )
+        )
+        return {"job_id": job_id, "worktree_status": new_wt_status, **res}
+
+    def discard_edit_job(self, job_id: str) -> dict[str, Any]:
+        job = self.get_dispatch_job(None, job_id)
+        if job.job_type != "workspace_edit":
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Job '{job_id}' is not a workspace_edit job.",
+            )
+        repo_root, _ = validate_git_workspace(Path(job.workspace_path), "HEAD")
+        remove_job_worktree(
+            repo_root=repo_root,
+            worktree_path=Path(job.worktree_path) if job.worktree_path else None,
+            branch_name=job.worktree_branch,
+            delete_branch=True,
+        )
+        self.db.run_write(
+            lambda conn: conn.execute(
+                "UPDATE dispatch_jobs SET worktree_status = 'discarded', updated_at = ? WHERE id = ?",
+                (utc_now_iso(), job_id),
+            )
+        )
+        return {
+            "job_id": job_id,
+            "discarded": True,
+            "worktree_branch": job.worktree_branch,
+            "worktree_status": "discarded",
+        }
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> DispatchJobRecord:
+        return DispatchJobRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            workspace_path=row["workspace_path"],
+            requested_by=row["requested_by"],
+            target_agent=row["target_agent"],
+            job_type=row["job_type"],
+            status=row["status"],
+            thread_id=row["thread_id"],
+            review_request_id=row["review_request_id"],
+            task_id=row["task_id"],
+            root_request_id=row["root_request_id"],
+            parent_job_id=row["parent_job_id"],
+            delegation_depth=int(row["delegation_depth"]),
+            discussion_round=int(row["discussion_round"]),
+            model=row["model"],
+            effort=row["effort"],
+            selection_rationale=row["selection_rationale"],
+            prompt=row["prompt"],
+            prompt_path=row["prompt_path"],
+            result_message_id=row["result_message_id"],
+            result_summary=row["result_summary"],
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+            subprocess_started_at=row["subprocess_started_at"],
+            base_ref=row["base_ref"],
+            base_sha=row["base_sha"],
+            target_files=json.loads(row["target_files_json"] or "[]"),
+            acceptance_criteria=json.loads(row["acceptance_criteria_json"] or "[]"),
+            worktree_path=row["worktree_path"],
+            worktree_branch=row["worktree_branch"],
+            worktree_commit_sha=row["worktree_commit_sha"],
+            worktree_status=row["worktree_status"],
+            changed_files=json.loads(row["changed_files_json"] or "[]"),
+            diff_summary=row["diff_summary"],
+            diff_patch=row["diff_patch"],
+            created_at=row["created_at"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            updated_at=row["updated_at"],
+        )
+
+    # ---- Export helpers ----
+
+    def export_workspace_markdown(self, ws: ResolvedWorkspace) -> str:
+        ctx = self.get_project_context(ws)
+        status = self.get_project_status(ws)
+        decisions = self.list_decisions(ws, limit=200)["decisions"]
+        reviews = self.list_reviews(ws, actor=self.reload_config().human_admin_id, limit=200)["reviews"]
+        threads = self.list_threads(ws, limit=200)["threads"]
+
+        lines: list[str] = [
+            f"# Sift Project Export: {ws.project_name}",
+            "",
+            f"- Workspace ID: `{ws.workspace_id}`",
+            f"- Path: `{ws.workspace_path}`",
+            f"- Exported At: `{utc_now_iso()}`",
+            "",
+            "## Project Context",
+            ctx.summary or "_No summary recorded._",
+            "",
+            "## Counts",
+            *(f"- **{k}**: {v}" for k, v in status["counts"].items()),
+            "",
+            "## Decisions",
+        ]
+        if not decisions:
+            lines.append("_No decisions recorded._")
+        for d in decisions:
+            lines.extend(
+                [
+                    f"### {d.title} (`{d.id}` — {d.status} / {d.decision_type})",
+                    f"- Proposed by: `{d.proposed_by}` | Approved by: `{d.approved_by or 'pending'}`",
+                    f"- Summary: {d.summary}",
+                    f"- Rationale: {d.rationale}",
+                ]
+            )
+            if d.dissenting_opinions:
+                lines.append(f"- Dissenting opinions: `{json.dumps(d.dissenting_opinions)}`")
+            lines.append("")
+
+        lines.append("## Reviews")
+        if not reviews:
+            lines.append("_No reviews recorded._")
+        for r in reviews:
+            lines.extend(
+                [
+                    f"### {r.title} (`{r.id}` — {r.visibility_state}, independent={r.independent})",
+                    f"- Requested by: `{r.requested_by}` | Reviewers: {', '.join(r.reviewers)}",
+                    f"- Problem: {r.problem_statement}",
+                ]
+            )
+            for s in r.submissions:
+                lines.append(
+                    f"  - **{s.reviewer}** ({s.verdict}, severity={s.severity}, confidence={s.confidence:.2f}): {s.summary}"
+                )
+            lines.append("")
+
+        lines.append("## Threads")
+        if not threads:
+            lines.append("_No threads recorded._")
+        admin_id = self.reload_config().human_admin_id
+        for t in threads:
+            lines.append(f"### {t['title']} (`{t['id']}`)")
+            tdata = self.read_thread(ws, actor=admin_id, thread_id=t["id"], limit=200)
+            for m in tdata["messages"]:
+                lines.append(
+                    f"- **{m.created_at}** `{m.sender}` -> `{', '.join(m.recipients)}`: {m.body}"
+                )
+            lines.append("")
+
+        return "\n".join(lines)

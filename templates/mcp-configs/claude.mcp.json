@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sift": {
+      "command": "sift-mcp",
+      "args": [
+        "--agent",
+        "claude"
+      ]
+    }
+  }
+}

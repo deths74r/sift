@@ -1,0 +1,625 @@
+"""Background dispatch worker with crash recovery, concurrency bounds, and isolated worktree edits."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import sqlite3
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from sift.errors import SiftError
+from sift.logging_utils import log_event
+from sift.models import DispatchJobRecord, utc_now_iso
+from sift.paths import atomic_write_text
+from sift.providers import ExecutionMode, get_provider_adapter
+from sift.service import SiftService
+from sift.workspace import ResolvedWorkspace, compute_workspace_id
+from sift.worktree import (
+    create_job_worktree,
+    finalize_job_worktree,
+    remove_job_worktree,
+    validate_git_workspace,
+)
+
+logger = logging.getLogger("sift.worker")
+
+
+class DispatchWorker:
+    """Executes queued Sift dispatch jobs safely using isolated provider adapters."""
+
+    def __init__(self, service: SiftService) -> None:
+        self.service = service
+        self._stop_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_cancels: dict[str, threading.Event] = {}
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        with self._active_lock:
+            for ev in self._active_cancels.values():
+                ev.set()
+
+    def cancel_active_job(self, job_id: str) -> None:
+        with self._active_lock:
+            ev = self._active_cancels.get(job_id)
+            if ev is not None:
+                ev.set()
+
+    # ---- Startup Crash Recovery ----
+
+    def recover_stale_jobs(self) -> dict[str, list[str]]:
+        """Reconcile stale 'running' jobs safely without ever duplicating subprocess runs."""
+        reconciled: list[str] = []
+        ambiguous: list[str] = []
+        requeued: list[str] = []
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            now = utc_now_iso()
+            running_rows = conn.execute(
+                "SELECT * FROM dispatch_jobs WHERE status = 'running'"
+            ).fetchall()
+            for row in running_rows:
+                job_id = row["id"]
+                existing_msg_id = row["result_message_id"]
+                if not existing_msg_id:
+                    msg_row = conn.execute(
+                        """
+                        SELECT id FROM messages
+                        WHERE workspace_id = ? AND idempotency_key = ?
+                        """,
+                        (row["workspace_id"], f"dispatch:{job_id}"),
+                    ).fetchone()
+                    if msg_row is not None:
+                        existing_msg_id = msg_row["id"]
+
+                if existing_msg_id:
+                    conn.execute(
+                        """
+                        UPDATE dispatch_jobs
+                        SET status = 'completed',
+                            result_message_id = ?,
+                            finished_at = COALESCE(finished_at, ?),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (existing_msg_id, now, now, job_id),
+                    )
+                    reconciled.append(job_id)
+                elif row["subprocess_started_at"] is not None:
+                    conn.execute(
+                        """
+                        UPDATE dispatch_jobs
+                        SET status = 'ambiguous_review_required',
+                            error_code = 'CRASH_RECOVERY_AMBIGUOUS',
+                            error_message = 'Worker crashed after launching external CLI subprocess; human review required before retrying.',
+                            finished_at = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, now, job_id),
+                    )
+                    ambiguous.append(job_id)
+                else:
+                    conn.execute(
+                        """
+                        UPDATE dispatch_jobs
+                        SET status = 'queued',
+                            started_at = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, job_id),
+                    )
+                    requeued.append(job_id)
+
+        self.service.db.run_write(_tx)
+        result = {
+            "reconciled_completed": reconciled,
+            "ambiguous_review_required": ambiguous,
+            "requeued": requeued,
+        }
+        if any(result.values()):
+            log_event(logger, logging.WARNING, "Recovered stale dispatch jobs", **result)
+        return result
+
+    # ---- Job Claiming & Execution ----
+
+    def _claim_next_jobs(self, max_count: int) -> list[DispatchJobRecord]:
+        if max_count <= 0:
+            return []
+
+        def _tx(conn: sqlite3.Connection) -> list[DispatchJobRecord]:
+            rows = conn.execute(
+                """
+                SELECT * FROM dispatch_jobs
+                WHERE status = 'queued'
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (max_count,),
+            ).fetchall()
+            claimed: list[DispatchJobRecord] = []
+            now = utc_now_iso()
+            for r in rows:
+                cur = conn.execute(
+                    """
+                    UPDATE dispatch_jobs
+                    SET status = 'running', started_at = ?, updated_at = ?
+                    WHERE id = ? AND status = 'queued'
+                    """,
+                    (now, now, r["id"]),
+                )
+                if cur.rowcount == 1:
+                    updated = conn.execute(
+                        "SELECT * FROM dispatch_jobs WHERE id = ?", (r["id"],)
+                    ).fetchone()
+                    claimed.append(self.service._row_to_job(updated))
+            return claimed
+
+        return self.service.db.run_write(_tx)
+
+    def _mark_subprocess_started(self, job_id: str) -> None:
+        now = utc_now_iso()
+        self.service.db.run_write(
+            lambda conn: conn.execute(
+                "UPDATE dispatch_jobs SET subprocess_started_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, job_id),
+            )
+        )
+
+    def _check_cancelled_in_db(self, job_id: str) -> bool:
+        with self.service.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM dispatch_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return row is not None and row["status"] == "cancelled"
+
+    def execute_job(self, job: DispatchJobRecord) -> DispatchJobRecord:
+        """Run a single claimed job end-to-end."""
+        cfg = self.service.reload_config()
+        cancel_ev = threading.Event()
+        with self._active_lock:
+            self._active_cancels[job.id] = cancel_ev
+
+        ws_path = Path(job.workspace_path).resolve()
+        ws = ResolvedWorkspace(
+            workspace_id=job.workspace_id or compute_workspace_id(ws_path),
+            workspace_path=ws_path,
+            project_name=ws_path.name or str(ws_path),
+        )
+
+        execution_mode: ExecutionMode = (
+            "workspace_edit" if job.job_type == "workspace_edit" else "read_only"
+        )
+        run_cwd = ws_path
+        repo_root: Path | None = None
+        wt_path: Path | None = None
+        wt_branch: str | None = None
+        base_sha = job.base_sha
+
+        try:
+            if self._check_cancelled_in_db(job.id):
+                return self.service.get_dispatch_job(None, job.id)
+
+            # Setup isolated Git worktree for workspace_edit jobs
+            if execution_mode == "workspace_edit":
+                repo_root, resolved_sha = validate_git_workspace(ws_path, job.base_ref or "HEAD")
+                base_sha = base_sha or resolved_sha
+                wt_path, wt_branch = create_job_worktree(
+                    repo_root=repo_root,
+                    worktrees_dir=self.service.paths.worktrees_dir,
+                    workspace_id=ws.workspace_id,
+                    job_id=job.id,
+                    base_sha=base_sha,
+                )
+                run_cwd = wt_path
+                now = utc_now_iso()
+                self.service.db.run_write(
+                    lambda conn: conn.execute(
+                        """
+                        UPDATE dispatch_jobs
+                        SET base_sha = ?, worktree_path = ?, worktree_branch = ?,
+                            worktree_status = 'active', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (base_sha, str(wt_path), wt_branch, now, job.id),
+                    )
+                )
+
+            adapter = get_provider_adapter(job.target_agent, self.service.provider_registry)
+
+            # Background watcher to honor DB-level cancellation requests
+            watcher_stop = threading.Event()
+
+            def _cancel_poller() -> None:
+                while not watcher_stop.is_set() and not cancel_ev.is_set():
+                    if self._stop_event.is_set() or self._check_cancelled_in_db(job.id):
+                        cancel_ev.set()
+                        return
+                    watcher_stop.wait(0.25)
+
+            watcher = threading.Thread(target=_cancel_poller, daemon=True)
+            watcher.start()
+            try:
+                run_res = adapter.run(
+                    cwd=run_cwd,
+                    prompt=job.prompt,
+                    execution_mode=execution_mode,
+                    model=job.model,
+                    effort=job.effort,
+                    timeout_seconds=cfg.worker.job_timeout_seconds,
+                    cancel_event=cancel_ev,
+                    on_subprocess_started=lambda _pid: self._mark_subprocess_started(job.id),
+                )
+            finally:
+                watcher_stop.set()
+                watcher.join(timeout=1.0)
+
+            if not run_res.ok:
+                # Auto-clean empty failed worktree
+                wt_status = None
+                if execution_mode == "workspace_edit" and repo_root and wt_path:
+                    wt_status = self._cleanup_if_empty_worktree(
+                        repo_root, wt_path, wt_branch, base_sha
+                    )
+                final_status = "cancelled" if run_res.error_code == "CANCELLED" else "failed"
+                now = utc_now_iso()
+                self.service.db.run_write(
+                    lambda conn: conn.execute(
+                        """
+                        UPDATE dispatch_jobs
+                        SET status = ?, error_code = ?, error_message = ?,
+                            worktree_status = COALESCE(?, worktree_status),
+                            finished_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            final_status,
+                            run_res.error_code or "PROVIDER_ERROR",
+                            run_res.error_message or "Dispatch failed.",
+                            wt_status,
+                            now,
+                            now,
+                            job.id,
+                        ),
+                    )
+                )
+                return self.service.get_dispatch_job(None, job.id)
+
+            # Finalize worktree if workspace_edit
+            wt_commit_sha = None
+            changed_files: list[str] = []
+            diff_summary = None
+            diff_patch = None
+            wt_status = None
+
+            if execution_mode == "workspace_edit" and repo_root and wt_path and base_sha:
+                commit_res = finalize_job_worktree(
+                    worktree_path=wt_path,
+                    base_sha=base_sha,
+                    agent_id=job.target_agent,
+                    job_id=job.id,
+                    max_diff_patch_bytes=cfg.worker.max_diff_patch_bytes,
+                )
+                if commit_res.has_changes:
+                    wt_commit_sha = commit_res.commit_sha
+                    changed_files = commit_res.changed_files
+                    diff_summary = commit_res.diff_summary
+                    diff_patch = commit_res.diff_patch
+                    wt_status = "ready_for_review"
+                else:
+                    # Clean up empty no-op worktree automatically
+                    remove_job_worktree(repo_root, wt_path, wt_branch, delete_branch=True)
+                    diff_summary = commit_res.diff_summary
+                    diff_patch = ""
+                    wt_status = "cleaned"
+
+                # Append note to linked task history
+                if job.task_id:
+                    self._append_task_edit_event(
+                        ws=ws,
+                        task_id=job.task_id,
+                        actor=job.target_agent,
+                        job_id=job.id,
+                        branch=wt_branch,
+                        commit_sha=wt_commit_sha,
+                        changed_files=changed_files,
+                        worktree_status=wt_status,
+                    )
+
+            # Post result back to Sift with idempotency key `dispatch:<job.id>`
+            result_msg_id = self._record_job_result(
+                ws=ws,
+                job=job,
+                response_text=run_res.response_text,
+                wt_branch=wt_branch,
+                wt_commit_sha=wt_commit_sha,
+                changed_files=changed_files,
+                diff_summary=diff_summary,
+                wt_status=wt_status,
+            )
+
+            now = utc_now_iso()
+            self.service.db.run_write(
+                lambda conn: conn.execute(
+                    """
+                    UPDATE dispatch_jobs
+                    SET status = 'completed',
+                        result_message_id = ?,
+                        result_summary = ?,
+                        worktree_commit_sha = ?,
+                        worktree_status = COALESCE(?, worktree_status),
+                        changed_files_json = ?,
+                        diff_summary = ?,
+                        diff_patch = ?,
+                        finished_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        result_msg_id,
+                        run_res.response_text[:4000],
+                        wt_commit_sha,
+                        wt_status,
+                        json.dumps(changed_files),
+                        diff_summary,
+                        diff_patch,
+                        now,
+                        now,
+                        job.id,
+                    ),
+                )
+            )
+            return self.service.get_dispatch_job(None, job.id)
+
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "Dispatch job raised exception", job_id=job.id, error=str(exc))
+            wt_status = None
+            if execution_mode == "workspace_edit" and repo_root and wt_path:
+                wt_status = self._cleanup_if_empty_worktree(repo_root, wt_path, wt_branch, base_sha)
+            now = utc_now_iso()
+            err_code = exc.code if isinstance(exc, SiftError) else "WORKER_EXCEPTION"
+            err_msg = exc.message if isinstance(exc, SiftError) else str(exc)
+            self.service.db.run_write(
+                lambda conn: conn.execute(
+                    """
+                    UPDATE dispatch_jobs
+                    SET status = 'failed', error_code = ?, error_message = ?,
+                        worktree_status = COALESCE(?, worktree_status),
+                        finished_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (err_code, err_msg, wt_status, now, now, job.id),
+                )
+            )
+            return self.service.get_dispatch_job(None, job.id)
+        finally:
+            with self._active_lock:
+                self._active_cancels.pop(job.id, None)
+
+    def _cleanup_if_empty_worktree(
+        self,
+        repo_root: Path,
+        wt_path: Path,
+        wt_branch: str | None,
+        base_sha: str | None,
+    ) -> str:
+        try:
+            if wt_path.exists() and base_sha:
+                from sift.worktree import _run_git
+
+                st = _run_git(["status", "--porcelain"], cwd=wt_path)
+                hd = _run_git(["rev-parse", "HEAD"], cwd=wt_path)
+                if not st.stdout.strip() and hd.stdout.strip() == base_sha:
+                    remove_job_worktree(repo_root, wt_path, wt_branch, delete_branch=True)
+                    return "cleaned"
+        except Exception:
+            pass
+        return "failed_preserved"
+
+    def _append_task_edit_event(
+        self,
+        ws: ResolvedWorkspace,
+        task_id: str,
+        actor: str,
+        job_id: str,
+        branch: str | None,
+        commit_sha: str | None,
+        changed_files: list[str],
+        worktree_status: str,
+    ) -> None:
+        self.service.db.run_write(
+            lambda conn: self.service._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                actor,
+                "worktree_edit_completed",
+                {
+                    "job_id": job_id,
+                    "worktree_branch": branch,
+                    "worktree_commit_sha": commit_sha,
+                    "changed_files": changed_files,
+                    "worktree_status": worktree_status,
+                },
+            )
+        )
+
+    def _record_job_result(
+        self,
+        ws: ResolvedWorkspace,
+        job: DispatchJobRecord,
+        response_text: str,
+        wt_branch: str | None,
+        wt_commit_sha: str | None,
+        changed_files: list[str],
+        diff_summary: str | None,
+        wt_status: str | None,
+    ) -> str:
+        idemp_key = f"dispatch:{job.id}"
+
+        # If linked to a sealed independent review, keep visibility sealed on message too!
+        vis_state = "visible"
+        if job.review_request_id:
+            with self.service.db.read_connection() as conn:
+                rrow = conn.execute(
+                    "SELECT visibility_state FROM review_requests WHERE id = ?",
+                    (job.review_request_id,),
+                ).fetchone()
+                if rrow is not None and rrow["visibility_state"] == "sealed":
+                    vis_state = "sealed"
+
+            # Record formal review submission for independent_review jobs when applicable
+            if job.job_type == "independent_review":
+                try:
+                    self.service.submit_review(
+                        ws=ws,
+                        reviewer=job.target_agent,
+                        review_request_id=job.review_request_id,
+                        verdict="needs_discussion",
+                        summary=response_text,
+                        severity="info",
+                        confidence=0.7,
+                    )
+                    # Re-check visibility in case submitting revealed the review
+                    with self.service.db.read_connection() as conn:
+                        rrow2 = conn.execute(
+                            "SELECT visibility_state FROM review_requests WHERE id = ?",
+                            (job.review_request_id,),
+                        ).fetchone()
+                        if rrow2 is not None:
+                            vis_state = rrow2["visibility_state"]
+                except SiftError:
+                    pass
+
+        body_parts = [response_text.strip() or "(empty response)"]
+        if job.job_type == "workspace_edit":
+            meta_lines = [
+                "",
+                "---",
+                f"Worktree Edit Job: `{job.id}` ({wt_status})",
+            ]
+            if wt_branch and wt_commit_sha:
+                meta_lines.extend(
+                    [
+                        f"- Branch: `{wt_branch}`",
+                        f"- Commit: `{wt_commit_sha}`",
+                        f"- Changed files ({len(changed_files)}): {', '.join(changed_files)}",
+                        f"- Inspect diff: `sift worker diff {job.id}`",
+                        f"- Merge safely: `sift worker merge {job.id}`",
+                        f"- Discard: `sift worker discard {job.id}`",
+                    ]
+                )
+            elif diff_summary:
+                meta_lines.append(f"- Result: {diff_summary}")
+            body_parts.append("\n".join(meta_lines))
+
+        msg_res = self.service.send_message(
+            ws=ws,
+            sender=job.target_agent,
+            recipients=[job.requested_by],
+            body="\n".join(body_parts),
+            subject=f"Dispatch result ({job.job_type}): {job.id}",
+            thread_id=job.thread_id,
+            kind="dispatch_result",
+            correlation_id=job.root_request_id,
+            idempotency_key=idemp_key,
+            visibility_state=vis_state,
+            review_request_id=job.review_request_id,
+        )
+        return msg_res["message"].id
+
+    # ---- Worker Run Modes ----
+
+    def run_once(self) -> list[DispatchJobRecord]:
+        """Run recovery then drain all currently queued jobs once (bounded concurrency)."""
+        self.recover_stale_jobs()
+        cfg = self.service.reload_config()
+        completed: list[DispatchJobRecord] = []
+        with ThreadPoolExecutor(max_workers=cfg.worker.max_concurrent_jobs) as pool:
+            while not self._stop_event.is_set():
+                claimed = self._claim_next_jobs(cfg.worker.max_concurrent_jobs)
+                if not claimed:
+                    break
+                futures = [pool.submit(self.execute_job, j) for j in claimed]
+                for fut in futures:
+                    completed.append(fut.result())
+        return completed
+
+    def run_forever(self, write_pid: bool = True) -> None:
+        """Run the background polling loop until SIGTERM/SIGINT."""
+        if write_pid:
+            atomic_write_text(self.service.paths.worker_pid_path, f"{os.getpid()}\n")
+
+        prev_handlers: dict[int, Any] = {}
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            log_event(logger, logging.INFO, "Worker received shutdown signal", signum=signum)
+            self.request_stop()
+
+        if threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    try:
+                        prev_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, _handle_signal)
+                    except (ValueError, OSError):
+                        pass
+
+        try:
+            self.recover_stale_jobs()
+            cfg = self.service.reload_config()
+            log_event(
+                logger,
+                logging.INFO,
+                "Sift dispatch worker started",
+                pid=os.getpid(),
+                max_concurrent_jobs=cfg.worker.max_concurrent_jobs,
+            )
+            in_flight: dict[Future[DispatchJobRecord], str] = {}
+            with ThreadPoolExecutor(max_workers=cfg.worker.max_concurrent_jobs) as pool:
+                while not self._stop_event.is_set():
+                    cfg = self.service.reload_config()
+                    # Reap completed futures
+                    done_futs = [f for f in in_flight if f.done()]
+                    for f in done_futs:
+                        jid = in_flight.pop(f)
+                        try:
+                            f.result()
+                        except Exception as exc:
+                            log_event(logger, logging.ERROR, "Job future failed", job_id=jid, error=str(exc))
+
+                    slots = max(0, cfg.worker.max_concurrent_jobs - len(in_flight))
+                    if slots > 0 and cfg.worker.enabled:
+                        claimed = self._claim_next_jobs(slots)
+                        for job in claimed:
+                            in_flight[pool.submit(self.execute_job, job)] = job.id
+
+                    self._stop_event.wait(cfg.worker.poll_interval_seconds)
+
+                # Wait briefly for cancelled tasks to terminate cleanly
+                for f in list(in_flight):
+                    try:
+                        f.result(timeout=10.0)
+                    except Exception:
+                        pass
+        finally:
+            if write_pid and self.service.paths.worker_pid_path.exists():
+                try:
+                    pid_txt = self.service.paths.worker_pid_path.read_text(encoding="utf-8").strip()
+                    if pid_txt == str(os.getpid()):
+                        self.service.paths.worker_pid_path.unlink()
+                except OSError:
+                    pass
+            for sig, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
+                    pass

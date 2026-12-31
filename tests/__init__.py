@@ -1,0 +1,1 @@
+"""Sift automated test suite."""

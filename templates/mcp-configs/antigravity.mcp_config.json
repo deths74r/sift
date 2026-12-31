@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "sift": {
+      "command": "sift-mcp",
+      "args": [
+        "--agent",
+        "antigravity",
+        "--multi-workspace",
+        "--workspace-base",
+        "/path/to/your/home/or/repos"
+      ]
+    }
+  }
+}

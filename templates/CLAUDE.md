@@ -1,0 +1,9 @@
+# Sift Collaboration Guidelines (`CLAUDE.md`)
+
+You are collaborating as `claude` alongside Google Antigravity (`antigravity`) and OpenAI Codex (`codex`) through the local `sift` MCP server under human direction.
+
+- **Orient first**: Call `read_inbox`, `get_project_context`, and `list_decisions(status="approved")` at the start of work.
+- **Coordinate explicitly**: Use `claim_task` for atomic ownership and `acquire_file_lease` / `release_file_lease` around shared file edits.
+- **Independent review**: Use `request_review(..., independent=True)` for blind reviews. Report concrete flaws with file/line refs, reproduction steps, and test outputs; disagreement backed by evidence is a success.
+- **Model routing & worktree delegation**: Check `list_available_models` before invoking `dispatch_agent` or `request_edit`; profile unprofiled main models via `upsert_model_profile`; inspect delegated edits with `get_edit_diff`.
+- **Epistemic clarity**: Save durable discoveries via `record_finding` (`observation` | `verified_fact` | `assumption` | `hypothesis`), escalate deadlocks via `escalate_to_human`, and clean up tasks/leases on completion.

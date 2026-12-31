@@ -1,0 +1,1339 @@
+"""Stdio MCP server (`sift-mcp`) exposing all 52 Sift tools with strict identity & workspace isolation."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import Context, MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp<2
+    from mcp.server.fastmcp import Context, FastMCP as MCPServer  # type: ignore[no-redef]
+
+from sift.config import load_config
+from sift.errors import ErrorCode, SiftError
+from sift.logging_utils import configure_logging, log_event
+from sift.models import error_envelope, ok_envelope
+from sift.paths import resolve_paths
+from sift.service import SiftService
+from sift.workspace import ResolvedWorkspace, WorkspaceResolver
+
+logger = logging.getLogger("sift.mcp")
+
+
+def _build_server_instructions(service: SiftService, agent_id: str) -> str:
+    models = service.catalog.list_models(include_unavailable=False, sync_passive=True)
+    by_provider: dict[str, list[str]] = {}
+    unprofiled_main = 0
+    for m in models:
+        by_provider.setdefault(m.provider, []).append(m.model_id)
+        if m.section == "main" and not m.profile_summary:
+            unprofiled_main += 1
+
+    model_summary = ", ".join(
+        f"{p}: {len(ids)} ({', '.join(ids[:4])}{'...' if len(ids) > 4 else ''})"
+        for p, ids in sorted(by_provider.items())
+    ) or "none discovered yet (run `sift models sync`)"
+
+    lines = [
+        f"You are connected to Sift as agent `{agent_id}`.",
+        "Sift is a local-first peer collaboration server shared across Google Antigravity, Claude Code, and OpenAI Codex under human direction.",
+        "Guidelines:",
+        "- Check `read_inbox`, `get_project_context`, and `list_decisions` when starting work.",
+        "- Claim tasks atomically via `claim_task` and acquire advisory leases via `acquire_file_lease` before editing shared files.",
+        "- Prefer blind independent reviews (`request_review(..., independent=True)`) and evidence-based disagreement; never optimize for agreement.",
+        "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`.",
+        f"- Locally discovered models: {model_summary}.",
+    ]
+    if unprofiled_main > 0:
+        lines.append(
+            f"- Model profiling reminder: {unprofiled_main} main model(s) currently have no capability profile. "
+            "Call `list_available_models`, research their strengths/weaknesses/effort tiers, and save them via `upsert_model_profile`."
+        )
+    return "\n".join(lines)
+
+
+def create_mcp_server(
+    agent_id: str,
+    workspace: Path | None = None,
+    multi_workspace: bool = False,
+    workspace_base: Path | None = None,
+    db_path: Path | None = None,
+    config_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> tuple[MCPServer, SiftService, WorkspaceResolver]:
+    """Build and validate an MCPServer bound strictly to `agent_id`."""
+    paths = resolve_paths(db_override=db_path, config_override=config_path)
+    paths.ensure_all()
+    cfg = load_config(paths.config_path, create_if_missing=True)
+
+    # Strictly validate startup identity (blocks human_admin even if config tampered)
+    cfg.assert_mcp_agent_allowed(agent_id)
+
+    service = SiftService(paths=paths, config=cfg, home_dir=home_dir)
+    default_ws = (workspace or Path.cwd()).expanduser().resolve()
+    resolver = WorkspaceResolver(
+        default_workspace=default_ws,
+        multi_workspace=multi_workspace,
+        workspace_base=workspace_base,
+    )
+
+    # Maintain per-workspace session IDs for multi-workspace mode
+    session_ids: dict[str, str] = {}
+
+    def _ensure_session(ws: ResolvedWorkspace) -> str:
+        sid = session_ids.get(ws.workspace_id)
+        if sid is None:
+            rec = service.register_session(ws, agent_id=agent_id, pid=os.getpid())
+            sid = rec.session_id
+            session_ids[ws.workspace_id] = sid
+        return sid
+
+    async def _resolve_ws(
+        requested_workspace: str | None,
+        ctx: Context | None = None,
+    ) -> ResolvedWorkspace:
+        mcp_roots: list[str] | None = None
+        if resolver.multi_workspace and requested_workspace is None and ctx is not None:
+            try:
+                roots_res = await ctx.session.list_roots()
+                if roots_res and getattr(roots_res, "roots", None):
+                    mcp_roots = [str(r.uri) for r in roots_res.roots]
+            except Exception:
+                mcp_roots = None
+        ws = resolver.resolve(requested_workspace=requested_workspace, mcp_roots=mcp_roots)
+        _ensure_session(ws)
+        return ws
+
+    def _wrap_call(fn, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return ok_envelope(fn(*args, **kwargs))
+        except SiftError as exc:
+            return error_envelope(exc.code, exc.message, exc.details)
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "Unhandled MCP tool error", error=str(exc))
+            return error_envelope(ErrorCode.INTERNAL_ERROR, str(exc))
+
+    async def _run_tool(
+        workspace_arg: str | None,
+        ctx: Context | None,
+        fn,
+    ) -> dict[str, Any]:
+        try:
+            ws = await _resolve_ws(workspace_arg, ctx)
+            return ok_envelope(fn(ws))
+        except SiftError as exc:
+            return error_envelope(exc.code, exc.message, exc.details)
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "Unhandled MCP tool error", error=str(exc))
+            return error_envelope(ErrorCode.INTERNAL_ERROR, str(exc))
+
+    instructions = _build_server_instructions(service, agent_id)
+    mcp = MCPServer(name="sift", instructions=instructions)
+
+    # =========================================================================
+    # 1. MESSAGING (8 tools)
+    # =========================================================================
+
+    @mcp.tool()
+    async def send_message(
+        recipients: list[str],
+        body: str,
+        subject: str | None = None,
+        thread_id: str | None = None,
+        parent_message_id: str | None = None,
+        priority: str = "normal",
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Send a direct or group message to one or more participants in a workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.send_message(
+                ws=ws,
+                sender=agent_id,
+                recipients=recipients,
+                body=body,
+                subject=subject,
+                thread_id=thread_id,
+                parent_message_id=parent_message_id,
+                priority=priority,
+                correlation_id=correlation_id,
+                idempotency_key=idempotency_key,
+                references=references,
+                sender_session_id=session_ids.get(ws.workspace_id),
+            ),
+        )
+
+    @mcp.tool()
+    async def read_inbox(
+        unread_only: bool = False,
+        unacknowledged_only: bool = False,
+        mark_read: bool = True,
+        limit: int = 50,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read messages addressed to this agent. Reading never acknowledges or deletes messages."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.read_inbox(
+                ws=ws,
+                recipient=agent_id,
+                unread_only=unread_only,
+                unacknowledged_only=unacknowledged_only,
+                mark_read=mark_read,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+
+    @mcp.tool()
+    async def read_thread(
+        thread_id: str,
+        limit: int = 100,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read all visible messages in a thread (sealed blind-review submissions remain hidden until reveal)."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.read_thread(
+                ws=ws, actor=agent_id, thread_id=thread_id, limit=limit, offset=offset
+            ),
+        )
+
+    @mcp.tool()
+    async def reply_to_message(
+        message_id: str,
+        body: str,
+        recipients: list[str] | None = None,
+        priority: str = "normal",
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Reply to an existing message within its thread."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.reply_to_message(
+                ws=ws,
+                sender=agent_id,
+                message_id=message_id,
+                body=body,
+                recipients=recipients,
+                priority=priority,
+                correlation_id=correlation_id,
+                idempotency_key=idempotency_key,
+                references=references,
+                sender_session_id=session_ids.get(ws.workspace_id),
+            ),
+        )
+
+    @mcp.tool()
+    async def acknowledge_message(
+        message_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly acknowledge receipt/processing of a message in your inbox."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.acknowledge_message(ws=ws, actor=agent_id, message_id=message_id),
+        )
+
+    @mcp.tool()
+    async def broadcast_message(
+        body: str,
+        subject: str | None = None,
+        thread_id: str | None = None,
+        priority: str = "normal",
+        include_human: bool = True,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Broadcast a message to all other participants in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.broadcast_message(
+                ws=ws,
+                sender=agent_id,
+                body=body,
+                subject=subject,
+                thread_id=thread_id,
+                priority=priority,
+                include_human=include_human,
+                correlation_id=correlation_id,
+                idempotency_key=idempotency_key,
+                references=references,
+                sender_session_id=session_ids.get(ws.workspace_id),
+            ),
+        )
+
+    @mcp.tool()
+    async def search_messages(
+        query: str,
+        sender: str | None = None,
+        thread_id: str | None = None,
+        priority: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Search visible messages in the workspace by text, sender, thread, or priority."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.search_messages(
+                ws=ws,
+                actor=agent_id,
+                query=query,
+                sender=sender,
+                thread_id=thread_id,
+                priority=priority,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+
+    @mcp.tool()
+    async def wait_for_message(
+        timeout_seconds: float = 30.0,
+        thread_id: str | None = None,
+        since: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Wait (up to 120s) for a new unacknowledged message addressed to this agent."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.wait_for_message(
+                ws=ws,
+                recipient=agent_id,
+                timeout_seconds=timeout_seconds,
+                thread_id=thread_id,
+                since=since,
+            ),
+        )
+
+    # =========================================================================
+    # 2. TASK MANAGEMENT (9 tools)
+    # =========================================================================
+
+    @mcp.tool()
+    async def create_task(
+        title: str,
+        description: str = "",
+        priority: str = "normal",
+        owner: str | None = None,
+        dependencies: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Create a tracked task with optional owner, dependencies, and acceptance criteria."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.create_task(
+                ws=ws,
+                actor=agent_id,
+                title=title,
+                description=description,
+                priority=priority,
+                owner=owner,
+                dependencies=dependencies,
+                acceptance_criteria=acceptance_criteria,
+            ),
+        )
+
+    @mcp.tool()
+    async def assign_task(
+        task_id: str,
+        assignee: str,
+        note: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Assign an existing task to a participant."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.assign_task(
+                ws=ws, actor=agent_id, task_id=task_id, assignee=assignee, note=note
+            ),
+        )
+
+    @mcp.tool()
+    async def claim_task(
+        task_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Atomically claim ownership of an open/reopened task (fails with TASK_CLAIM_CONFLICT if raced)."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.claim_task(ws=ws, actor=agent_id, task_id=task_id),
+        )
+
+    @mcp.tool()
+    async def update_task(
+        task_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        priority: str | None = None,
+        status: str | None = None,
+        dependencies: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        note: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Update task fields and record an audit event."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.update_task(
+                ws=ws,
+                actor=agent_id,
+                task_id=task_id,
+                title=title,
+                description=description,
+                priority=priority,
+                status=status,
+                dependencies=dependencies,
+                acceptance_criteria=acceptance_criteria,
+                note=note,
+            ),
+        )
+
+    @mcp.tool()
+    async def list_tasks(
+        status: str | None = None,
+        owner: str | None = None,
+        priority: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List tasks in the workspace filtered by status, owner, or priority."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_tasks(
+                ws=ws, status=status, owner=owner, priority=priority, limit=limit, offset=offset
+            ),
+        )
+
+    @mcp.tool()
+    async def complete_task(
+        task_id: str,
+        resolution_summary: str = "",
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Mark a task completed with a resolution summary."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.complete_task(
+                ws=ws, actor=agent_id, task_id=task_id, resolution_summary=resolution_summary
+            ),
+        )
+
+    @mcp.tool()
+    async def block_task(
+        task_id: str,
+        reason: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Mark a task blocked with an explicit blocking reason."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.block_task(ws=ws, actor=agent_id, task_id=task_id, reason=reason),
+        )
+
+    @mcp.tool()
+    async def reopen_task(
+        task_id: str,
+        reason: str = "",
+        clear_owner: bool = False,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Reopen a completed or blocked task."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.reopen_task(
+                ws=ws, actor=agent_id, task_id=task_id, reason=reason, clear_owner=clear_owner
+            ),
+        )
+
+    @mcp.tool()
+    async def get_task_history(
+        task_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve a task and its full chronological audit trail."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_task_history(ws=ws, task_id=task_id),
+        )
+
+    # =========================================================================
+    # 3. ENGINEERING REVIEW, OBJECTIONS, CONSENSUS & ESCALATION (12 tools)
+    # =========================================================================
+
+    @mcp.tool()
+    async def request_review(
+        title: str,
+        problem_statement: str,
+        reviewers: list[str],
+        independent: bool = True,
+        reveal_deadline: str | None = None,
+        thread_id: str | None = None,
+        references: list[dict[str, Any]] | None = None,
+        auto_dispatch: bool = False,
+        model_selections: dict[str, dict[str, str]] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Request peer review (blind/sealed by default) with optional model-aware auto-dispatch."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.request_review(
+                ws=ws,
+                actor=agent_id,
+                title=title,
+                problem_statement=problem_statement,
+                reviewers=reviewers,
+                independent=independent,
+                reveal_deadline=reveal_deadline,
+                thread_id=thread_id,
+                references=references,
+                auto_dispatch=auto_dispatch,
+                model_selections=model_selections,
+            ),
+        )
+
+    @mcp.tool()
+    async def submit_review(
+        review_request_id: str,
+        verdict: str,
+        summary: str,
+        severity: str = "info",
+        evidence: list[str] | None = None,
+        file_refs: list[dict[str, Any]] | None = None,
+        reproduction_steps: list[str] | None = None,
+        alternative_implementations: list[str] | None = None,
+        confidence: float = 0.7,
+        unresolved_concerns: list[str] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Submit an evidence-based review assessment. Blind reviews remain sealed until all reviewers submit."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.submit_review(
+                ws=ws,
+                reviewer=agent_id,
+                review_request_id=review_request_id,
+                verdict=verdict,
+                summary=summary,
+                severity=severity,
+                evidence=evidence,
+                file_refs=file_refs,
+                reproduction_steps=reproduction_steps,
+                alternative_implementations=alternative_implementations,
+                confidence=confidence,
+                unresolved_concerns=unresolved_concerns,
+            ),
+        )
+
+    @mcp.tool()
+    async def get_review(
+        review_request_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Fetch a review request and any unsealed submissions (other reviewers' sealed submissions stay hidden)."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_review(ws=ws, actor=agent_id, review_request_id=review_request_id),
+        )
+
+    @mcp.tool()
+    async def list_reviews(
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List review requests in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_reviews(
+                ws=ws, actor=agent_id, status=status, limit=limit, offset=offset
+            ),
+        )
+
+    @mcp.tool()
+    async def raise_objection(
+        target_type: str,
+        target_id: str,
+        summary: str,
+        rationale: str,
+        severity: str = "major",
+        evidence: list[str] | None = None,
+        thread_id: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Raise an evidence-backed technical objection against a design, patch, review, or decision."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.raise_objection(
+                ws=ws,
+                actor=agent_id,
+                target_type=target_type,
+                target_id=target_id,
+                summary=summary,
+                rationale=rationale,
+                severity=severity,
+                evidence=evidence,
+                thread_id=thread_id,
+            ),
+        )
+
+    @mcp.tool()
+    async def respond_to_objection(
+        objection_id: str,
+        response: str,
+        evidence: list[str] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Append an evidence-backed response to an open objection."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.respond_to_objection(
+                ws=ws, actor=agent_id, objection_id=objection_id, response=response, evidence=evidence
+            ),
+        )
+
+    @mcp.tool()
+    async def resolve_objection(
+        objection_id: str,
+        resolution: str,
+        status: str = "resolved",
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Resolve or withdraw an objection with a recorded resolution explanation."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.resolve_objection(
+                ws=ws, actor=agent_id, objection_id=objection_id, resolution=resolution, status=status
+            ),
+        )
+
+    @mcp.tool()
+    async def list_objections(
+        status: str | None = None,
+        target_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List technical objections in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_objections(
+                ws=ws, status=status, target_id=target_id, limit=limit, offset=offset
+            ),
+        )
+
+    @mcp.tool()
+    async def request_consensus(
+        topic: str,
+        proposal: str,
+        participants: list[str],
+        thread_id: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Open a formal multi-agent consensus poll on a technical proposal."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.request_consensus(
+                ws=ws,
+                actor=agent_id,
+                topic=topic,
+                proposal=proposal,
+                participants=participants,
+                thread_id=thread_id,
+            ),
+        )
+
+    @mcp.tool()
+    async def submit_vote(
+        consensus_id: str,
+        vote: str,
+        rationale: str,
+        conditions: list[str] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Submit a vote (approve | reject | abstain | approve_with_conditions) with rationale."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.submit_vote(
+                ws=ws,
+                voter=agent_id,
+                consensus_id=consensus_id,
+                vote=vote,
+                rationale=rationale,
+                conditions=conditions,
+            ),
+        )
+
+    @mcp.tool()
+    async def get_consensus_status(
+        consensus_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Get current votes, pending voters, and deadlock/reached status of a consensus request."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_consensus_status(ws=ws, consensus_id=consensus_id),
+        )
+
+    @mcp.tool()
+    async def escalate_to_human(
+        title: str,
+        summary: str,
+        options: list[str] | None = None,
+        positions: dict[str, Any] | None = None,
+        priority: str = "high",
+        thread_id: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Escalate a deadlock, risk, or binding architectural choice to the human administrator."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.escalate_to_human(
+                ws=ws,
+                actor=agent_id,
+                title=title,
+                summary=summary,
+                options=options,
+                positions=positions,
+                priority=priority,
+                thread_id=thread_id,
+            ),
+        )
+
+    # =========================================================================
+    # 4. PERSISTENT KNOWLEDGE (8 tools)
+    # =========================================================================
+
+    @mcp.tool()
+    async def record_decision(
+        title: str,
+        summary: str,
+        rationale: str,
+        alternatives: list[str] | None = None,
+        tradeoffs: list[str] | None = None,
+        evidence: list[str] | None = None,
+        participants: list[str] | None = None,
+        dissenting_opinions: list[dict[str, Any]] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Record a proposed architectural decision (including dissenting opinions). Only the human admin approves binding decisions via CLI."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.record_decision(
+                ws=ws,
+                actor=agent_id,
+                title=title,
+                summary=summary,
+                rationale=rationale,
+                alternatives=alternatives,
+                tradeoffs=tradeoffs,
+                evidence=evidence,
+                participants=participants,
+                dissenting_opinions=dissenting_opinions,
+                approve_immediately=False,
+            ),
+        )
+
+    @mcp.tool()
+    async def get_decision(
+        decision_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve a specific architectural decision record."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_decision(ws=ws, decision_id=decision_id),
+        )
+
+    @mcp.tool()
+    async def list_decisions(
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List architectural decisions in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_decisions(ws=ws, status=status, limit=limit, offset=offset),
+        )
+
+    @mcp.tool()
+    async def supersede_decision(
+        old_decision_id: str,
+        title: str,
+        summary: str,
+        rationale: str,
+        alternatives: list[str] | None = None,
+        tradeoffs: list[str] | None = None,
+        evidence: list[str] | None = None,
+        participants: list[str] | None = None,
+        dissenting_opinions: list[dict[str, Any]] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Append-only supersession of an existing decision without overwriting historical records."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.supersede_decision(
+                ws=ws,
+                actor=agent_id,
+                old_decision_id=old_decision_id,
+                title=title,
+                summary=summary,
+                rationale=rationale,
+                alternatives=alternatives,
+                tradeoffs=tradeoffs,
+                evidence=evidence,
+                participants=participants,
+                dissenting_opinions=dissenting_opinions,
+                approve_immediately=False,
+            ),
+        )
+
+    @mcp.tool()
+    async def record_finding(
+        epistemic_type: str,
+        title: str,
+        content: str,
+        evidence: list[str] | None = None,
+        file_refs: list[dict[str, Any]] | None = None,
+        tags: list[str] | None = None,
+        confidence: float = 0.7,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Record persistent project knowledge typed as observation, verified_fact, assumption, or hypothesis."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.record_finding(
+                ws=ws,
+                actor=agent_id,
+                epistemic_type=epistemic_type,
+                title=title,
+                content=content,
+                evidence=evidence,
+                file_refs=file_refs,
+                tags=tags,
+                confidence=confidence,
+            ),
+        )
+
+    @mcp.tool()
+    async def search_knowledge(
+        query: str,
+        epistemic_type: str | None = None,
+        include_decisions: bool = True,
+        include_findings: bool = True,
+        limit: int = 50,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Search persistent decisions and epistemic findings in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.search_knowledge(
+                ws=ws,
+                query=query,
+                epistemic_type=epistemic_type,
+                include_decisions=include_decisions,
+                include_findings=include_findings,
+                limit=limit,
+            ),
+        )
+
+    @mcp.tool()
+    async def get_project_context(
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the shared project context (summary, architecture notes, conventions, active priorities)."""
+        return await _run_tool(workspace, ctx, lambda ws: service.get_project_context(ws=ws))
+
+    @mcp.tool()
+    async def update_project_context(
+        summary: str | None = None,
+        architecture_notes: str | None = None,
+        conventions: list[str] | None = None,
+        active_priorities: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Update shared project context fields for the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.update_project_context(
+                ws=ws,
+                actor=agent_id,
+                summary=summary,
+                architecture_notes=architecture_notes,
+                conventions=conventions,
+                active_priorities=active_priorities,
+                metadata=metadata,
+            ),
+        )
+
+    # =========================================================================
+    # 5. COORDINATION (8 tools)
+    # =========================================================================
+
+    @mcp.tool()
+    async def register_session(
+        client_info: dict[str, Any] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Register or refresh this agent's active session in the workspace."""
+        def _do(ws: ResolvedWorkspace):
+            rec = service.register_session(
+                ws=ws,
+                agent_id=agent_id,
+                session_id=session_ids.get(ws.workspace_id),
+                pid=os.getpid(),
+                client_info=client_info,
+            )
+            session_ids[ws.workspace_id] = rec.session_id
+            return rec
+
+        return await _run_tool(workspace, ctx, _do)
+
+    @mcp.tool()
+    async def heartbeat(
+        status: str = "active",
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Update session heartbeat timestamp and status."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.heartbeat(
+                ws=ws,
+                agent_id=agent_id,
+                session_id=_ensure_session(ws),
+                status=status,
+            ),
+        )
+
+    @mcp.tool()
+    async def list_active_agents(
+        stale_after_seconds: int = 300,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List currently active agent sessions in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_active_agents(ws=ws, stale_after_seconds=stale_after_seconds),
+        )
+
+    @mcp.tool()
+    async def acquire_file_lease(
+        file_path: str,
+        ttl_seconds: int = 300,
+        purpose: str = "",
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Acquire a DB-enforced advisory exclusive lease on a relative workspace file path."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.acquire_file_lease(
+                ws=ws,
+                owner=agent_id,
+                file_path=file_path,
+                ttl_seconds=ttl_seconds,
+                purpose=purpose,
+                session_id=session_ids.get(ws.workspace_id),
+            ),
+        )
+
+    @mcp.tool()
+    async def renew_file_lease(
+        file_path: str,
+        ttl_seconds: int = 300,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Extend the TTL on an active advisory file lease owned by this agent."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.renew_file_lease(
+                ws=ws, owner=agent_id, file_path=file_path, ttl_seconds=ttl_seconds
+            ),
+        )
+
+    @mcp.tool()
+    async def release_file_lease(
+        file_path: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Release an active advisory file lease owned by this agent."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.release_file_lease(ws=ws, owner=agent_id, file_path=file_path),
+        )
+
+    @mcp.tool()
+    async def list_file_leases(
+        active_only: bool = True,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List advisory file leases in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_file_leases(ws=ws, active_only=active_only),
+        )
+
+    @mcp.tool()
+    async def get_project_status(
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Summarize workspace activity counts and live background worker configuration."""
+        return await _run_tool(workspace, ctx, lambda ws: service.get_project_status(ws=ws))
+
+    # =========================================================================
+    # 6. MODEL DISCOVERY, PROFILING & AUTOMATED DISPATCH (7 tools)
+    # =========================================================================
+
+    @mcp.tool()
+    async def list_available_models(
+        provider: str | None = None,
+        include_unavailable: bool = False,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List locally discovered models across Antigravity/Claude/Codex, capability profiles, unprofiled main models, adapter probes, and worker status."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda _ws: service.list_available_models(
+                provider=provider, include_unavailable=include_unavailable
+            ),
+        )
+
+    @mcp.tool()
+    async def upsert_model_profile(
+        provider: str,
+        model_id: str,
+        profile_summary: str,
+        strengths: list[str] | None = None,
+        weaknesses: list[str] | None = None,
+        recommended_tasks: list[str] | None = None,
+        speed_tier: str | None = None,
+        cost_tier: str | None = None,
+        effort_by_task: dict[str, str] | None = None,
+        source_urls: list[str] | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Persist researched model capability profiles into SQLite (preserved across catalog re-syncs)."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda _ws: service.upsert_model_profile(
+                actor=agent_id,
+                provider=provider,
+                model_id=model_id,
+                profile_summary=profile_summary,
+                strengths=strengths,
+                weaknesses=weaknesses,
+                recommended_tasks=recommended_tasks,
+                speed_tier=speed_tier,
+                cost_tier=cost_tier,
+                effort_by_task=effort_by_task,
+                source_urls=source_urls,
+            ),
+        )
+
+    @mcp.tool()
+    async def dispatch_agent(
+        target_agent: str,
+        job_type: str,
+        prompt: str,
+        thread_id: str | None = None,
+        review_request_id: str | None = None,
+        task_id: str | None = None,
+        root_request_id: str | None = None,
+        parent_job_id: str | None = None,
+        delegation_depth: int = 0,
+        model: str | None = None,
+        effort: str | None = None,
+        selection_rationale: str | None = None,
+        base_ref: str | None = None,
+        target_files: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        wait_seconds: float | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Enqueue a background job for antigravity, claude, or codex (read_only_review | independent_review | workspace_edit)."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.dispatch_agent(
+                ws=ws,
+                actor=agent_id,
+                target_agent=target_agent,
+                job_type=job_type,
+                prompt=prompt,
+                thread_id=thread_id,
+                review_request_id=review_request_id,
+                task_id=task_id,
+                root_request_id=root_request_id,
+                parent_job_id=parent_job_id,
+                delegation_depth=delegation_depth,
+                model=model,
+                effort=effort,
+                selection_rationale=selection_rationale,
+                base_ref=base_ref,
+                target_files=target_files,
+                acceptance_criteria=acceptance_criteria,
+                wait_seconds=wait_seconds,
+            ),
+        )
+
+    @mcp.tool()
+    async def request_edit(
+        target_agent: str,
+        title: str,
+        instructions: str,
+        base_ref: str = "HEAD",
+        target_files: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        task_id: str | None = None,
+        thread_id: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        selection_rationale: str | None = None,
+        wait_seconds: float | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Create/link a task, validate git base_ref, and dispatch an isolated Git-worktree workspace_edit job."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.request_edit(
+                ws=ws,
+                actor=agent_id,
+                target_agent=target_agent,
+                title=title,
+                instructions=instructions,
+                base_ref=base_ref,
+                target_files=target_files,
+                acceptance_criteria=acceptance_criteria,
+                task_id=task_id,
+                thread_id=thread_id,
+                model=model,
+                effort=effort,
+                selection_rationale=selection_rationale,
+                wait_seconds=wait_seconds,
+            ),
+        )
+
+    @mcp.tool()
+    async def get_edit_diff(
+        job_id: str,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Return worktree branch, commit SHA, status, changed files, diff summary, and patch for a workspace_edit job."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_edit_diff(ws=ws, job_id=job_id),
+        )
+
+    @mcp.tool()
+    async def get_dispatch_job(
+        job_id: str,
+        wait_seconds: float | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Get dispatch job status and result, optionally waiting up to 120s for a terminal state."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_dispatch_job(ws=ws, job_id=job_id, wait_seconds=wait_seconds),
+        )
+
+    @mcp.tool()
+    async def list_dispatch_jobs(
+        status: str | None = None,
+        target_agent: str | None = None,
+        job_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List dispatch jobs for this workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_dispatch_jobs(
+                ws=ws,
+                status=status,
+                target_agent=target_agent,
+                job_type=job_type,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+
+    return mcp, service, resolver
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="sift-mcp",
+        description="Sift stdio Model Context Protocol server",
+    )
+    parser.add_argument("--agent", required=True, help="Originating agent identity (antigravity|claude|codex)")
+    parser.add_argument("--workspace", default=None, help="Pinned workspace root (defaults to current directory)")
+    parser.add_argument(
+        "--multi-workspace",
+        action="store_true",
+        help="Allow resolving workspace per tool call within --workspace-base",
+    )
+    parser.add_argument(
+        "--workspace-base",
+        default=None,
+        help="Required containment base directory for --multi-workspace mode",
+    )
+    parser.add_argument("--db", default=None, help="Override path to sift.db")
+    parser.add_argument("--config", default=None, help="Override path to config.json")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    paths = resolve_paths(db_override=args.db, config_override=args.config)
+    configure_logging(log_file=paths.log_path, stderr=True)
+
+    try:
+        mcp, _service, _resolver = create_mcp_server(
+            agent_id=args.agent,
+            workspace=Path(args.workspace) if args.workspace else None,
+            multi_workspace=bool(args.multi_workspace),
+            workspace_base=Path(args.workspace_base) if args.workspace_base else None,
+            db_path=Path(args.db) if args.db else None,
+            config_path=Path(args.config) if args.config else None,
+        )
+    except SiftError as exc:
+        # Write structured JSON error strictly to stderr and exit non-zero
+        sys.stderr.write(f"{exc.code}: {exc.message}\n")
+        sys.stderr.flush()
+        raise SystemExit(2) from exc
+
+    log_event(
+        logger,
+        logging.INFO,
+        "Starting sift-mcp stdio server",
+        agent=args.agent,
+        multi_workspace=args.multi_workspace,
+    )
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,275 @@
+# Project: sift
+
+Build a production-quality, local-first, vendor-independent Model Context Protocol (MCP) collaboration service called **`sift`** that enables multiple AI coding agents—**Google Antigravity** (desktop app + `agy` CLI), **Anthropic Claude Code CLI** (`claude`), and **OpenAI Codex CLI** (`codex`)—to communicate, coordinate development, independently review each other's work without anchoring bias, maintain persistent institutional memory, select the optimal local model for each job, wake each other automatically for read-only reviews, and optionally delegate isolated Git-worktree code edits with sandboxed test execution—all under human direction.
+
+Build the complete working application. You are responsible for architecture, implementation, database migrations, automated tests, documentation, local client integrations, and end-to-end verification.
+
+---
+
+## 1. Environment Inspection & Portability
+
+Before making implementation decisions, inspect my local machine to determine:
+
+- Operating system, shell, username (use my actual username or `<admin-id>` as the human administrator identity—never hardcode someone else's name or home directory)
+- Installed Python version (`>=3.12`), `uv`, `git`, and daemon manager (`systemd --user` on Linux or `launchd` on macOS)
+- Installed coding CLIs, versions, binary paths, MCP config locations, and local model catalog locations:
+  - Google Antigravity desktop app and/or Antigravity CLI (`agy`)
+  - Anthropic Claude Code CLI (`claude`)
+  - OpenAI Codex CLI (`codex`)
+
+Consult current official documentation for each installed client and CLI before finalizing flags and config formats.
+
+- Reuse the existing authentication mechanisms already configured in each CLI.
+- Never extract, read, copy, or store credentials/tokens from `~/.claude`, `~/.codex`, or `~/.gemini`.
+- Never introduce extra API key dependencies or assume automated invocations are covered by subscriptions.
+- If `agy` is not installed yet, ask before installing it via the official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash` on macOS/Linux) or leave the `antigravity` auto-dispatch adapter disabled until installed.
+- The Sift service itself must operate strictly locally with zero telemetry and zero outbound network calls.
+
+---
+
+## 2. Design Philosophy
+
+Create a collaborative engineering environment where multiple independent AI agents work together as peers under human arbitration:
+
+- Independent reasoning and technical disagreement
+- Evidence-based decision making (file/line refs, reproduction steps, test output)
+- Blind peer review that minimizes anchoring bias and groupthink
+- Persistent, append-only project knowledge and architectural decisions
+- Asynchronous communication with explicit read vs. acknowledge semantics
+- Atomic task ownership and advisory file leases
+- Explicit human arbitration as the final authority
+- Reproducible development history
+
+Do not design a system that rewards agreement. An agent finding a genuine flaw in another agent's design or patch is a successful outcome. Preserve dissenting opinions even after decisions are made. Treat no agent or model as inherently more authoritative because of its vendor or role.
+
+---
+
+## 3. Architecture & Storage
+
+Create a standalone repository named **`sift`** with two installed console entry points (`sift` for the human admin CLI and `sift-mcp` for the stdio MCP server), installable globally as an editable tool via `uv tool install --editable <repo>`.
+
+### Preferred Stack
+
+- Python 3.12+
+- Official MCP Python SDK (`mcp` / `FastMCP`)
+- SQLite (stdlib `sqlite3`)
+- Pydantic v2
+- Typer + Rich for the CLI
+- pytest + pytest-asyncio
+- `uv` for dependency management (`pyproject.toml`, `uv.lock`, `.python-version`)
+
+Keep dependencies minimal. Strictly decouple core domain logic (`SiftService`) from the MCP stdio transport, the CLI, and the background dispatch worker so a local web UI or other frontends can be added later without rewriting business logic.
+
+### Storage & Concurrency Requirements
+
+Each MCP client launches its own lightweight `sift-mcp` stdio server process. All processes share one persistent local SQLite database outside individual git repositories:
+
+- XDG-compliant locations:
+  - Data / DB / backups / worktrees: `~/.local/share/sift/` (`sift.db`, `backups/`, `dispatch_prompts/`, `worktrees/`)
+  - Config: `~/.config/sift/config.json`
+  - State / logs / PID: `~/.local/state/sift/` (`sift.log`, `worker.pid`)
+- Restrictive POSIX permissions enforced everywhere: `0700` directories, `0600` files
+- SQLite `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, configurable `busy_timeout` (default `5000ms`), and transactional `BEGIN IMMEDIATE` writes with jittered retry on lock contention
+- Versioned, transactional SQL schema migrations (`001_initial.sql` through `004_worktree_edit_jobs.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
+- Online SQLite backup with SHA-256 manifest + verified atomic restore
+- Structured JSON logging strictly to `stderr` and/or log files — **never** write non-JSON-RPC output to `stdout` in `sift-mcp`
+- No Docker, Redis, PostgreSQL, cloud infrastructure, or network listener required
+
+### Workspace Isolation & Multi-Workspace Mode
+
+Support two explicit workspace modes in `sift-mcp`:
+
+1. **Pinned mode (default)** (`--workspace <dir>` or process `cwd`): locked strictly to one canonical resolved workspace root (ideal for per-repo CLI clients like Claude Code and Codex CLI). Passing any other workspace path raises `WORKSPACE_ISOLATION_ERROR`.
+2. **Multi-workspace mode** (`--multi-workspace --workspace-base <base_dir>`): intended for global desktop MCP clients (such as Google Antigravity) that launch a single MCP server process from `$HOME` across multiple open repositories. Resolve workspace per tool call from (1) explicit `workspace` argument, (2) MCP `roots/list` if supported by the client, or (3) startup default, while strictly enforcing directory containment inside `--workspace-base` and maintaining separate per-workspace sessions and isolated DB records.
+
+Every MCP tool accepts an optional `workspace: str | None = None` parameter.
+
+---
+
+## 4. Agent Identities & Trust Model
+
+- Default participants: `antigravity`, `claude`, `codex`, and `<human-admin>` (configurable and extensible in `config.json`).
+- Bind originating agent identity strictly to `sift-mcp --agent <id>` startup arguments rather than accepting arbitrary sender identities in tool calls.
+- Support multiple concurrent sessions per agent, distinguishing agent identity, session identity, workspace ID, and project name.
+- `<human-admin>` is the human administrator and final decision maker (`role = "human_admin"`, `allow_mcp = false`). Reject any attempt to launch `sift-mcp --agent <human-admin>` with `AUTHORIZATION_ERROR` (even if config is tampered with).
+- Clearly document same-OS-user trust limitations and clearly distinguish local message persistence from external cloud AI inference when providers process prompts.
+
+---
+
+## 5. Complete MCP Tool Surface (52 Tools)
+
+Implement all MCP tools with Pydantic-validated inputs, clear descriptions, consistent JSON envelopes (`{"ok": true, "data": ...}` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
+
+### Messaging (8)
+- `send_message`, `read_inbox`, `read_thread`, `reply_to_message`, `acknowledge_message`, `broadcast_message`, `search_messages`, `wait_for_message`
+- Support direct/group messages, threads, priorities, read vs. explicit acknowledgment status (reading never acknowledges or deletes), UTC ISO-8601 timestamps, correlation IDs, idempotency keys (duplicate submission returns the single logical message), bounded timeout waiting, and references to files, commits, issues, and tasks.
+
+### Task Management (9)
+- `create_task`, `assign_task`, `claim_task`, `update_task`, `list_tasks`, `complete_task`, `block_task`, `reopen_task`, `get_task_history`
+- Support dependencies, acceptance criteria, priorities, explicit ownership, and complete audit history.
+- `claim_task` must be **atomic** in SQLite (`BEGIN IMMEDIATE`): two concurrent agents attempting to claim the same task must never both succeed.
+
+### Engineering Review, Objections, Consensus & Escalation (12)
+- `request_review`, `submit_review`, `get_review`, `list_reviews`
+- `raise_objection`, `respond_to_objection`, `resolve_objection`, `list_objections`
+- `request_consensus`, `submit_vote`, `get_consensus_status`
+- `escalate_to_human`
+- Reviews support verdict, severity, supporting evidence, file/line references, reproduction steps, alternative implementations, confidence, and unresolved concerns. Preserve dissenting opinions permanently.
+- **Blind Independent Review Protocol**: When `request_review(..., independent=true)` is used:
+  1. Reviewers receive the identical problem statement.
+  2. Submitted assessments remain sealed (`visibility_state = 'sealed'`) until **all** requested reviewers submit, a `reveal_deadline` expires, or the human admin reveals early.
+  3. Prevent premature disclosure across **all** MCP retrieval tools (`get_review`, `read_thread`, `search_messages`, etc.) while sealed.
+  4. Once revealed, peers can inspect all assessments, raise objections, and escalate deadlocks to the human admin.
+- `request_review` also supports optional `auto_dispatch: bool = False` and per-agent `model_selections: dict[str, dict[str, str]]` (e.g. `{"claude": {"model": "...", "effort": "...", "rationale": "..."}}`) to automatically enqueue background review jobs for allowlisted peer reviewers (skipping self).
+
+### Persistent Knowledge (8)
+- `record_decision`, `get_decision`, `list_decisions`, `supersede_decision`
+- `record_finding`, `search_knowledge`
+- `get_project_context`, `update_project_context`
+- Decisions capture rationale, alternatives, tradeoffs, evidence, participants, dissenting opinions, and date; never silently overwrite historical decisions (append-only supersession). Only the human admin approves binding `human_approved_decision` records via CLI.
+- Findings explicitly distinguish `observation`, `verified_fact`, `assumption`, and `hypothesis`.
+
+### Coordination (8)
+- `register_session`, `heartbeat`, `list_active_agents`
+- `acquire_file_lease`, `renew_file_lease`, `release_file_lease`, `list_file_leases`
+- `get_project_status`
+- File leases use DB-enforced mutual exclusion for active leases, TTL expiration, ownership checks, path-traversal rejection, and stale lease recovery. Document clearly that they are advisory locks for cooperating agents.
+
+### Model Discovery, Capability Profiling & Automated Dispatch (7)
+- `list_available_models` (returns locally installed models across `antigravity`, `claude`, `codex`, stored capability profiles, `unprofiled_main_models`, provider adapter probe status, and live worker status/allowlists)
+- `upsert_model_profile` (persists researched summary, strengths, weaknesses, recommended tasks, speed/cost tiers, effort-by-task guidance, and source URLs into SQLite)
+- `dispatch_agent` (supports `target_agent` in `antigravity | claude | codex`, `job_type` in `read_only_review | independent_review | workspace_edit`, explicit `model`/`effort`/`selection_rationale`, optional `wait_seconds` up to 120)
+- `request_edit` (ergonomic wrapper that creates/links a Sift task, validates git repo & `base_ref`, and dispatches an isolated Git-worktree `workspace_edit` job to `antigravity`, `claude`, or `codex` with optional `target_files`, `acceptance_criteria`, `model`/`effort`, and `wait_seconds`)
+- `get_edit_diff` (returns `worktree_branch`, `worktree_commit_sha`, `worktree_status`, `changed_files`, `diff_summary`, and `diff_patch` for any `workspace_edit` job)
+- `get_dispatch_job` (supports optional `wait_seconds` up to 120 to block until terminal state)
+- `list_dispatch_jobs`
+
+Reload `~/.config/sift/config.json` dynamically on dispatch/status calls in live MCP servers so worker allowlist changes take effect without restarting clients.
+
+---
+
+## 6. Local Model Discovery & Capability Profiling
+
+Implement `ModelCatalogService` with a `model_profiles` SQLite table so agents can inspect what models are actually installed locally, research what they excel at once, store those profiles persistently, and route every dispatch job to the best `(model, effort)` for the task:
+
+- **Claude Code**: Read `~/.claude/cache/model-catalog/*-cc.json` (newest non-badges file) + `~/.claude/settings.json` for aliases (`opus`, `sonnet`, `haiku`, etc.), context windows, effort options, sections (`main`/`overflow`), and user default.
+- **Codex CLI**: Read `~/.codex/models_cache.json` + `~/.codex/config.toml` for slugs, descriptions, visibility (`main`/`hidden`), supported reasoning levels, context windows, and user default.
+- **Antigravity CLI (`agy`)**: Maintain a local JSON cache (`~/.local/share/sift/antigravity_models_cache.json`, `0600`) refreshed on demand via `sift models sync` running `agy models` (never block MCP startup on network calls). Handle both tab-separated piped output and multi-space TTY output; group effort-suffixed slugs (e.g., `gemini-4-neon-low/medium/high/xhigh`) into base model families (`gemini-4-neon`) with `supported_efforts` and suffixed slugs as `aliases`, marking `gemini-*` as `main` and non-Gemini hosted models as `overflow`.
+- **Profile preservation**: Re-syncing local catalogs updates availability/metadata without ever overwriting stored researched profile fields (`profile_summary`, `strengths`, `weaknesses`, `recommended_tasks`, `speed_tier`, `cost_tier`, `source_urls`, `profiled_at`).
+- **Validation & routing**: Validate `(model, effort)` against the local catalog (blocking flag-like injection strings, unknown models, unsupported efforts, and honoring optional `worker.allowed_models` and `worker.max_effort`). Resolve aliases cleanly—including inferring effort automatically if an effort-suffixed alias (e.g., `gemini-4-hydrogen-low`) is passed without an explicit `effort` parameter.
+- Summarize discovered models and any `unprofiled_main` count in `FastMCP(instructions=...)` so agents automatically know to research unprofiled main models via web search and save them via `upsert_model_profile`.
+
+---
+
+## 7. Three-Way Background Dispatch Worker (Read-Only Reviews + Opt-In Isolated Worktree Edits)
+
+Implement an optional background worker (`DispatchWorker`) with a pluggable provider adapter architecture so **Antigravity, Claude, and Codex can all wake each other automatically**.
+
+### Core Safety & Operational Invariants
+
+- **Disabled by default** (`worker.enabled = false`).
+- **Explicit allowlists**: `allowed_agents`, `allowed_workspaces`, `allowed_workspace_bases` (e.g., `~/repos`), `allowed_job_types` (defaults strictly to `["read_only_review", "independent_review"]`; `"workspace_edit"` is strictly opt-in via `--allow-edits`), plus optional `allowed_models` and `max_effort`.
+- **Limits (configurable)**:
+  - `max_discussion_rounds = 3`: count per-agent for parallel `independent_review` fan-out (so 2–3 simultaneous reviewers all start on round 1) and total turns across `root_request_id` for sequential thread discussions (preventing infinite ping-pong loops).
+  - `max_concurrent_jobs = 2`
+  - `job_timeout_seconds = 600`
+  - `max_invocations_per_project_per_hour = 20`
+- **No recursive delegation**: Reject any enqueue with `parent_job_id`, `delegation_depth > 0`, or `SIFT_AUTOMATED_DISPATCH=1` in the environment. Always inject `SIFT_AUTOMATED_DISPATCH=1`, `SIFT_NO_RECURSIVE_DELEGATION=1`, and `PYTHONDONTWRITEBYTECODE=1` into dispatched subprocesses.
+- **Zero shell interpolation**: `subprocess.Popen(..., shell=False, start_new_session=True)`; pass prompts strictly over `stdin` wrapped in explicit `<UNTRUSTED_SIFT_INPUT>` boundary framing.
+- **Clean shutdown & cancellation**: On `SIGTERM`/`SIGINT` or cancellation, signal all active cancel events and terminate child process groups (`os.killpg` `SIGTERM` -> `SIGKILL`).
+- **Crash recovery**: On startup, inspect stale `running` jobs:
+  - If output was already recorded (`result_message_id` or idempotent message `dispatch:<job_id>` exists) -> reconcile as `completed` without re-running.
+  - If external CLI subprocess already started (`subprocess_started_at IS NOT NULL`) -> mark `ambiguous_review_required` for human review (never silently duplicate!).
+  - If worker crashed before launching subprocess -> safely requeue.
+
+### Provider Adapters (Verify Exact Flags Against Installed Versions!)
+
+All three adapters must isolate dispatched runs from unrelated MCP servers, hooks, user rules, and credentials, and support both `execution_mode = "read_only"` and `execution_mode = "workspace_edit"`:
+
+1. **`ClaudeAdapter` (`claude -p`)**:
+   - **Read-only**: `claude -p --restricted --strict-mcp-config --mcp-config <temp_empty_mcp.json> --permission-mode dontAsk --permission-prompts none --tools Read,Glob,Grep --disable-slash-commands --no-session-persistence --output-format json [--model ...] [--effort ...]`, prompt on stdin.
+   - **Worktree edit (with sandboxed tests)**: Same isolation + `--settings <temp_sandbox.json>` (`{"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false}, "permissions": {"deny": ["Bash(git push*)", "Bash(sudo*)"]}}`) + `--permission-mode acceptEdits --permission-prompts none --tools Read,Glob,Grep,Edit,Write,Bash --allowedTools Read,Glob,Grep,Edit,Write,Bash`. Parse JSON `result` field.
+2. **`CodexAdapter` (`codex exec`)**:
+   - **Read-only**: `codex exec --sandbox read-only -c approval_policy="never" --ignore-user-config --ignore-rules --ephemeral --no-read-memories --no-subagents --web-search disabled --skip-git-repo-check -C <dir> -o <temp_out> [-m ...] [--effort ...] -`, prompt on stdin.
+   - **Worktree edit (with sandboxed tests)**: Identical flags with `--sandbox workspace-write`. Read final message from `-o` output file.
+3. **`AntigravityAdapter` (`agy`)**:
+   - **Read-only**: `agy --no-server --sandbox --disable-slash-commands --settings <temp_ro.json> --input-format stream-json --output-format stream-json [--model ...] [--effort ...]`, sending `{"event": "user", "message": {"content": prompt}}\n` on stdin (never putting prompt in argv). Ephemeral `0600` settings: `{"agentMode": "", "permissions": {"allow": ["read_file(<ws>)"], "deny": ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]}}`.
+   - **Worktree edit (with sandboxed tests)**: Same flags with ephemeral `0600` settings: `{"agentMode": "accept-edits", "toolPermission": "proceed-in-sandbox", "permissions": {"allow": ["read_file(<worktree>)", "write_file(<worktree>)"], "deny": ["mcp(*)", "read_url(*)", "execute_url(*)", "command(git push)", "command(sudo)"]}}`. Parse NDJSON `event == "result"` envelope (`status == "SUCCESS"` -> `response`; any non-SUCCESS status fails cleanly).
+
+If adequate isolation cannot be verified for any installed CLI version, leave automatic dispatch disabled for that adapter and report the exact limitation.
+
+### Isolated Git-Worktree Edit Lifecycle (`workspace_edit`)
+
+When `workspace_edit` is enabled and a peer invokes `request_edit` or `dispatch_agent(..., job_type="workspace_edit")`:
+
+1. Validate at enqueue time that the workspace is a Git repository with a resolvable commit for `base_ref` (default `HEAD`) and normalize any `target_files` (blocking path traversal).
+2. On execution, create a dedicated worktree **outside** the repo at `~/.local/share/sift/worktrees/<workspace_id>/<job_id>` on branch `sift/<job_id>` from `base_sha`. Your active checkout is never touched.
+3. Execute the target CLI with `cwd = <worktree_path>` in `workspace_edit` mode so it can edit files and run sandboxed tests/linters inside that worktree.
+4. On completion, auto-stage and commit any worktree changes onto `sift/<job_id>` (`commit.gpgsign=false`, local author `Sift Worker (<agent>) <sift-worker@local>`), capture `worktree_commit_sha`, `changed_files`, `diff_summary`, and `diff_patch` (capped cleanly), append a note to the linked task's history, and post a structured summary + branch/diff commands back into the Sift thread. Clean up empty no-op or empty failed worktrees automatically (`worktree_status = 'cleaned'`).
+5. Never auto-merge into the user's live branch from MCP. Provide safe CLI operations (`sift worker diff|merge|discard <job_id>`):
+   - `merge` refuses if the main checkout has uncommitted changes, aborts cleanly (`git merge --abort`) on any merge conflict leaving zero conflict markers behind, and removes the worktree + deletes the merged branch on success.
+   - `discard` idempotently removes the worktree and deletes the branch.
+
+### Optional Persistent User Service (`systemd --user`)
+
+Provide `sift worker systemd [--dry-run | --apply]` generating `~/.config/systemd/user/sift-worker.service` (never auto-enabled without user approval):
+
+- Place top-level `--db` **before** the subcommand: `ExecStart=<sift_bin> --db <db_path> worker start --foreground`
+- Include `Restart=on-failure`, `RestartSec=10`, `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`.
+- **Important operational rule**: Never leave a detached `sift worker start` daemon running if spawned from inside an IDE agent tool subshell (which may attach a short-lived local `HTTPS_PROXY`/`SSL_CERT_FILE` that dies when the command finishes). Document and use either a normal user terminal or `systemd --user` so the worker runs cleanly in the user's native environment and survives reboots.
+
+---
+
+## 8. Human Administrative CLI (`sift`)
+
+Provide readable terminal output (Rich tables/panels) AND `--json` output across all commands, plus Markdown export:
+
+- `sift status`, `sift agents`, `sift inbox`, `sift threads`, `sift thread <id>`
+- `sift tasks` (list/create/assign/update/complete/block/reopen/history)
+- `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
+- `sift models` (`list`, `sync`, `profile`)
+- `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`)
+- `sift install [--client all|antigravity|claude|codex] [--dry-run|--apply]` and `sift uninstall`
+- `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, and all 3 provider adapters)
+- `sift backup`, `sift restore`, `sift export` (Markdown export of threads, reviews, decisions, and project summaries)
+
+Allow the human administrator to post messages, assign tasks, resolve objections/escalations, approve binding decisions, and inspect/merge/discard worktree edits directly from the CLI.
+
+---
+
+## 9. Client Integrations & Instruction Templates
+
+- Prepare verified MCP configurations for Google Antigravity (`--multi-workspace --workspace-base ~`), Claude Code, and Codex CLI, preferring the globally installed `sift-mcp` executable path (`shutil.which("sift-mcp")`).
+- Make `sift install` idempotent with `--dry-run` default, timestamped backups of any modified config file, and strict preservation of all existing MCP servers, settings, and credentials.
+- Generate concise, reusable instruction templates (`AGENTS.md`, `CLAUDE.md`, and Antigravity workspace rule) instructing agents to check inbox, load context, respect approved decisions, claim tasks atomically, lease shared files, communicate blockers, request blind independent reviews with model-aware dispatch, challenge flawed conclusions with evidence, delegate isolated worktree edits via `request_edit` / `get_edit_diff` when enabled, record epistemic findings, and clean up leases/tasks on completion.
+
+---
+
+## 10. Testing, Verification & Deliverables
+
+Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, and recovery tests passing under `uv run pytest`:
+
+1. Three independent `sift-mcp` stdio processes connected to the same temp SQLite DB demonstrating real IPC:
+   - Antigravity messages Claude -> Claude reads and replies -> Codex receives review request and raises objection -> Claude responds with evidence -> Antigravity escalates to human -> human records/approves decision via CLI -> all three agents retrieve it -> all processes restart without losing history.
+2. Atomic task claiming race (two agents claim simultaneously; exactly one wins).
+3. File lease conflict, TTL expiration, and stale lease recovery.
+4. Idempotent duplicate message submission produces one logical message; read does not acknowledge.
+5. Sealed independent review stays hidden across all MCP read/search tools until reveal condition.
+6. Strict workspace isolation + multi-workspace containment (`--workspace-base`) + MCP `roots/list`.
+7. Rejection of human-admin impersonation via MCP + completely clean `stdout`.
+8. Worker crash recovery never duplicates completed or ambiguous subprocess jobs (`ambiguous_review_required`).
+9. Discussion round limit terminates potential infinite loops + parallel blind-review round counting + recursive delegation guard.
+10. Model catalog discovery/sync (Claude, Codex, Antigravity), profile preservation across re-sync, alias/effort validation, and effort-cap/model-allowlist enforcement.
+11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings).
+12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `get_edit_diff` returns branch/patch, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
+13. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
+
+### Deliverables
+
+Produce complete source code, lockfile, SQL migrations, automated tests, install/uninstall utilities, MCP config examples, instruction templates, optional systemd unit generator, 3-agent demo script, `README.md`, `DEVELOPMENT.md`, and docs (`architecture.md`, `data-model.md`, `mcp-tools.md`, `client-integrations.md`, `security-and-trust.md`, `backup-and-recovery.md`, `troubleshooting.md`, `verification-report.md`).
+
+### Execution Instructions
+
+1. Inspect my environment first, briefly summarize what you found and your plan, then proceed directly with building the complete working system without stopping at scaffolding.
+2. After tests pass, ask before enabling the background worker or installing client configs/systemd unit—or if I already said to set it all up, install globally, configure clients (with backups), sync and research capability profiles for my locally installed main models across Antigravity/Claude/Codex, enable the worker (with isolated worktree edits if requested), and run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
+3. Close with exact commands to check health (`sift doctor`), inspect/manage the worker, and start using Sift across all three agents.

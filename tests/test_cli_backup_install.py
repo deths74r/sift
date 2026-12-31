@@ -1,0 +1,171 @@
+"""CLI, --json output, online backup/restore, Markdown export, client installers, and systemd unit tests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from sift.cli import app
+from sift.errors import ErrorCode, SiftError
+from sift.installers import (
+    install_client_config,
+    install_systemd_unit,
+    uninstall_client_config,
+)
+
+runner = CliRunner()
+
+
+def test_backup_tamper_detection_and_atomic_restore(sift_env):
+    svc = sift_env["service"]
+    ws = sift_env["ws"]
+
+    t1 = svc.create_task(ws=ws, actor="antigravity", title="Pre-backup task")
+    backup_info = svc.db.backup(svc.paths.backups_dir, label="unit")
+    backup_file = Path(backup_info["backup_path"])
+    assert backup_file.exists()
+
+    # Mutate DB after backup
+    svc.create_task(ws=ws, actor="claude", title="Post-backup task")
+    assert len(svc.list_tasks(ws)["tasks"]) == 2
+
+    # Tampered manifest SHA must fail restore
+    manifest_file = Path(backup_info["manifest_path"])
+    orig_manifest = manifest_file.read_text(encoding="utf-8")
+    tampered = json.loads(orig_manifest)
+    tampered["sha256"] = "0" * 64
+    manifest_file.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(SiftError) as sha_err:
+        svc.db.restore(backup_file, verify_manifest=True)
+    assert sha_err.value.code == ErrorCode.VALIDATION_ERROR
+
+    # Restore valid manifest -> atomic restore reverts DB cleanly to pre-backup state
+    manifest_file.write_text(orig_manifest, encoding="utf-8")
+    res = svc.db.restore(backup_file, verify_manifest=True)
+    assert res["health"]["ok"] is True
+    tasks_after = svc.list_tasks(ws)["tasks"]
+    assert [t.id for t in tasks_after] == [t1.id]
+
+
+def test_client_installers_preserve_existing_configs_and_systemd_unit(sift_env):
+    home: Path = sift_env["home_dir"]
+    paths = sift_env["paths"]
+
+    # Pre-populate existing MCP servers/settings across all 3 clients
+    ag_cfg = home / ".gemini" / "config" / "mcp_config.json"
+    ag_cfg.parent.mkdir(parents=True)
+    ag_cfg.write_text(
+        json.dumps({"mcpServers": {"existing-tool": {"command": "foo", "args": []}}}),
+        encoding="utf-8",
+    )
+    cc_cfg = home / ".claude.json"
+    cc_cfg.write_text(
+        json.dumps({"userId": "keep-me", "mcpServers": {"other": {"command": "bar"}}}),
+        encoding="utf-8",
+    )
+    cx_cfg = home / ".codex" / "config.toml"
+    cx_cfg.parent.mkdir(parents=True)
+    cx_cfg.write_text('model = "gpt-6.3-astra"\n\n[mcp_servers.other]\ncommand = "baz"\n', encoding="utf-8")
+
+    # Dry-run makes zero changes
+    for client in ("antigravity", "claude", "codex"):
+        dr = install_client_config(client, apply=False, mcp_bin="/usr/local/bin/sift-mcp", home_dir=home)
+        assert dr["dry_run"] is True
+        assert dr["applied"] is False
+
+    # Apply installs idempotently with backups and preserves all existing keys
+    for client in ("antigravity", "claude", "codex"):
+        r1 = install_client_config(client, apply=True, mcp_bin="/usr/local/bin/sift-mcp", home_dir=home)
+        assert r1["applied"] is True
+        assert r1["backup_path"] is not None
+        assert Path(r1["backup_path"]).exists()
+        # Second apply is a no-op
+        r2 = install_client_config(client, apply=True, mcp_bin="/usr/local/bin/sift-mcp", home_dir=home)
+        assert r2["already_configured"] is True
+        assert r2["applied"] is False
+
+    ag_after = json.loads(ag_cfg.read_text(encoding="utf-8"))
+    assert "existing-tool" in ag_after["mcpServers"]
+    assert "sift" in ag_after["mcpServers"]
+    assert "--multi-workspace" in ag_after["mcpServers"]["sift"]["args"]
+
+    cc_after = json.loads(cc_cfg.read_text(encoding="utf-8"))
+    assert cc_after["userId"] == "keep-me"
+    assert "other" in cc_after["mcpServers"]
+    assert "sift" in cc_after["mcpServers"]
+
+    cx_after = cx_cfg.read_text(encoding="utf-8")
+    assert 'model = "gpt-6.3-astra"' in cx_after
+    assert "[mcp_servers.other]" in cx_after
+    assert "[mcp_servers.sift]" in cx_after
+
+    # Uninstall removes only sift and leaves existing servers intact
+    for client in ("antigravity", "claude", "codex"):
+        ur = uninstall_client_config(client, apply=True, home_dir=home)
+        assert ur["removed"] is True
+
+    assert "existing-tool" in json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"]
+    assert "sift" not in json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"]
+    assert "[mcp_servers.other]" in cx_cfg.read_text(encoding="utf-8")
+    assert "[mcp_servers.sift]" not in cx_cfg.read_text(encoding="utf-8")
+
+    # Systemd unit places top-level --db BEFORE `worker start --foreground`
+    unit = install_systemd_unit(paths, apply=False, sift_bin="/usr/local/bin/sift", home_dir=home)
+    content = unit["content"]
+    assert '--db "' in content
+    assert content.index("--db") < content.index("worker start --foreground")
+    assert "Restart=on-failure" in content
+    assert "UMask=0077" in content
+    assert "NoNewPrivileges=true" in content
+    assert "PrivateTmp=true" in content
+
+
+def test_cli_json_commands_and_export(sift_env):
+    paths = sift_env["paths"]
+    ws_dir = sift_env["ws_dir"]
+    base = [
+        "--db",
+        str(paths.db_path),
+        "--config",
+        str(paths.config_path),
+        "--workspace",
+        str(ws_dir),
+        "--json",
+    ]
+
+    r_doc = runner.invoke(app, [*base, "doctor"])
+    assert r_doc.exit_code == 0, r_doc.output
+    doc_data = json.loads(r_doc.output)
+    assert doc_data["ok"] is True
+    assert doc_data["data"]["database"]["ok"] is True
+
+    r_task = runner.invoke(app, [*base, "tasks", "create", "CLI created task", "--priority", "high"])
+    assert r_task.exit_code == 0, r_task.output
+    assert json.loads(r_task.output)["data"]["title"] == "CLI created task"
+
+    r_dec = runner.invoke(
+        app,
+        [
+            *base,
+            "decisions",
+            "record",
+            "--title",
+            "CLI Decision",
+            "--summary",
+            "Summary",
+            "--rationale",
+            "Rationale",
+            "--approve",
+        ],
+    )
+    assert r_dec.exit_code == 0, r_dec.output
+    assert json.loads(r_dec.output)["data"]["decision_type"] == "human_approved_decision"
+
+    r_exp = runner.invoke(app, [*base, "export"])
+    assert r_exp.exit_code == 0, r_exp.output
+    md = json.loads(r_exp.output)["data"]["markdown"]
+    assert "CLI Decision" in md

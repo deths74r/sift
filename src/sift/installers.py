@@ -1,0 +1,357 @@
+"""Idempotent MCP client installers/uninstallers and systemd --user unit generator."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sift.errors import ErrorCode, SiftError
+from sift.paths import SiftPaths, atomic_write_text, ensure_private_dir, set_private_file_permissions
+
+SUPPORTED_CLIENTS = ("antigravity", "claude", "codex")
+
+
+def resolve_sift_mcp_executable() -> str:
+    found = shutil.which("sift-mcp")
+    if found:
+        return str(Path(found).resolve())
+    return "sift-mcp"
+
+
+def resolve_sift_executable() -> str:
+    found = shutil.which("sift")
+    if found:
+        return str(Path(found).resolve())
+    return "sift"
+
+
+def _backup_file(path: Path) -> Path | None:
+    if not path.exists():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = path.with_name(f"{path.name}.sift-backup.{stamp}")
+    shutil.copy2(path, backup)
+    set_private_file_permissions(backup)
+    return backup
+
+
+def _toml_quote(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _build_codex_toml_block(command: str, args: list[str]) -> str:
+    args_str = ", ".join(_toml_quote(a) for a in args)
+    return (
+        "[mcp_servers.sift]\n"
+        f"command = {_toml_quote(command)}\n"
+        f"args = [{args_str}]\n"
+    )
+
+
+def _upsert_codex_toml_section(content: str, block: str) -> str:
+    """Replace existing [mcp_servers.sift] section or append cleanly, preserving all other content."""
+    pattern = re.compile(
+        r"(?ms)^\[mcp_servers\.sift\]\s*\n.*?(?=^\[|\Z)"
+    )
+    if pattern.search(content):
+        updated = pattern.sub(block + "\n", content, count=1)
+        return updated.rstrip() + "\n"
+    base = content.rstrip()
+    if not base:
+        return block
+    return base + "\n\n" + block
+
+
+def _remove_codex_toml_section(content: str) -> tuple[str, bool]:
+    pattern = re.compile(
+        r"(?ms)\n?^\[mcp_servers\.sift\]\s*\n.*?(?=^\[|\Z)"
+    )
+    if not pattern.search(content):
+        return content, False
+    updated = pattern.sub("\n", content).strip()
+    return (updated + "\n" if updated else ""), True
+
+
+def client_config_path(client: str, home_dir: Path | None = None) -> Path:
+    home = (home_dir or Path.home()).expanduser().resolve()
+    if client == "antigravity":
+        return home / ".gemini" / "config" / "mcp_config.json"
+    if client == "claude":
+        return home / ".claude.json"
+    if client == "codex":
+        return home / ".codex" / "config.toml"
+    raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unknown client '{client}'.")
+
+
+def build_client_entry(
+    client: str,
+    mcp_bin: str | None = None,
+    workspace_base: Path | None = None,
+    db_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    exe = mcp_bin or resolve_sift_mcp_executable()
+    home = (home_dir or Path.home()).expanduser().resolve()
+    ws_base = (workspace_base or home).expanduser().resolve()
+
+    if client == "antigravity":
+        args = [
+            "--agent",
+            "antigravity",
+            "--multi-workspace",
+            "--workspace-base",
+            str(ws_base),
+        ]
+    elif client == "claude":
+        args = ["--agent", "claude"]
+    elif client == "codex":
+        args = ["--agent", "codex"]
+    else:
+        raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unknown client '{client}'.")
+
+    if db_path is not None:
+        args.extend(["--db", str(db_path.expanduser().resolve())])
+
+    return {"command": exe, "args": args}
+
+
+def install_client_config(
+    client: str,
+    apply: bool = False,
+    mcp_bin: str | None = None,
+    workspace_base: Path | None = None,
+    db_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Idempotently install Sift MCP server into a client's config file (dry-run by default)."""
+    if client not in SUPPORTED_CLIENTS:
+        raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unsupported client '{client}'.")
+
+    cfg_path = client_config_path(client, home_dir=home_dir)
+    entry = build_client_entry(
+        client=client,
+        mcp_bin=mcp_bin,
+        workspace_base=workspace_base,
+        db_path=db_path,
+        home_dir=home_dir,
+    )
+
+    if client in ("antigravity", "claude"):
+        existing_data: dict[str, Any] = {}
+        if cfg_path.exists():
+            try:
+                existing_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Existing config {cfg_path} is not valid JSON: {exc}",
+                ) from exc
+        if not isinstance(existing_data, dict):
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Existing config {cfg_path} root must be a JSON object.",
+            )
+
+        mcp_servers = dict(existing_data.get("mcpServers") or {})
+        already_matching = mcp_servers.get("sift") == entry
+        mcp_servers["sift"] = entry
+        new_data = dict(existing_data)
+        new_data["mcpServers"] = mcp_servers
+        rendered = json.dumps(new_data, indent=2) + "\n"
+
+        backup_path = None
+        if apply and not already_matching:
+            ensure_private_dir(cfg_path.parent)
+            backup_path = _backup_file(cfg_path)
+            atomic_write_text(cfg_path, rendered)
+
+        return {
+            "client": client,
+            "config_path": str(cfg_path),
+            "applied": bool(apply and not already_matching),
+            "dry_run": not apply,
+            "already_configured": already_matching,
+            "backup_path": str(backup_path) if backup_path else None,
+            "entry": entry,
+        }
+
+    # Codex TOML
+    existing_text = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+    block = _build_codex_toml_block(entry["command"], entry["args"])
+    new_text = _upsert_codex_toml_section(existing_text, block)
+    already_matching = new_text == existing_text
+
+    backup_path = None
+    if apply and not already_matching:
+        ensure_private_dir(cfg_path.parent)
+        backup_path = _backup_file(cfg_path)
+        atomic_write_text(cfg_path, new_text)
+
+    return {
+        "client": client,
+        "config_path": str(cfg_path),
+        "applied": bool(apply and not already_matching),
+        "dry_run": not apply,
+        "already_configured": already_matching,
+        "backup_path": str(backup_path) if backup_path else None,
+        "entry": entry,
+        "toml_block": block,
+    }
+
+
+def uninstall_client_config(
+    client: str,
+    apply: bool = False,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    if client not in SUPPORTED_CLIENTS:
+        raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unsupported client '{client}'.")
+
+    cfg_path = client_config_path(client, home_dir=home_dir)
+    if not cfg_path.exists():
+        return {
+            "client": client,
+            "config_path": str(cfg_path),
+            "removed": False,
+            "dry_run": not apply,
+            "reason": "config_not_found",
+        }
+
+    if client in ("antigravity", "claude"):
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        servers = dict(data.get("mcpServers") or {})
+        if "sift" not in servers:
+            return {
+                "client": client,
+                "config_path": str(cfg_path),
+                "removed": False,
+                "dry_run": not apply,
+                "reason": "sift_not_configured",
+            }
+        del servers["sift"]
+        data["mcpServers"] = servers
+        backup_path = None
+        if apply:
+            backup_path = _backup_file(cfg_path)
+            atomic_write_text(cfg_path, json.dumps(data, indent=2) + "\n")
+        return {
+            "client": client,
+            "config_path": str(cfg_path),
+            "removed": bool(apply),
+            "would_remove": True,
+            "dry_run": not apply,
+            "backup_path": str(backup_path) if backup_path else None,
+        }
+
+    existing_text = cfg_path.read_text(encoding="utf-8")
+    new_text, found = _remove_codex_toml_section(existing_text)
+    backup_path = None
+    if apply and found:
+        backup_path = _backup_file(cfg_path)
+        atomic_write_text(cfg_path, new_text)
+    return {
+        "client": client,
+        "config_path": str(cfg_path),
+        "removed": bool(apply and found),
+        "would_remove": found,
+        "dry_run": not apply,
+        "backup_path": str(backup_path) if backup_path else None,
+    }
+
+
+def inspect_client_configs(home_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    status: dict[str, dict[str, Any]] = {}
+    for client in SUPPORTED_CLIENTS:
+        cfg_path = client_config_path(client, home_dir=home_dir)
+        configured = False
+        exists = cfg_path.exists()
+        if exists:
+            try:
+                text = cfg_path.read_text(encoding="utf-8")
+                if client in ("antigravity", "claude"):
+                    data = json.loads(text)
+                    configured = isinstance(data, dict) and "sift" in (data.get("mcpServers") or {})
+                else:
+                    configured = "[mcp_servers.sift]" in text
+            except Exception:
+                configured = False
+        status[client] = {
+            "config_path": str(cfg_path),
+            "exists": exists,
+            "sift_configured": configured,
+        }
+    return status
+
+
+def render_systemd_unit(
+    paths: SiftPaths,
+    sift_bin: str | None = None,
+) -> str:
+    """Render ~/.config/systemd/user/sift-worker.service with --db placed BEFORE subcommand."""
+    exe = sift_bin or resolve_sift_executable()
+    db_path = str(paths.db_path)
+    return (
+        "[Unit]\n"
+        "Description=Sift Multi-Agent Background Dispatch Worker\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'ExecStart="{exe}" --db "{db_path}" worker start --foreground\n'
+        "Restart=on-failure\n"
+        "RestartSec=10\n"
+        "UMask=0077\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def install_systemd_unit(
+    paths: SiftPaths,
+    apply: bool = False,
+    sift_bin: str | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    home = (home_dir or Path.home()).expanduser().resolve()
+    unit_path = home / ".config" / "systemd" / "user" / "sift-worker.service"
+    content = render_systemd_unit(paths, sift_bin=sift_bin)
+
+    written = False
+    daemon_reloaded = False
+    if apply:
+        ensure_private_dir(unit_path.parent)
+        atomic_write_text(unit_path, content)
+        written = True
+        if os.name == "posix" and shutil.which("systemctl"):
+            res = subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                capture_output=True,
+                check=False,
+            )
+            daemon_reloaded = res.returncode == 0
+
+    return {
+        "unit_path": str(unit_path),
+        "applied": written,
+        "dry_run": not apply,
+        "daemon_reloaded": daemon_reloaded,
+        "platform": os.name,
+        "content": content,
+        "next_steps": [
+            "systemctl --user enable --now sift-worker.service",
+            "systemctl --user status sift-worker.service",
+            "journalctl --user -u sift-worker.service -f",
+        ]
+        if os.name == "posix"
+        else [
+            "Windows detected: systemd is Linux-only. Run `sift worker start --foreground` in a native user terminal or configure Windows Task Scheduler."
+        ],
+    }

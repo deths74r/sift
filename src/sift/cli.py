@@ -1,0 +1,1249 @@
+"""Human Administrator CLI (`sift`) powered by Typer and Rich with full --json output support."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from sift.config import ALLOWED_PROVIDERS, load_config, save_config
+from sift.errors import ErrorCode, SiftError
+from sift.installers import (
+    SUPPORTED_CLIENTS,
+    inspect_client_configs,
+    install_client_config,
+    install_systemd_unit,
+    uninstall_client_config,
+)
+from sift.logging_utils import configure_logging
+from sift.models import error_envelope, ok_envelope, serialize_data
+from sift.paths import check_private_permissions, resolve_paths
+from sift.service import SiftService, is_pid_alive
+from sift.worker import DispatchWorker
+from sift.workspace import ResolvedWorkspace, canonicalize_path, compute_workspace_id
+
+console = Console()
+err_console = Console(stderr=True)
+
+app = typer.Typer(
+    name="sift",
+    help="Sift: local-first, vendor-independent multi-agent MCP collaboration CLI.",
+    no_args_is_help=True,
+)
+tasks_app = typer.Typer(help="Manage tasks and audit history.")
+reviews_app = typer.Typer(help="Inspect and reveal peer reviews.")
+objections_app = typer.Typer(help="Inspect and resolve technical objections.")
+decisions_app = typer.Typer(help="Inspect, record, approve, and supersede architectural decisions.")
+escalations_app = typer.Typer(help="Inspect and resolve human escalations.")
+models_app = typer.Typer(help="Discover, sync, and profile local models across providers.")
+worker_app = typer.Typer(help="Manage the background dispatch worker and isolated worktree edits.")
+
+app.add_typer(tasks_app, name="tasks")
+app.add_typer(reviews_app, name="reviews")
+app.add_typer(objections_app, name="objections")
+app.add_typer(decisions_app, name="decisions")
+app.add_typer(escalations_app, name="escalations")
+app.add_typer(models_app, name="models")
+app.add_typer(worker_app, name="worker")
+
+
+@dataclass
+class CLIContext:
+    db_override: Path | None
+    config_override: Path | None
+    workspace_path: Path
+    json_output: bool
+
+    def make_service(self) -> SiftService:
+        paths = resolve_paths(db_override=self.db_override, config_override=self.config_override)
+        configure_logging(log_file=paths.log_path, stderr=False)
+        return SiftService(paths=paths)
+
+    def resolved_workspace(self) -> ResolvedWorkspace:
+        ws = canonicalize_path(self.workspace_path)
+        return ResolvedWorkspace(
+            workspace_id=compute_workspace_id(ws),
+            workspace_path=ws,
+            project_name=ws.name or str(ws),
+        )
+
+
+def _get_cli_ctx(ctx: typer.Context) -> CLIContext:
+    obj = ctx.obj
+    if isinstance(obj, CLIContext):
+        return obj
+    return CLIContext(None, None, Path.cwd(), False)
+
+
+def _emit(cli: CLIContext, data: Any, rich_render=None) -> None:
+    if cli.json_output:
+        typer.echo(json.dumps(ok_envelope(data), indent=2, ensure_ascii=False))
+    elif rich_render is not None:
+        rich_render(data)
+    else:
+        typer.echo(json.dumps(serialize_data(data), indent=2, ensure_ascii=False))
+
+
+def _handle_error(cli: CLIContext, exc: SiftError) -> None:
+    if cli.json_output:
+        typer.echo(json.dumps(error_envelope(exc.code, exc.message, exc.details), indent=2))
+    else:
+        err_console.print(f"[bold red]{exc.code}[/bold red]: {exc.message}")
+    raise typer.Exit(code=1)
+
+
+@app.callback()
+def main_callback(
+    ctx: typer.Context,
+    db: Path | None = typer.Option(None, "--db", help="Override SQLite database path."),
+    config: Path | None = typer.Option(None, "--config", help="Override config.json path."),
+    workspace: Path | None = typer.Option(None, "--workspace", "-w", help="Workspace directory."),
+    json_out: bool = typer.Option(False, "--json", help="Emit structured JSON output."),
+) -> None:
+    ctx.obj = CLIContext(
+        db_override=db,
+        config_override=config,
+        workspace_path=(workspace or Path.cwd()).expanduser().resolve(),
+        json_output=json_out,
+    )
+
+
+# =============================================================================
+# Core Status, Agents, Inbox & Threads
+# =============================================================================
+
+
+@app.command("status")
+def cmd_status(ctx: typer.Context) -> None:
+    """Show workspace collaboration status and worker state."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_project_status(cli.resolved_workspace())
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title=f"Sift Status — {d['project_name']}")
+        table.add_column("Metric", style="cyan")
+        table.add_column("Value", style="bold")
+        for k, v in d["counts"].items():
+            table.add_row(k, str(v))
+        table.add_row("worker_enabled", str(d["worker"]["enabled"]))
+        table.add_row("worker_running", str(d["worker"]["running"]))
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@app.command("agents")
+def cmd_agents(
+    ctx: typer.Context,
+    stale_after: int = typer.Option(300, "--stale-after", help="Active window in seconds."),
+) -> None:
+    """List active agent sessions in this workspace."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_active_agents(cli.resolved_workspace(), stale_after_seconds=stale_after)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title=f"Active Agents — {d['project_name']}")
+        table.add_column("Agent")
+        table.add_column("Session")
+        table.add_column("Status")
+        table.add_column("PID")
+        table.add_column("Last Heartbeat")
+        for s in d["sessions"]:
+            table.add_row(s.agent_id, s.session_id, s.status, str(s.pid or "-"), s.last_heartbeat_at)
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@app.command("inbox")
+def cmd_inbox(
+    ctx: typer.Context,
+    recipient: str | None = typer.Option(None, "--recipient", "-r", help="Recipient (defaults to human admin)."),
+    unread_only: bool = typer.Option(False, "--unread-only"),
+    unacked_only: bool = typer.Option(False, "--unacknowledged-only"),
+    limit: int = typer.Option(50, "--limit"),
+) -> None:
+    """Read inbox messages."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        target = recipient or svc.config.human_admin_id
+        data = svc.read_inbox(
+            cli.resolved_workspace(),
+            recipient=target,
+            unread_only=unread_only,
+            unacknowledged_only=unacked_only,
+            mark_read=False,
+            limit=limit,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title=f"Inbox for {d['recipient']} ({d['total']} total)")
+        table.add_column("ID", style="dim")
+        table.add_column("Thread")
+        table.add_column("From", style="cyan")
+        table.add_column("Priority")
+        table.add_column("Subject / Body")
+        table.add_column("Ack")
+        for m in d["messages"]:
+            preview = (m.subject or m.body).replace("\n", " ")[:70]
+            table.add_row(m.id, m.thread_id, m.sender, m.priority, preview, "yes" if m.acknowledged_at else "no")
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@app.command("send")
+def cmd_send(
+    ctx: typer.Context,
+    to: list[str] = typer.Option(..., "--to", help="Recipient agent ID (repeatable)."),
+    body: str = typer.Option(..., "--body", "-b", help="Message body."),
+    subject: str | None = typer.Option(None, "--subject", "-s"),
+    thread_id: str | None = typer.Option(None, "--thread"),
+    priority: str = typer.Option("normal", "--priority"),
+) -> None:
+    """Send a message as the human administrator."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.send_message(
+            ws=cli.resolved_workspace(),
+            sender=svc.config.human_admin_id,
+            recipients=to,
+            body=body,
+            subject=subject,
+            thread_id=thread_id,
+            priority=priority,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Sent[/green] {d['message'].id} in thread {d['message'].thread_id}"))
+
+
+@app.command("threads")
+def cmd_threads(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> None:
+    """List discussion threads in this workspace."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_threads(cli.resolved_workspace(), limit=limit)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Threads")
+        table.add_column("ID")
+        table.add_column("Title")
+        table.add_column("By")
+        table.add_column("Msgs")
+        table.add_column("Updated")
+        for t in d["threads"]:
+            table.add_row(t["id"], t["title"], t["created_by"], str(t["message_count"]), t["updated_at"])
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@app.command("thread")
+def cmd_thread(ctx: typer.Context, thread_id: str) -> None:
+    """Display all messages in a thread."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.read_thread(cli.resolved_workspace(), actor=svc.config.human_admin_id, thread_id=thread_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        console.print(Panel(f"[bold]{d['thread']['title']}[/bold] ({d['thread']['id']})"))
+        for m in d["messages"]:
+            console.print(f"[cyan]{m.sender}[/cyan] -> {', '.join(m.recipients)} [{m.created_at}] ({m.id})")
+            console.print(m.body)
+            console.print("---")
+
+    _emit(cli, data, _render)
+
+
+@app.command("history")
+def cmd_history(ctx: typer.Context, limit: int = typer.Option(50, "--limit")) -> None:
+    """Show recent workspace decisions, reviews, and threads."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        ws = cli.resolved_workspace()
+        data = {
+            "decisions": svc.list_decisions(ws, limit=limit)["decisions"],
+            "reviews": svc.list_reviews(ws, actor=svc.config.human_admin_id, limit=limit)["reviews"],
+            "threads": svc.list_threads(ws, limit=limit)["threads"],
+        }
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        console.print(f"[bold]Decisions:[/bold] {len(d['decisions'])} | [bold]Reviews:[/bold] {len(d['reviews'])} | [bold]Threads:[/bold] {len(d['threads'])}")
+
+    _emit(cli, data, _render)
+
+
+# =============================================================================
+# Tasks
+# =============================================================================
+
+
+@tasks_app.command("list")
+def cmd_tasks_list(
+    ctx: typer.Context,
+    status: str | None = typer.Option(None, "--status"),
+    owner: str | None = typer.Option(None, "--owner"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_tasks(cli.resolved_workspace(), status=status, owner=owner)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Tasks")
+        table.add_column("ID")
+        table.add_column("Status")
+        table.add_column("Priority")
+        table.add_column("Owner")
+        table.add_column("Title")
+        for t in d["tasks"]:
+            table.add_row(t.id, t.status, t.priority, t.owner or "-", t.title)
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@tasks_app.command("create")
+def cmd_tasks_create(
+    ctx: typer.Context,
+    title: str = typer.Argument(...),
+    description: str = typer.Option("", "--description", "-d"),
+    priority: str = typer.Option("normal", "--priority", "-p"),
+    owner: str | None = typer.Option(None, "--owner"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.create_task(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            title=title,
+            description=description,
+            priority=priority,
+            owner=owner,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda t: console.print(f"[green]Created task[/green] {t.id}: {t.title}"))
+
+
+@tasks_app.command("assign")
+def cmd_tasks_assign(ctx: typer.Context, task_id: str, assignee: str, note: str | None = typer.Option(None, "--note")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.assign_task(cli.resolved_workspace(), svc.config.human_admin_id, task_id, assignee, note=note)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda t: console.print(f"Assigned {t.id} to {t.owner}"))
+
+
+@tasks_app.command("update")
+def cmd_tasks_update(
+    ctx: typer.Context,
+    task_id: str,
+    title: str | None = typer.Option(None, "--title"),
+    description: str | None = typer.Option(None, "--description"),
+    priority: str | None = typer.Option(None, "--priority"),
+    status: str | None = typer.Option(None, "--status"),
+    note: str | None = typer.Option(None, "--note"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.update_task(
+            cli.resolved_workspace(),
+            svc.config.human_admin_id,
+            task_id,
+            title=title,
+            description=description,
+            priority=priority,
+            status=status,
+            note=note,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda t: console.print(f"Updated {t.id} ({t.status})"))
+
+
+@tasks_app.command("complete")
+def cmd_tasks_complete(ctx: typer.Context, task_id: str, summary: str = typer.Option("", "--summary")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.complete_task(cli.resolved_workspace(), svc.config.human_admin_id, task_id, resolution_summary=summary)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda t: console.print(f"[green]Completed[/green] {t.id}"))
+
+
+@tasks_app.command("block")
+def cmd_tasks_block(ctx: typer.Context, task_id: str, reason: str = typer.Option(..., "--reason")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.block_task(cli.resolved_workspace(), svc.config.human_admin_id, task_id, reason=reason)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda t: console.print(f"[yellow]Blocked[/yellow] {t.id}: {t.blocked_reason}"))
+
+
+@tasks_app.command("reopen")
+def cmd_tasks_reopen(
+    ctx: typer.Context,
+    task_id: str,
+    reason: str = typer.Option("", "--reason"),
+    clear_owner: bool = typer.Option(False, "--clear-owner"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.reopen_task(cli.resolved_workspace(), svc.config.human_admin_id, task_id, reason=reason, clear_owner=clear_owner)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda t: console.print(f"Reopened {t.id}"))
+
+
+@tasks_app.command("history")
+def cmd_tasks_history(ctx: typer.Context, task_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_task_history(cli.resolved_workspace(), task_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title=f"History for {d['task'].id} — {d['task'].title}")
+        table.add_column("Time")
+        table.add_column("Actor")
+        table.add_column("Event")
+        table.add_column("Details")
+        for ev in d["events"]:
+            table.add_row(ev.created_at, ev.actor, ev.event_type, json.dumps(ev.details))
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+# =============================================================================
+# Reviews, Objections, Decisions, Escalations
+# =============================================================================
+
+
+@reviews_app.command("list")
+def cmd_reviews_list(ctx: typer.Context, status: str | None = typer.Option(None, "--status")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_reviews(cli.resolved_workspace(), actor=svc.config.human_admin_id, status=status)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Reviews")
+        table.add_column("ID")
+        table.add_column("Visibility")
+        table.add_column("Reviewers")
+        table.add_column("Submitted")
+        table.add_column("Title")
+        for r in d["reviews"]:
+            table.add_row(r.id, r.visibility_state, ", ".join(r.reviewers), ", ".join(r.submitted_reviewers), r.title)
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@reviews_app.command("show")
+def cmd_reviews_show(ctx: typer.Context, review_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_review(cli.resolved_workspace(), actor=svc.config.human_admin_id, review_request_id=review_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data)
+
+
+@reviews_app.command("reveal")
+def cmd_reviews_reveal(ctx: typer.Context, review_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.reveal_review(cli.resolved_workspace(), actor=svc.config.human_admin_id, review_request_id=review_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda r: console.print(f"[green]Revealed[/green] {r.id}"))
+
+
+@objections_app.command("list")
+def cmd_objections_list(ctx: typer.Context, status: str | None = typer.Option(None, "--status")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_objections(cli.resolved_workspace(), status=status)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Objections")
+        table.add_column("ID")
+        table.add_column("Status")
+        table.add_column("Severity")
+        table.add_column("By")
+        table.add_column("Summary")
+        for o in d["objections"]:
+            table.add_row(o.id, o.status, o.severity, o.raised_by, o.summary)
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@objections_app.command("resolve")
+def cmd_objections_resolve(
+    ctx: typer.Context,
+    objection_id: str,
+    resolution: str = typer.Option(..., "--resolution"),
+    status: str = typer.Option("resolved", "--status"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.resolve_objection(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            objection_id=objection_id,
+            resolution=resolution,
+            status=status,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda o: console.print(f"[green]Resolved[/green] {o.id} ({o.status})"))
+
+
+@decisions_app.command("list")
+def cmd_decisions_list(ctx: typer.Context, status: str | None = typer.Option(None, "--status")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_decisions(cli.resolved_workspace(), status=status)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Decisions")
+        table.add_column("ID")
+        table.add_column("Status")
+        table.add_column("Type")
+        table.add_column("Approved By")
+        table.add_column("Title")
+        for dec in d["decisions"]:
+            table.add_row(dec.id, dec.status, dec.decision_type, dec.approved_by or "-", dec.title)
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@decisions_app.command("show")
+def cmd_decisions_show(ctx: typer.Context, decision_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_decision(cli.resolved_workspace(), decision_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data)
+
+
+@decisions_app.command("record")
+def cmd_decisions_record(
+    ctx: typer.Context,
+    title: str = typer.Option(..., "--title"),
+    summary: str = typer.Option(..., "--summary"),
+    rationale: str = typer.Option(..., "--rationale"),
+    approve: bool = typer.Option(False, "--approve", help="Approve immediately as human_approved_decision."),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.record_decision(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            title=title,
+            summary=summary,
+            rationale=rationale,
+            approve_immediately=approve,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Recorded[/green] {d.id} ({d.status}/{d.decision_type})"))
+
+
+@decisions_app.command("approve")
+def cmd_decisions_approve(ctx: typer.Context, decision_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.approve_decision(cli.resolved_workspace(), actor=svc.config.human_admin_id, decision_id=decision_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Approved[/green] {d.id} as binding human_approved_decision"))
+
+
+@decisions_app.command("supersede")
+def cmd_decisions_supersede(
+    ctx: typer.Context,
+    old_decision_id: str,
+    title: str = typer.Option(..., "--title"),
+    summary: str = typer.Option(..., "--summary"),
+    rationale: str = typer.Option(..., "--rationale"),
+    approve: bool = typer.Option(False, "--approve"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.supersede_decision(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            old_decision_id=old_decision_id,
+            title=title,
+            summary=summary,
+            rationale=rationale,
+            approve_immediately=approve,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"Superseded {old_decision_id} -> {d['new_decision'].id}"))
+
+
+@escalations_app.command("list")
+def cmd_escalations_list(ctx: typer.Context, status: str | None = typer.Option(None, "--status")) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_escalations(cli.resolved_workspace(), status=status)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Escalations")
+        table.add_column("ID")
+        table.add_column("Status")
+        table.add_column("Priority")
+        table.add_column("By")
+        table.add_column("Title")
+        for e in d["escalations"]:
+            table.add_row(e.id, e.status, e.priority, e.escalated_by, e.title)
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@escalations_app.command("resolve")
+def cmd_escalations_resolve(
+    ctx: typer.Context,
+    escalation_id: str,
+    resolution: str = typer.Option(..., "--resolution"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.resolve_escalation(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            escalation_id=escalation_id,
+            resolution=resolution,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda e: console.print(f"[green]Resolved escalation[/green] {e.id}"))
+
+
+# =============================================================================
+# Models
+# =============================================================================
+
+
+@models_app.command("list")
+def cmd_models_list(
+    ctx: typer.Context,
+    provider: str | None = typer.Option(None, "--provider"),
+    include_unavailable: bool = typer.Option(False, "--all"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.list_available_models(provider=provider, include_unavailable=include_unavailable)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Available Local Models")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Model ID", style="bold")
+        table.add_column("Section")
+        table.add_column("Efforts")
+        table.add_column("Profiled")
+        for m in d["models"]:
+            table.add_row(
+                m.provider,
+                m.model_id,
+                m.section,
+                ", ".join(m.supported_efforts) or "-",
+                "yes" if m.profile_summary else "no",
+            )
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@models_app.command("sync")
+def cmd_models_sync(
+    ctx: typer.Context,
+    no_antigravity_refresh: bool = typer.Option(False, "--no-antigravity-refresh"),
+) -> None:
+    """Sync local model catalogs (Claude, Codex, and on-demand `agy models`)."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.catalog.sync_local_catalogs(refresh_antigravity=not no_antigravity_refresh)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Synced model catalogs:[/green] {d['providers']}"))
+
+
+@models_app.command("profile")
+def cmd_models_profile(
+    ctx: typer.Context,
+    provider: str = typer.Argument(...),
+    model_id: str = typer.Argument(...),
+    summary: str = typer.Option(..., "--summary"),
+    strength: list[str] = typer.Option([], "--strength"),
+    weakness: list[str] = typer.Option([], "--weakness"),
+    task: list[str] = typer.Option([], "--task"),
+    speed_tier: str | None = typer.Option(None, "--speed-tier"),
+    cost_tier: str | None = typer.Option(None, "--cost-tier"),
+    source_url: list[str] = typer.Option([], "--source-url"),
+) -> None:
+    """Save or update a researched model capability profile."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.upsert_model_profile(
+            actor=svc.config.human_admin_id,
+            provider=provider,
+            model_id=model_id,
+            profile_summary=summary,
+            strengths=list(strength),
+            weaknesses=list(weakness),
+            recommended_tasks=list(task),
+            speed_tier=speed_tier,
+            cost_tier=cost_tier,
+            source_urls=list(source_url),
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda m: console.print(f"[green]Saved profile[/green] {m.provider}:{m.model_id}"))
+
+
+# =============================================================================
+# Worker
+# =============================================================================
+
+
+@worker_app.command("status")
+def cmd_worker_status(ctx: typer.Context) -> None:
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    data = svc.worker_status_summary()
+    _emit(cli, data)
+
+
+@worker_app.command("enable")
+def cmd_worker_enable(
+    ctx: typer.Context,
+    agent: list[str] = typer.Option([], "--agent", help="Allowlisted agent (repeatable)."),
+    allow_workspace: list[str] = typer.Option([], "--allow-workspace", help="Allowlisted workspace path."),
+    allow_workspace_base: list[str] = typer.Option([], "--allow-workspace-base", help="Allowlisted workspace base directory."),
+    allow_edits: bool = typer.Option(False, "--allow-edits", help="Opt in to isolated Git-worktree workspace_edit jobs."),
+    max_effort: str | None = typer.Option(None, "--max-effort"),
+    max_rounds: int | None = typer.Option(None, "--max-rounds"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        cfg = load_config(svc.paths.config_path, create_if_missing=True)
+        cfg.worker.enabled = True
+        if agent:
+            for a in agent:
+                if a not in ALLOWED_PROVIDERS:
+                    raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unknown provider '{a}'.")
+            cfg.worker.allowed_agents = sorted(set(agent))
+        elif not cfg.worker.allowed_agents:
+            cfg.worker.allowed_agents = list(ALLOWED_PROVIDERS)
+
+        if allow_workspace:
+            cfg.worker.allowed_workspaces = [str(canonicalize_path(w)) for w in allow_workspace]
+        if allow_workspace_base:
+            cfg.worker.allowed_workspace_bases = [str(canonicalize_path(b)) for b in allow_workspace_base]
+        if not cfg.worker.allowed_workspaces and not cfg.worker.allowed_workspace_bases:
+            cfg.worker.allowed_workspaces = [str(cli.resolved_workspace().workspace_path)]
+
+        job_types = ["read_only_review", "independent_review"]
+        if allow_edits:
+            job_types.append("workspace_edit")
+        cfg.worker.allowed_job_types = job_types
+        if max_effort is not None:
+            cfg.worker.max_effort = max_effort
+        if max_rounds is not None:
+            cfg.worker.max_discussion_rounds = max_rounds
+
+        save_config(cfg, svc.paths.config_path)
+        data = svc.worker_status_summary()
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Worker enabled[/green] (agents={d['allowed_agents']}, job_types={d['allowed_job_types']})"))
+
+
+@worker_app.command("disable")
+def cmd_worker_disable(ctx: typer.Context) -> None:
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    cfg = load_config(svc.paths.config_path, create_if_missing=True)
+    cfg.worker.enabled = False
+    save_config(cfg, svc.paths.config_path)
+    _emit(cli, svc.worker_status_summary(), lambda _: console.print("[yellow]Worker disabled.[/yellow]"))
+
+
+@worker_app.command("start")
+def cmd_worker_start(
+    ctx: typer.Context,
+    foreground: bool = typer.Option(False, "--foreground", help="Run polling loop in foreground."),
+    once: bool = typer.Option(False, "--once", help="Recover stale jobs, drain queued jobs once, and exit."),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    worker = DispatchWorker(svc)
+    if once:
+        jobs = worker.run_once()
+        _emit(cli, {"processed": len(jobs), "jobs": jobs}, lambda d: console.print(f"Processed {d['processed']} job(s)."))
+        return
+    if foreground:
+        worker.run_forever(write_pid=True)
+        return
+
+    # Spawn detached background worker process
+    cmd = [sys.executable, "-m", "sift", "--db", str(svc.paths.db_path), "--config", str(svc.paths.config_path), "worker", "start", "--foreground"]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    _emit(
+        cli,
+        {"started": True, "pid": proc.pid, "note": "Prefer --foreground in a native user terminal or systemd --user to avoid short-lived IDE proxy env."},
+        lambda d: console.print(f"[green]Started background worker[/green] PID {d['pid']}"),
+    )
+
+
+@worker_app.command("stop")
+def cmd_worker_stop(ctx: typer.Context) -> None:
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    pid_path = svc.paths.worker_pid_path
+    if not pid_path.exists():
+        _emit(cli, {"stopped": False, "reason": "no_pid_file"}, lambda _: console.print("No running worker PID file found."))
+        return
+    pid = int(pid_path.read_text(encoding="utf-8").strip())
+    if not is_pid_alive(pid):
+        pid_path.unlink(missing_ok=True)
+        _emit(cli, {"stopped": False, "reason": "stale_pid_removed", "pid": pid})
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
+    else:
+        os.kill(pid, signal.SIGTERM)
+    _emit(cli, {"stopped": True, "pid": pid}, lambda d: console.print(f"Sent stop signal to worker PID {d['pid']}."))
+
+
+@worker_app.command("enqueue")
+def cmd_worker_enqueue(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    job_type: str = typer.Option("read_only_review", "--job-type"),
+    prompt: str = typer.Option(..., "--prompt"),
+    model: str | None = typer.Option(None, "--model"),
+    effort: str | None = typer.Option(None, "--effort"),
+    base_ref: str | None = typer.Option(None, "--base-ref"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.dispatch_agent(
+            ws=cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            target_agent=agent,
+            job_type=job_type,
+            prompt=prompt,
+            model=model,
+            effort=effort,
+            base_ref=base_ref,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda j: console.print(f"[green]Enqueued[/green] {j.id} ({j.target_agent} / {j.job_type})"))
+
+
+@worker_app.command("jobs")
+def cmd_worker_jobs(
+    ctx: typer.Context,
+    status: str | None = typer.Option(None, "--status"),
+    all_workspaces: bool = typer.Option(False, "--all-workspaces"),
+    limit: int = typer.Option(50, "--limit"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    ws = None if all_workspaces else cli.resolved_workspace()
+    data = svc.list_dispatch_jobs(ws=ws, status=status, limit=limit)
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Dispatch Jobs")
+        table.add_column("ID")
+        table.add_column("Agent")
+        table.add_column("Type")
+        table.add_column("Status")
+        table.add_column("Model/Effort")
+        table.add_column("Worktree")
+        for j in d["jobs"]:
+            me = f"{j.model or 'default'}/{j.effort or '-'}"
+            table.add_row(j.id, j.target_agent, j.job_type, j.status, me, j.worktree_status or "-")
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@worker_app.command("diff")
+def cmd_worker_diff(ctx: typer.Context, job_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_edit_diff(None, job_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        console.print(
+            Panel(
+                f"Branch: [cyan]{d['worktree_branch']}[/cyan]\n"
+                f"Commit: {d['worktree_commit_sha']}\n"
+                f"Status: {d['worktree_status']}\n"
+                f"Changed files: {', '.join(d['changed_files'])}\n\n"
+                f"{d['diff_summary'] or ''}",
+                title=f"Edit Diff — {d['job_id']}",
+            )
+        )
+        if d["diff_patch"]:
+            typer.echo(d["diff_patch"])
+
+    _emit(cli, data, _render)
+
+
+@worker_app.command("merge")
+def cmd_worker_merge(
+    ctx: typer.Context,
+    job_id: str,
+    ff_only: bool = typer.Option(False, "--ff-only"),
+    no_ff: bool = typer.Option(False, "--no-ff"),
+    keep_worktree: bool = typer.Option(False, "--keep-worktree"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.merge_edit_job(job_id, ff_only=ff_only, no_ff=no_ff, keep_worktree=keep_worktree)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Merged[/green] {d['branch']} -> {d['head_sha']}"))
+
+
+@worker_app.command("discard")
+def cmd_worker_discard(ctx: typer.Context, job_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.discard_edit_job(job_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[yellow]Discarded[/yellow] {d['job_id']} ({d['worktree_branch']})"))
+
+
+@worker_app.command("cancel")
+def cmd_worker_cancel(ctx: typer.Context, job_id: str) -> None:
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.cancel_dispatch_job(job_id)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda j: console.print(f"Job {j.id} status: {j.status}"))
+
+
+@worker_app.command("systemd")
+def cmd_worker_systemd(
+    ctx: typer.Context,
+    apply: bool = typer.Option(False, "--apply", help="Write unit file to ~/.config/systemd/user/sift-worker.service."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview unit file without writing (default)."),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    do_apply = apply and not dry_run
+    data = install_systemd_unit(svc.paths, apply=do_apply)
+
+    def _render(d: dict[str, Any]) -> None:
+        console.print(Panel(d["content"], title=f"systemd unit ({'WRITTEN' if d['applied'] else 'DRY-RUN'}) -> {d['unit_path']}"))
+        for step in d["next_steps"]:
+            console.print(f"  - {step}")
+
+    _emit(cli, data, _render)
+
+
+# =============================================================================
+# Install, Uninstall, Doctor, Backup, Restore, Export
+# =============================================================================
+
+
+@app.command("install")
+def cmd_install(
+    ctx: typer.Context,
+    client: str = typer.Option("all", "--client", help="all | antigravity | claude | codex"),
+    apply: bool = typer.Option(False, "--apply", help="Apply changes (with backups). Defaults to dry-run."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing."),
+    workspace_base: Path | None = typer.Option(None, "--workspace-base", help="Base directory for Antigravity multi-workspace mode."),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    do_apply = apply and not dry_run
+    targets = list(SUPPORTED_CLIENTS) if client == "all" else [client]
+    try:
+        results = [
+            install_client_config(
+                c,
+                apply=do_apply,
+                workspace_base=workspace_base,
+                db_path=cli.db_override,
+            )
+            for c in targets
+        ]
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(rs: list[dict[str, Any]]) -> None:
+        table = Table(title=f"Sift Client Install ({'APPLY' if do_apply else 'DRY-RUN'})")
+        table.add_column("Client")
+        table.add_column("Config Path")
+        table.add_column("Status")
+        table.add_column("Backup")
+        for r in rs:
+            st = "already configured" if r["already_configured"] else ("applied" if r["applied"] else "would update")
+            table.add_row(r["client"], r["config_path"], st, r["backup_path"] or "-")
+        console.print(table)
+
+    _emit(cli, results, _render)
+
+
+@app.command("uninstall")
+def cmd_uninstall(
+    ctx: typer.Context,
+    client: str = typer.Option("all", "--client", help="all | antigravity | claude | codex"),
+    apply: bool = typer.Option(False, "--apply"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    cli = _get_cli_ctx(ctx)
+    do_apply = apply and not dry_run
+    targets = list(SUPPORTED_CLIENTS) if client == "all" else [client]
+    try:
+        results = [uninstall_client_config(c, apply=do_apply) for c in targets]
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, results)
+
+
+@app.command("doctor")
+def cmd_doctor(ctx: typer.Context) -> None:
+    """Verify DB integrity, WAL, foreign keys, permissions, migrations, client configs, worker, and providers."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    db_health = svc.db.health_check()
+    perms = {
+        "data_dir": check_private_permissions(svc.paths.data_dir, is_dir=True),
+        "config_dir": check_private_permissions(svc.paths.config_dir, is_dir=True),
+        "state_dir": check_private_permissions(svc.paths.state_dir, is_dir=True),
+        "db_file": check_private_permissions(svc.paths.db_path, is_dir=False),
+        "config_file": check_private_permissions(svc.paths.config_path, is_dir=False),
+    }
+    clients = inspect_client_configs()
+    providers = {name: adapter.probe() for name, adapter in svc.provider_registry.items()}
+    worker = svc.worker_status_summary()
+    overall_ok = db_health["ok"] and all(p["ok"] for p in perms.values())
+    data = {
+        "ok": overall_ok,
+        "human_admin_id": svc.config.human_admin_id,
+        "database": db_health,
+        "permissions": perms,
+        "clients": clients,
+        "providers": providers,
+        "worker": worker,
+    }
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Sift Doctor")
+        table.add_column("Check", style="cyan")
+        table.add_column("Status")
+        table.add_column("Details")
+        table.add_row(
+            "Database",
+            "[green]OK[/green]" if d["database"]["ok"] else "[red]FAIL[/red]",
+            f"integrity={d['database']['integrity_check']}, wal={d['database']['journal_mode']}, fk={d['database']['foreign_keys']}, schema=v{d['database']['user_version']}",
+        )
+        for k, v in d["permissions"].items():
+            table.add_row(f"Perm: {k}", "[green]OK[/green]" if v["ok"] else "[yellow]WARN[/yellow]", f"{v['mode']} ({v['path']})")
+        for c, cv in d["clients"].items():
+            table.add_row(f"Client: {c}", "[green]CONFIGURED[/green]" if cv["sift_configured"] else "[dim]not configured[/dim]", cv["config_path"])
+        for p, pv in d["providers"].items():
+            table.add_row(
+                f"Provider: {p}",
+                "[green]READY[/green]" if pv["installed"] else "[yellow]MISSING[/yellow]",
+                f"{pv['version'] or '-'} ({pv['path'] or 'not found'})",
+            )
+        table.add_row(
+            "Worker",
+            "[green]ENABLED[/green]" if d["worker"]["enabled"] else "[dim]disabled[/dim]",
+            f"running={d['worker']['running']}, agents={d['worker']['allowed_agents']}, job_types={d['worker']['allowed_job_types']}",
+        )
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@app.command("backup")
+def cmd_backup(
+    ctx: typer.Context,
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    label: str | None = typer.Option(None, "--label"),
+) -> None:
+    """Create a verified online SQLite backup with SHA-256 manifest."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    target_dir = output_dir.expanduser().resolve() if output_dir else svc.paths.backups_dir
+    data = svc.db.backup(target_dir, label=label)
+    _emit(cli, data, lambda d: console.print(f"[green]Backup created:[/green] {d['backup_path']} (sha256={d['sha256'][:12]}...)"))
+
+
+@app.command("restore")
+def cmd_restore(
+    ctx: typer.Context,
+    backup_path: Path = typer.Argument(...),
+    skip_manifest: bool = typer.Option(False, "--skip-manifest"),
+) -> None:
+    """Verify SHA-256 manifest and integrity, then atomically restore SQLite database."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.db.restore(backup_path, verify_manifest=not skip_manifest)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Restored[/green] {d['db_path']} from {d['restored_from']}"))
+
+
+@app.command("export")
+def cmd_export(
+    ctx: typer.Context,
+    output: Path | None = typer.Option(None, "--output", "-o", help="Write Markdown report to file."),
+) -> None:
+    """Export workspace threads, reviews, decisions, and summary as Markdown."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    md = svc.export_workspace_markdown(cli.resolved_workspace())
+    if output is not None:
+        output.expanduser().resolve().write_text(md, encoding="utf-8")
+        _emit(cli, {"exported": True, "output": str(output.expanduser().resolve()), "bytes": len(md.encode("utf-8"))})
+    elif cli.json_output:
+        _emit(cli, {"markdown": md})
+    else:
+        typer.echo(md)
