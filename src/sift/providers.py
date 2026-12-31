@@ -435,6 +435,22 @@ class CodexAdapter(ProviderAdapter):
     provider_id = "codex"
     executable_name = "codex"
 
+    @staticmethod
+    def _windows_sandbox_mode() -> str:
+        """Read [windows].sandbox from ~/.codex/config.toml on Windows so --ignore-user-config still permits sandboxed exec."""
+        cfg_path = Path.home() / ".codex" / "config.toml"
+        if cfg_path.exists():
+            try:
+                import tomllib
+
+                data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                win = data.get("windows")
+                if isinstance(win, dict) and isinstance(win.get("sandbox"), str) and win["sandbox"]:
+                    return win["sandbox"]
+            except Exception:
+                pass
+        return "unelevated"
+
     def build_invocation(
         self,
         exe: str,
@@ -467,6 +483,9 @@ class CodexAdapter(ProviderAdapter):
             "-o",
             str(out_file),
         ]
+        if os.name == "nt":
+            win_sb = self._windows_sandbox_mode()
+            argv.extend(["-c", f'windows.sandbox="{win_sb}"'])
         if model:
             argv.extend(["-m", model])
         if effort:
@@ -585,13 +604,20 @@ class AntigravityAdapter(ProviderAdapter):
 
         if result_events:
             final = result_events[-1]
-            status = str(final.get("status") or "").upper()
+            # agy 1.6+ nests fields inside final["result"]; older/mock streams may be flat
+            payload = final.get("result") if isinstance(final.get("result"), dict) else final
+            status = str(payload.get("status") or "").upper()
             if status == "SUCCESS":
-                resp = final.get("response")
+                resp = payload.get("response")
                 if isinstance(resp, str):
                     return True, resp, None
                 return True, json.dumps(resp, ensure_ascii=False), None
-            err = final.get("error") or final.get("message") or f"Antigravity returned status={status}"
+            err = (
+                payload.get("error")
+                or payload.get("message")
+                or final.get("error")
+                or f"Antigravity returned status={status}"
+            )
             return False, "", str(err)
 
         if returncode != 0:

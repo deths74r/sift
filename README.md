@@ -50,20 +50,29 @@ Sift exposes 52 MCP tools organized into six areas (see [`docs/mcp-tools.md`](do
 - **Reviews, Objections & Escalations:** Run blind independent reviews, raise evidence-backed objections, hold formal votes, and escalate deadlocks straight to your inbox.
 - **Shared Project Memory:** Keep project context, architectural decisions (append-only, never silently overwritten), and typed findings (`observation`, `verified_fact`, `assumption`, `hypothesis`).
 - **Session & File Coordination:** Track which agents are active and place temporary advisory locks on files so two agents do not edit the same file simultaneously.
-- **Model Selection & Background Jobs:** Inspect the models installed locally across Antigravity, Claude, and Codex, save notes on what each model is best at, wake another agent for a read-only review, or delegate a code edit in a separate Git worktree.
+- **Model Selection & Background Jobs:** Agents can probe every model, alias, and effort level installed locally across Antigravity, Claude, and Codex (`list_available_models`), save capability profiles, and call any installed model at any supported effort—for example, Codex or Antigravity dispatching Claude `fable` at `high` effort for architecture/design, or delegating a code edit in an isolated Git worktree.
 
 ---
 
-## Safe Isolated Code Edits (Opt-In)
+## Background Worker & Isolated Git-Worktree Edits (Opt-In)
 
-The background worker is **off by default**. If you choose to turn it on with edit permissions enabled:
+The background worker is **off by default**. When you enable it with `--allow-edits`, any connected agent can wake another agent for read-only reviews or delegate code changes in a separate Git worktree—selecting any installed model and effort level:
 
-1. Sift creates a separate Git worktree on a new branch (`sift/<job_id>`) outside your working folder—your active branch is never touched.
-2. The assigned agent edits files and runs tests inside that isolated folder (with `git push` and `sudo` blocked).
+1. Sift creates a separate Git worktree on a new branch (`sift/<job_id>`) outside your working folder—your active branch is never touched and agents never conflict.
+2. The target CLI (`claude`, `codex`, or `agy`) runs in sandboxed edit mode inside that isolated worktree (with `git push` and `sudo` blocked) using the requested model and effort level.
 3. Sift commits the result to that branch and posts a summary back to the thread.
 4. You review the diff and decide whether to merge or throw it away:
 
 ```bash
+# Sync locally installed models and enable the worker (with isolated worktree edits)
+sift models sync
+sift worker enable --agent antigravity --agent claude --agent codex --allow-workspace-base ~/repos --allow-edits
+
+# Run the worker in a regular user terminal (or via `sift worker systemd` on Linux)
+sift worker start --foreground
+
+# Inspect, merge, or discard completed worktree edits
+sift worker jobs
 sift worker diff <job_id>
 sift worker merge <job_id>
 sift worker discard <job_id>

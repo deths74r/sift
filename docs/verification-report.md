@@ -22,7 +22,13 @@
 | `tests/test_worktree_edits.py` | Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edit leaves active checkout untouched, `get_edit_diff` returns branch/commit/patch, `merge` refuses dirty trees and cleanly aborts merge conflicts leaving zero conflict markers, clean merge updates main & cleans up worktree/branch, `discard` removes worktree/branch, empty no-op worktree auto-cleans | PASS |
 | `tests/test_cli_backup_install.py` | Online SQLite backup with SHA-256 manifest, tampered checksum detection, verified atomic restore, idempotent client installers (`--dry-run` / `--apply` / `uninstall`) preserving existing MCP servers/settings, systemd unit generation (`--db` before `worker start --foreground`), CLI `--json` and Markdown export | PASS |
 | `tests/test_cross_os_sync.py` | Cross-OS portable Git workspace IDs (normalized SSH/HTTPS remotes, root commit fallback, monorepo subpaths, `.sift-workspace` override), seamless legacy path-ID migration, full dual-boot Windows <-> Fedora private Git sync round-trip (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backups), CLI `--json` sync commands, and Linux/Windows auto-sync hook generation | PASS |
-| `tests/test_live_smoke.py` | Opt-in live read-only provider smoke tests (`SIFT_RUN_LIVE=1`) | SKIPPED (opt-in) |
+| `tests/test_live_smoke.py` | Opt-in live read-only provider smoke tests (`SIFT_RUN_LIVE=1`) across `claude`, `codex`, and `agy` | PASS (`3 passed in 23.76s` under `SIFT_RUN_LIVE=1`; skipped by default) |
+
+## Live End-to-End Model Routing & Isolated Worktree Edit Verification
+
+- Verified `SIFT_RUN_LIVE=1 uv run pytest tests/test_live_smoke.py -v`: **3/3 passed** across real `claude 2.1.356`, `codex-cli 0.180.0` (with Windows sandbox preserved under `--ignore-user-config`), and `agy 1.6.6` (nested `result` NDJSON envelope).
+- Verified live isolated Git-worktree edit (`request_edit` -> `DispatchWorker.run_once()` -> `get_edit_diff` -> `merge_edit_job`) in a temporary Git repo: `antigravity` dispatched `target_agent="claude"`, `model="fable"`, `effort="low"` (resolved to `claude-fable-5-2`), edited `hello.py` in an isolated `sift/<job_id>` worktree while leaving `main` untouched, returned the unified diff, merged cleanly, and removed the temporary worktree and branch.
+- Verified live cross-OS private Git sync (`sift sync`) auto-pushing debounced updates after MCP writes (`State: in_sync`, Generation `3` with all 19 local main model capability profiles).
 
 ## End-to-End 3-Agent Stdio Demo (`uv run python examples/three_agent_demo.py`)
 

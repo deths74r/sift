@@ -137,7 +137,7 @@ Path({str(capture_file)!r}).write_text(json.dumps({{
     "env_auto": os.environ.get("SIFT_AUTOMATED_DISPATCH"),
 }}), encoding="utf-8")
 print(json.dumps({{"event": "status", "message": "working"}}))
-print(json.dumps({{"event": "result", "status": "SUCCESS", "response": "agy ok"}}))
+print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "agy ok"}}}}))
 """
     agy_exe = _write_mock_cli(tmp_path, f"agy_{mode}", agy_script)
     a_res = AntigravityAdapter(executable_override=agy_exe).run(
