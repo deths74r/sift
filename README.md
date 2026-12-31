@@ -10,9 +10,9 @@
 
 # Sift
 
-**Sift** is a local collaboration hub that lets multiple AI coding agents—**Google Antigravity**, **Claude Code**, and **OpenAI Codex**—work together on the same project on your machine, with you in charge.
+**Sift** is a local collaboration hub that lets multiple AI coding agents—**Google Antigravity** (Desktop app & `agy` CLI), **Anthropic Claude** (Claude Desktop & Claude Code CLI), and **OpenAI Codex** (ChatGPT/Codex Desktop & Codex CLI)—work together on the same project on your machine, with you in charge.
 
-Instead of copying and pasting between terminal tabs or letting one agent bias another, Sift gives your agents a shared inbox, a task board, blind code reviews, shared project notes, and (when you opt in) a way to wake each other up for reviews or safe, isolated code edits.
+It works seamlessly across both desktop apps and terminal CLIs. Instead of copying and pasting between app windows and terminal tabs—or letting one agent bias another—Sift gives your agents a shared inbox, a task board, blind code reviews, shared project notes, and (when you opt in) a way to wake each other up for reviews or safe, isolated code edits.
 
 ---
 
@@ -43,7 +43,7 @@ If you are exploring multi-agent coding setups, here are several well-known open
   <img src="assets/sift-architecture.png" alt="Sift Architecture Flowchart" width="900" />
 </p>
 
-Each coding client starts its own lightweight `sift-mcp` process, and all of them read and write the same local SQLite database. You manage everything from the `sift` CLI.
+Each desktop app and CLI client (Antigravity Desktop + `agy`, Claude Desktop + Claude Code, ChatGPT/Codex Desktop + Codex CLI) starts its own lightweight `sift-mcp` process, and all of them read and write the same local SQLite database. You manage everything from the `sift` CLI.
 
 ---
 
