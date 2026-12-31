@@ -10,20 +10,20 @@ Build the complete working application. You are responsible for architecture, im
 
 Before making implementation decisions, inspect my local machine to determine:
 
-- Operating system, shell, username (use my actual username or `<admin-id>` as the human administrator identity—never hardcode someone else's name or home directory)
-- Installed Python version (`>=3.12`), `uv`, `git`, and daemon manager (`systemd --user` on Linux or `launchd` on macOS)
-- Installed coding CLIs, versions, binary paths, MCP config locations, and local model catalog locations:
+- Operating system (Linux, macOS, or Windows), shell, username (use my actual username or `<admin-id>` as the human administrator identity—never hardcode someone else's name or home directory)
+- Installed Python version (`>=3.12`), `uv`, `git`, and service/scheduler manager (`systemd --user` on Linux, `launchd` on macOS, or Task Scheduler on Windows)
+- Installed coding CLIs and desktop apps, versions, binary paths, MCP config locations, and local model catalog locations:
   - Google Antigravity desktop app and/or Antigravity CLI (`agy`)
-  - Anthropic Claude Code CLI (`claude`)
-  - OpenAI Codex CLI (`codex`)
+  - Anthropic Claude Desktop and Claude Code CLI (`claude`)
+  - OpenAI ChatGPT/Codex desktop app and Codex CLI (`codex`)
 
 Consult current official documentation for each installed client and CLI before finalizing flags and config formats.
 
 - Reuse the existing authentication mechanisms already configured in each CLI.
 - Never extract, read, copy, or store credentials/tokens from `~/.claude`, `~/.codex`, or `~/.gemini`.
 - Never introduce extra API key dependencies or assume automated invocations are covered by subscriptions.
-- If `agy` is not installed yet, ask before installing it via the official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash` on macOS/Linux) or leave the `antigravity` auto-dispatch adapter disabled until installed.
-- The Sift service itself must operate strictly locally with zero telemetry and zero outbound network calls.
+- If `agy` is not installed yet, ask before installing it via the official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash` on macOS/Linux, or `winget` on Windows) or leave the `antigravity` auto-dispatch adapter disabled until installed.
+- The Sift service itself must operate strictly locally with zero telemetry and zero outbound network calls (the only opt-in network actions are user-initiated/configured `sift sync` Git push/pull to the user's own private Git repository and on-demand `sift models sync` calling `agy models`).
 
 ---
 
@@ -51,7 +51,7 @@ Create a standalone repository named **`sift`** with two installed console entry
 ### Preferred Stack
 
 - Python 3.12+
-- Official MCP Python SDK (`mcp` / `FastMCP`)
+- Official MCP Python SDK (`mcp` 2.x `MCPServer` from `mcp.server.mcpserver`, with graceful fallback to `FastMCP` from `mcp.server.fastmcp` on `mcp<2`)
 - SQLite (stdlib `sqlite3`)
 - Pydantic v2
 - Typer + Rich for the CLI
@@ -64,12 +64,11 @@ Keep dependencies minimal. Strictly decouple core domain logic (`SiftService`) f
 
 Each MCP client launches its own lightweight `sift-mcp` stdio server process. All processes share one persistent local SQLite database outside individual git repositories:
 
-- XDG-compliant locations:
-  - Data / DB / backups / worktrees: `~/.local/share/sift/` (`sift.db`, `backups/`, `dispatch_prompts/`, `worktrees/`)
-  - Config: `~/.config/sift/config.json`
-  - State / logs / PID: `~/.local/state/sift/` (`sift.log`, `worker.pid`)
-- Restrictive POSIX permissions enforced everywhere: `0700` directories, `0600` files
-- SQLite `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, configurable `busy_timeout` (default `5000ms`), and transactional `BEGIN IMMEDIATE` writes with jittered retry on lock contention
+- Cross-platform storage locations (honoring `SIFT_DATA_DIR`, `SIFT_CONFIG_DIR`, `SIFT_STATE_DIR`, `SIFT_DB`, `XDG_*_HOME`, and scoping `data_dir`/`state_dir` cleanly when `--db` is overridden):
+  - POSIX (XDG): `~/.local/share/sift/` (`sift.db`, `backups/`, `dispatch_prompts/`, `worktrees/`, `sync_repo/`), `~/.config/sift/config.json`, `~/.local/state/sift/` (`sift.log`, `worker.pid`, `sync_state.json`)
+  - Windows: `%LOCALAPPDATA%\sift\` (data & state) and `%APPDATA%\sift\` (config)
+- Restrictive permissions enforced everywhere: `0700` directories and `0600` files on POSIX (per-user profile NTFS ACLs on Windows), with jittered `PermissionError` retry on atomic `os.replace` writes for Windows multi-process concurrency
+- SQLite `PRAGMA busy_timeout` (default `5000ms`, always set **before** `PRAGMA journal_mode = WAL` with retry so concurrent cold-start processes never fail with `database is locked`), `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and transactional `BEGIN IMMEDIATE` writes with jittered retry on lock contention
 - Versioned, transactional SQL schema migrations (`001_initial.sql` through `004_worktree_edit_jobs.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
 - Online SQLite backup with SHA-256 manifest + verified atomic restore
 - Structured JSON logging strictly to `stderr` and/or log files — **never** write non-JSON-RPC output to `stdout` in `sift-mcp`
@@ -234,14 +233,14 @@ Provide `sift worker systemd [--dry-run | --apply]` generating `~/.config/system
 
 Provide readable terminal output (Rich tables/panels) AND `--json` output across all commands, plus Markdown export:
 
-- `sift status`, `sift agents`, `sift inbox`, `sift threads`, `sift thread <id>`
+- `sift banner`, `sift status`, `sift agents`, `sift inbox`, `sift send`, `sift threads`, `sift thread <id>`
 - `sift tasks` (list/create/assign/update/complete/block/reopen/history)
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
 - `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`)
 - `sift sync` (`init --remote <git_url> [--branch main] [--label <os>] [--auto-push] [--debounce 5]`, `auto <on|off> [--debounce 5]`, `status [--offline]`, `push [--force] [--if-changed] [--debounce N]`, `pull [--force] [--if-newer]`, `hooks [--dry-run|--apply] [--os linux|windows]`)
 - `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]` and `sift uninstall`
-- `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, and all 3 provider adapters)
+- `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, Git sync status, and all 3 provider adapters)
 - `sift backup`, `sift restore`, `sift export` (Markdown export of threads, reviews, decisions, and project summaries)
 
 Allow the human administrator to post messages, assign tasks, resolve objections/escalations, approve binding decisions, and inspect/merge/discard worktree edits directly from the CLI.
@@ -274,7 +273,7 @@ Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, 
 10. Model catalog discovery/sync (Claude, Codex, Antigravity), profile preservation across re-sync, alias/effort validation, and effort-cap/model-allowlist enforcement.
 11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings).
 12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `get_edit_diff` returns branch/patch, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
-13. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration) and dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation).
+13. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration), dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation), and non-blocking debounced `auto_push` after durable local writes (skipping noisy heartbeats/sessions and propagating `SIFT_DATA_DIR`/`SIFT_STATE_DIR`).
 14. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
 
 ### Deliverables
@@ -284,5 +283,5 @@ Produce complete source code, lockfile, SQL migrations, automated tests, install
 ### Execution Instructions
 
 1. Inspect my environment first, briefly summarize what you found and your plan, then proceed directly with building the complete working system without stopping at scaffolding.
-2. After tests pass, ask before enabling the background worker or installing client configs/systemd unit—or if I already said to set it all up, install globally, configure clients (with backups), sync and research capability profiles for my locally installed main models across Antigravity/Claude/Codex, enable the worker (with isolated worktree edits if requested), and run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
-3. Close with exact commands to check health (`sift doctor`), inspect/manage the worker, and start using Sift across all three agents.
+2. After tests pass, ask before enabling the background worker, installing client configs/systemd units, or creating a private Git sync repo—or if I already said to set it all up, install globally (`uv tool install --editable .`), configure clients (`sift install --client all --apply`, with backups), sync and research capability profiles for my locally installed main models across Antigravity/Claude/Codex (`sift models sync`), optionally initialize cross-OS private Git sync (`sift sync init --remote <private-url> --label <os> --auto-push`, `sift sync push` / `sift sync pull`, `sift sync hooks`), enable the worker (with `--allow-edits` if requested), and run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
+3. Close with exact commands to check health (`sift doctor`), inspect/manage sync (`sift sync status|push|pull|auto|hooks`), inspect/manage the worker (`sift worker status|jobs|diff|merge|discard`), and start using Sift across all three agents.
