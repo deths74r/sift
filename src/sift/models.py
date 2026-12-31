@@ -339,7 +339,42 @@ class DispatchJobRecord(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     diff_summary: str | None = None
     diff_patch: str | None = None
+    # Worktree verification & automated peer review fields (migration 005)
+    verify_command: str | None = None
+    verify_exit_code: int | None = None
+    verify_status: str | None = None
+    verify_output: str | None = None
+    review_by: str | None = None
+    review_model: str | None = None
+    review_effort: str | None = None
+    peer_review_job_id: str | None = None
+    reviewed_edit_job_id: str | None = None
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None
     updated_at: str
+
+
+class HandoffRecord(BaseModel):
+    id: str
+    workspace_id: str
+    created_by: str
+    target_agent: str | None = None
+    source_os: str | None = None
+    machine_label: str | None = None
+    title: str
+    summary: str
+    git_branch: str | None = None
+    git_commit_sha: str | None = None
+    files_touched: list[str] = Field(default_factory=list)
+    tests_run: list[dict[str, Any]] = Field(default_factory=list)
+    blockers: list[str] = Field(default_factory=list)
+    next_steps: list[str] = Field(default_factory=list)
+    recommended_model: str | None = None
+    recommended_effort: str | None = None
+    task_ids: list[str] = Field(default_factory=list)
+    thread_id: str | None = None
+    status: str = "open"
+    picked_up_by: str | None = None
+    picked_up_at: str | None = None
+    created_at: str

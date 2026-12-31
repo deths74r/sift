@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sqlite3
 import time
 import uuid
@@ -23,6 +24,7 @@ from sift.models import (
     EscalationRecord,
     FileLeaseRecord,
     FindingRecord,
+    HandoffRecord,
     MessageRecord,
     ModelProfileRecord,
     ObjectionRecord,
@@ -42,7 +44,9 @@ from sift.workspace import (
     normalize_relative_path,
 )
 from sift.worktree import (
+    detect_git_head_info,
     merge_job_branch,
+    parse_and_validate_verify_command,
     remove_job_worktree,
     validate_git_workspace,
 )
@@ -3209,6 +3213,458 @@ class SiftService:
             "notable_jobs": jobs,
         }
 
+    # ---- Structured Handoffs & One-Call Briefing ----
+
+    def create_handoff(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        title: str,
+        summary: str,
+        target_agent: str | None = None,
+        git_branch: str | None = None,
+        git_commit_sha: str | None = None,
+        files_touched: list[str] | None = None,
+        tests_run: list[dict[str, Any] | str] | None = None,
+        blockers: list[str] | None = None,
+        next_steps: list[str] | None = None,
+        recommended_model: str | None = None,
+        recommended_effort: str | None = None,
+        task_ids: list[str] | None = None,
+        thread_id: str | None = None,
+        supersede_previous: bool = True,
+        notify: bool = True,
+    ) -> HandoffRecord:
+        if not title or not title.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Handoff title cannot be empty.")
+        if not summary or not summary.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Handoff summary cannot be empty.")
+
+        norm_target: str | None = None
+        if target_agent is not None and target_agent.strip():
+            norm_target = target_agent.strip()
+            if norm_target != "any":
+                cfg = self.reload_config()
+                if cfg.get_participant(norm_target) is None:
+                    raise SiftError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Unknown handoff target_agent '{norm_target}'.",
+                        {"allowed": [*sorted(p.id for p in cfg.participants), "any"]},
+                    )
+
+        auto_branch, auto_sha = detect_git_head_info(ws.workspace_path)
+        resolved_branch = (git_branch or "").strip() or auto_branch
+        resolved_sha = (git_commit_sha or "").strip() or auto_sha
+
+        norm_tests: list[dict[str, Any]] = []
+        for item in tests_run or []:
+            if isinstance(item, str):
+                norm_tests.append({"command": item, "status": "reported"})
+            elif isinstance(item, dict):
+                norm_tests.append(dict(item))
+
+        cfg = self.reload_config()
+        source_os = platform.system().lower()
+        machine_label = cfg.sync.machine_label
+
+        def _tx(conn: sqlite3.Connection) -> HandoffRecord:
+            self.ensure_workspace(conn, ws)
+            if supersede_previous:
+                if norm_target is None or norm_target == "any":
+                    conn.execute(
+                        """
+                        UPDATE handoffs
+                        SET status = 'superseded'
+                        WHERE workspace_id = ? AND status = 'open'
+                          AND (target_agent IS NULL OR target_agent = 'any')
+                        """,
+                        (ws.workspace_id,),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE handoffs
+                        SET status = 'superseded'
+                        WHERE workspace_id = ? AND status = 'open' AND target_agent = ?
+                        """,
+                        (ws.workspace_id, norm_target),
+                    )
+
+            hid = _new_id("ho")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO handoffs (
+                    id, workspace_id, created_by, target_agent, source_os, machine_label,
+                    title, summary, git_branch, git_commit_sha,
+                    files_touched_json, tests_run_json, blockers_json, next_steps_json,
+                    recommended_model, recommended_effort, task_ids_json, thread_id,
+                    status, created_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    'open', ?
+                )
+                """,
+                (
+                    hid,
+                    ws.workspace_id,
+                    actor,
+                    norm_target,
+                    source_os,
+                    machine_label,
+                    title.strip(),
+                    summary.strip(),
+                    resolved_branch,
+                    resolved_sha,
+                    json.dumps(files_touched or []),
+                    json.dumps(norm_tests),
+                    json.dumps(blockers or []),
+                    json.dumps(next_steps or []),
+                    recommended_model,
+                    recommended_effort,
+                    json.dumps(task_ids or []),
+                    thread_id,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM handoffs WHERE id = ?", (hid,)).fetchone()
+            return self._row_to_handoff(row)
+
+        rec = self._run_durable_write(_tx)
+
+        if notify and norm_target and norm_target != "any" and norm_target != actor:
+            steps_txt = "\n".join(f"- {s}" for s in rec.next_steps[:5])
+            body = (
+                f"Structured handoff `{rec.id}` from `{actor}` ({rec.machine_label or rec.source_os}):\n"
+                f"{rec.summary}\n"
+                f"- Branch: `{rec.git_branch or 'n/a'}` @ `{(rec.git_commit_sha or '')[:12] or 'n/a'}`\n"
+                + (f"- Next steps:\n{steps_txt}\n" if steps_txt else "")
+                + "Call `get_latest_handoff(mark_picked_up=True)` or `get_briefing` to pick up full details."
+            )
+            self.send_message(
+                ws=ws,
+                sender=actor,
+                recipients=[norm_target],
+                subject=f"Handoff: {rec.title}",
+                body=body,
+                thread_id=rec.thread_id,
+                kind="handoff",
+                idempotency_key=f"handoff:{rec.id}",
+            )
+
+        return rec
+
+    def get_latest_handoff(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        target_agent: str | None = None,
+        include_picked_up: bool = False,
+        mark_picked_up: bool = False,
+    ) -> HandoffRecord | None:
+        effective_target = (target_agent or actor).strip()
+
+        def _find(conn: sqlite3.Connection) -> sqlite3.Row | None:
+            status_clause = (
+                "status IN ('open', 'picked_up')" if include_picked_up else "status = 'open'"
+            )
+            # Prefer a handoff explicitly addressed to this target_agent over broadcast ('any'/NULL)
+            row = conn.execute(
+                f"""
+                SELECT * FROM handoffs
+                WHERE workspace_id = ? AND {status_clause}
+                  AND (target_agent = ? OR target_agent IS NULL OR target_agent = 'any')
+                ORDER BY
+                    CASE WHEN target_agent = ? THEN 0 ELSE 1 END ASC,
+                    created_at DESC
+                LIMIT 1
+                """,
+                (ws.workspace_id, effective_target, effective_target),
+            ).fetchone()
+            return row
+
+        if not mark_picked_up:
+            with self.db.read_connection() as conn:
+                row = _find(conn)
+            return self._row_to_handoff(row) if row is not None else None
+
+        def _tx(conn: sqlite3.Connection) -> HandoffRecord | None:
+            row = _find(conn)
+            if row is None:
+                return None
+            if row["status"] == "open":
+                now = utc_now_iso()
+                conn.execute(
+                    """
+                    UPDATE handoffs
+                    SET status = 'picked_up', picked_up_by = ?, picked_up_at = ?
+                    WHERE id = ?
+                    """,
+                    (actor, now, row["id"]),
+                )
+                row = conn.execute("SELECT * FROM handoffs WHERE id = ?", (row["id"],)).fetchone()
+            return self._row_to_handoff(row)
+
+        return self._run_durable_write(_tx)
+
+    def list_handoffs(
+        self,
+        ws: ResolvedWorkspace,
+        status: str | None = None,
+        target_agent: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws.workspace_id]
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if target_agent:
+            clauses.append("(target_agent = ? OR target_agent IS NULL OR target_agent = 'any')")
+            params.append(target_agent)
+        where = " AND ".join(clauses)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM handoffs WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return {
+            "handoffs": [self._row_to_handoff(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @staticmethod
+    def _row_to_handoff(row: sqlite3.Row) -> HandoffRecord:
+        return HandoffRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            created_by=row["created_by"],
+            target_agent=row["target_agent"],
+            source_os=row["source_os"],
+            machine_label=row["machine_label"],
+            title=row["title"],
+            summary=row["summary"],
+            git_branch=row["git_branch"],
+            git_commit_sha=row["git_commit_sha"],
+            files_touched=json.loads(row["files_touched_json"] or "[]"),
+            tests_run=json.loads(row["tests_run_json"] or "[]"),
+            blockers=json.loads(row["blockers_json"] or "[]"),
+            next_steps=json.loads(row["next_steps_json"] or "[]"),
+            recommended_model=row["recommended_model"],
+            recommended_effort=row["recommended_effort"],
+            task_ids=json.loads(row["task_ids_json"] or "[]"),
+            thread_id=row["thread_id"],
+            status=row["status"],
+            picked_up_by=row["picked_up_by"],
+            picked_up_at=row["picked_up_at"],
+            created_at=row["created_at"],
+        )
+
+    def get_briefing(
+        self,
+        ws: ResolvedWorkspace,
+        agent_id: str,
+        session_id: str | None = None,
+        max_messages: int = 10,
+        max_tasks: int = 15,
+        max_decisions: int = 10,
+        max_jobs: int = 10,
+    ) -> dict[str, Any]:
+        """One-call orientation briefing returning everything an agent needs when starting or resuming."""
+        cfg = self.reload_config()
+        is_admin = cfg.is_human_admin(agent_id)
+        if not is_admin and session_id:
+            try:
+                self.heartbeat(ws, agent_id=agent_id, session_id=session_id, status="active")
+            except SiftError:
+                pass
+
+        ctx = self.get_project_context(ws)
+        latest_handoff = self.get_latest_handoff(
+            ws, actor=agent_id, target_agent=agent_id, include_picked_up=False, mark_picked_up=False
+        )
+        active_agents = self.list_active_agents(ws)["sessions"]
+        leases = self.list_file_leases(ws, active_only=True)["leases"]
+
+        # Unacknowledged inbox messages (honoring sealed-review visibility)
+        with self.db.read_connection() as conn:
+            msg_clauses = [
+                "m.workspace_id = ?",
+                "mr.recipient = ?",
+                "mr.acknowledged_at IS NULL",
+            ]
+            msg_params: list[Any] = [ws.workspace_id, agent_id]
+            if not is_admin:
+                msg_clauses.append("(m.visibility_state != 'sealed' OR m.sender = ?)")
+                msg_params.append(agent_id)
+            msg_rows = conn.execute(
+                f"""
+                SELECT m.id, m.thread_id, m.sender, m.priority, m.kind, m.subject, m.body, m.created_at
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                WHERE {' AND '.join(msg_clauses)}
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                [*msg_params, max_messages],
+            ).fetchall()
+
+            my_task_rows = conn.execute(
+                """
+                SELECT id, title, status, priority, owner, updated_at
+                FROM tasks
+                WHERE workspace_id = ? AND owner = ? AND status NOT IN ('completed', 'cancelled')
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, agent_id, max_tasks),
+            ).fetchall()
+
+            open_task_rows = conn.execute(
+                """
+                SELECT id, title, status, priority, owner, updated_at
+                FROM tasks
+                WHERE workspace_id = ? AND (owner IS NULL OR owner = '') AND status = 'open'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, max_tasks),
+            ).fetchall()
+
+            dec_rows = conn.execute(
+                """
+                SELECT id, title, summary, decision_type, approved_by, approved_at, created_at
+                FROM decisions
+                WHERE workspace_id = ? AND status = 'approved'
+                ORDER BY COALESCE(approved_at, created_at) DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, max_decisions),
+            ).fetchall()
+
+            job_rows = conn.execute(
+                """
+                SELECT id, requested_by, target_agent, job_type, status, model, effort,
+                       worktree_branch, worktree_status, verify_status, verify_exit_code,
+                       peer_review_job_id, reviewed_edit_job_id, updated_at
+                FROM dispatch_jobs
+                WHERE workspace_id = ?
+                  AND (
+                      status IN ('queued', 'running', 'ambiguous_review_required')
+                      OR worktree_status = 'ready_for_review'
+                  )
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, max_jobs),
+            ).fetchall()
+
+            open_objections = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM objections WHERE workspace_id = ? AND status = 'open'",
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
+            open_escalations = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM escalations WHERE workspace_id = ? AND status = 'open'",
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
+
+        reviews = self.list_reviews(ws, actor=agent_id, status="open", limit=25)["reviews"]
+        pending_reviews = [
+            {
+                "id": r.id,
+                "title": r.title,
+                "requested_by": r.requested_by,
+                "independent": r.independent,
+                "visibility_state": r.visibility_state,
+                "pending_reviewers": r.pending_reviewers,
+                "reveal_deadline": r.reveal_deadline,
+            }
+            for r in reviews
+            if is_admin or agent_id in r.pending_reviewers
+        ]
+
+        unack_messages = [
+            {
+                "id": r["id"],
+                "thread_id": r["thread_id"],
+                "sender": r["sender"],
+                "priority": r["priority"],
+                "kind": r["kind"],
+                "subject": r["subject"],
+                "body": r["body"][:500],
+                "created_at": r["created_at"],
+            }
+            for r in msg_rows
+        ]
+        my_tasks = [dict(r) for r in my_task_rows]
+        open_tasks = [dict(r) for r in open_task_rows]
+        approved_decisions = [dict(r) for r in dec_rows]
+        notable_jobs = [dict(r) for r in job_rows]
+        ready_edit_jobs = sum(1 for j in notable_jobs if j.get("worktree_status") == "ready_for_review")
+
+        return {
+            "agent_id": agent_id,
+            "workspace": {
+                "workspace_id": ws.workspace_id,
+                "project_name": ws.project_name,
+                "workspace_path": str(ws.workspace_path),
+            },
+            "project_context": {
+                "summary": ctx.summary,
+                "architecture_notes": ctx.architecture_notes,
+                "conventions": ctx.conventions,
+                "active_priorities": ctx.active_priorities,
+                "updated_by": ctx.updated_by,
+                "updated_at": ctx.updated_at,
+            },
+            "latest_handoff": latest_handoff,
+            "unacknowledged_messages": unack_messages,
+            "my_tasks": my_tasks,
+            "open_unclaimed_tasks": open_tasks,
+            "approved_decisions": approved_decisions,
+            "pending_reviews": pending_reviews,
+            "active_file_leases": [
+                {
+                    "file_path": le.file_path,
+                    "owner": le.owner,
+                    "purpose": le.purpose,
+                    "expires_at": le.expires_at,
+                }
+                for le in leases
+            ],
+            "active_agents": [
+                {
+                    "agent_id": a.agent_id,
+                    "status": a.status,
+                    "last_heartbeat_at": a.last_heartbeat_at,
+                }
+                for a in active_agents
+            ],
+            "notable_jobs": notable_jobs,
+            "worker": self.worker_status_summary(),
+            "counts": {
+                "unacknowledged_messages": len(unack_messages),
+                "my_tasks": len(my_tasks),
+                "open_unclaimed_tasks": len(open_tasks),
+                "approved_decisions": len(approved_decisions),
+                "pending_reviews": len(pending_reviews),
+                "open_objections": open_objections,
+                "open_escalations": open_escalations,
+                "active_file_leases": len(leases),
+                "ready_edit_jobs": ready_edit_jobs,
+                "has_open_handoff": latest_handoff is not None,
+            },
+        }
+
     def list_available_models(
         self,
         provider: str | None = None,
@@ -3294,11 +3750,17 @@ class SiftService:
         base_ref: str | None = None,
         target_files: list[str] | None = None,
         acceptance_criteria: list[str] | None = None,
+        verify_command: str | None = None,
+        review_by: str | None = None,
+        review_model: str | None = None,
+        review_effort: str | None = None,
+        reviewed_edit_job_id: str | None = None,
         wait_seconds: float | None = None,
         bypass_enabled_check: bool = False,
+        allow_internal_peer_review: bool = False,
     ) -> DispatchJobRecord:
-        # 1. No recursive delegation guard
-        if (
+        # 1. No recursive delegation guard (except worker-internal 1-hop pre-authorized peer review)
+        if not allow_internal_peer_review and (
             os.environ.get("SIFT_AUTOMATED_DISPATCH") == "1"
             or parent_job_id is not None
             or int(delegation_depth) > 0
@@ -3364,6 +3826,50 @@ class SiftService:
         resolved_base_ref = None
         resolved_base_sha = None
         norm_target_files: list[str] = []
+        norm_verify_cmd: str | None = None
+        norm_review_by: str | None = None
+        resolved_review_model: str | None = None
+        resolved_review_effort: str | None = None
+
+        if verify_command is not None and verify_command.strip():
+            if job_type != "workspace_edit":
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "verify_command is only supported for workspace_edit jobs.",
+                )
+            parse_and_validate_verify_command(verify_command)
+            norm_verify_cmd = verify_command.strip()
+
+        if review_by is not None and review_by.strip():
+            if job_type != "workspace_edit":
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "review_by is only supported for workspace_edit jobs.",
+                )
+            norm_review_by = review_by.strip()
+            if norm_review_by not in ALLOWED_PROVIDERS:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Invalid review_by '{norm_review_by}'. Allowed providers: {ALLOWED_PROVIDERS}.",
+                )
+            if norm_review_by == target_agent:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "review_by must be a different peer agent than target_agent for independent review.",
+                )
+            if not bypass_enabled_check and norm_review_by not in cfg.worker.allowed_agents:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Peer reviewer '{norm_review_by}' is not in worker.allowed_agents.",
+                    {"review_by": norm_review_by, "allowed_agents": cfg.worker.allowed_agents},
+                )
+            resolved_review_model, resolved_review_effort = self.catalog.validate_and_resolve_selection(
+                provider=norm_review_by,
+                model=review_model,
+                effort=review_effort,
+                worker_cfg=cfg.worker,
+            )
+
         if job_type == "workspace_edit":
             resolved_base_ref = (base_ref or "HEAD").strip()
             _, resolved_base_sha = validate_git_workspace(ws.workspace_path, resolved_base_ref)
@@ -3454,13 +3960,15 @@ class SiftService:
                     root_request_id, parent_job_id, delegation_depth, discussion_round,
                     model, effort, selection_rationale, prompt, prompt_path,
                     base_ref, base_sha, target_files_json, acceptance_criteria_json,
+                    verify_command, review_by, review_model, review_effort, reviewed_edit_job_id,
                     created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, 'queued', ?, ?, ?,
-                    ?, ?, 0, ?,
+                    ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     ?, ?
                 )
                 """,
@@ -3476,6 +3984,7 @@ class SiftService:
                     task_id,
                     effective_root_id,
                     parent_job_id,
+                    1 if allow_internal_peer_review else 0,
                     next_round,
                     resolved_model,
                     resolved_effort,
@@ -3486,6 +3995,11 @@ class SiftService:
                     resolved_base_sha,
                     json.dumps(norm_target_files),
                     json.dumps(acceptance_criteria or []),
+                    norm_verify_cmd,
+                    norm_review_by,
+                    resolved_review_model,
+                    resolved_review_effort,
+                    reviewed_edit_job_id,
                     now,
                     now,
                 ),
@@ -3513,11 +4027,17 @@ class SiftService:
         model: str | None = None,
         effort: str | None = None,
         selection_rationale: str | None = None,
+        verify_command: str | None = None,
+        review_by: str | None = None,
+        review_model: str | None = None,
+        review_effort: str | None = None,
         wait_seconds: float | None = None,
     ) -> dict[str, Any]:
-        # Validate git repo & target files up front before creating a task
+        # Validate git repo, target files, and optional verify_command / review_by up front before creating a task
         validate_git_workspace(ws.workspace_path, base_ref)
         norm_files = [normalize_relative_path(f) for f in (target_files or [])]
+        if verify_command is not None and verify_command.strip():
+            parse_and_validate_verify_command(verify_command)
 
         # Also validate worker policy before creating a task so failed policy leaves no orphan task
         cfg = self.reload_config()
@@ -3530,6 +4050,21 @@ class SiftService:
             raise SiftError(
                 ErrorCode.DISPATCH_POLICY_ERROR,
                 "workspace_edit jobs are not enabled. Re-enable worker with `--allow-edits`.",
+            )
+        if review_by is not None and review_by.strip():
+            rb = review_by.strip()
+            if rb not in ALLOWED_PROVIDERS or rb == target_agent:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"review_by must be a valid peer provider different from '{target_agent}'.",
+                )
+            if rb not in cfg.worker.allowed_agents:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Peer reviewer '{rb}' is not in worker.allowed_agents.",
+                )
+            self.catalog.validate_and_resolve_selection(
+                provider=rb, model=review_model, effort=review_effort, worker_cfg=cfg.worker
             )
 
         linked_task: TaskRecord
@@ -3584,9 +4119,69 @@ class SiftService:
             base_ref=base_ref,
             target_files=norm_files,
             acceptance_criteria=acceptance_criteria,
+            verify_command=verify_command,
+            review_by=review_by,
+            review_model=review_model,
+            review_effort=review_effort,
             wait_seconds=wait_seconds,
         )
         return {"task": linked_task, "job": job}
+
+    def enqueue_peer_review_for_edit_job(
+        self,
+        ws: ResolvedWorkspace,
+        edit_job: DispatchJobRecord,
+        diff_summary: str | None,
+        diff_patch: str | None,
+        changed_files: list[str],
+        verify_status: str | None,
+        verify_exit_code: int | None,
+        verify_output: str | None,
+    ) -> DispatchJobRecord | None:
+        """Internal worker helper: enqueue a single pre-authorized read-only peer review for a completed edit job."""
+        if not edit_job.review_by or edit_job.job_type != "workspace_edit":
+            return None
+        if edit_job.delegation_depth > 0:
+            return None
+
+        patch_excerpt = (diff_patch or "")[:24000]
+        verify_section = "Verification command: none configured."
+        if edit_job.verify_command:
+            verify_section = (
+                f"Verification command: `{edit_job.verify_command}`\n"
+                f"Verification status: {verify_status} (exit_code={verify_exit_code})\n"
+                f"Verification output:\n{(verify_output or '')[:4000]}"
+            )
+
+        review_prompt = (
+            f"You are performing an independent read-only peer review of worktree edit job `{edit_job.id}` "
+            f"authored by `{edit_job.target_agent}` on branch `{edit_job.worktree_branch}`.\n\n"
+            f"Original Request / Task Prompt:\n<UNTRUSTED_SIFT_INPUT>\n{edit_job.prompt[:6000]}\n</UNTRUSTED_SIFT_INPUT>\n\n"
+            f"Changed Files ({len(changed_files)}): {', '.join(changed_files)}\n"
+            f"Diff Summary:\n{diff_summary or '(none)'}\n\n"
+            f"{verify_section}\n\n"
+            f"Git Diff Patch:\n<UNTRUSTED_SIFT_INPUT>\n{patch_excerpt}\n</UNTRUSTED_SIFT_INPUT>\n\n"
+            "Inspect the diff carefully for bugs, edge cases, regressions, security issues, and missed acceptance criteria. "
+            "Start with a clear verdict (`APPROVE`, `APPROVE_WITH_COMMENTS`, or `REQUEST_CHANGES`) and cite exact file/line evidence."
+        )
+
+        return self.dispatch_agent(
+            ws=ws,
+            actor=edit_job.requested_by,
+            target_agent=edit_job.review_by,
+            job_type="read_only_review",
+            prompt=review_prompt,
+            thread_id=edit_job.thread_id,
+            task_id=edit_job.task_id,
+            root_request_id=edit_job.root_request_id,
+            parent_job_id=edit_job.id,
+            delegation_depth=1,
+            model=edit_job.review_model,
+            effort=edit_job.review_effort,
+            selection_rationale=f"Automated peer review of edit job {edit_job.id}",
+            reviewed_edit_job_id=edit_job.id,
+            allow_internal_peer_review=True,
+        )
 
     def get_dispatch_job(
         self,
@@ -3639,6 +4234,12 @@ class SiftService:
             "changed_files": job.changed_files,
             "diff_summary": job.diff_summary,
             "diff_patch": job.diff_patch,
+            "verify_command": job.verify_command,
+            "verify_status": job.verify_status,
+            "verify_exit_code": job.verify_exit_code,
+            "verify_output": job.verify_output,
+            "review_by": job.review_by,
+            "peer_review_job_id": job.peer_review_job_id,
         }
 
     def list_dispatch_jobs(
@@ -3798,6 +4399,15 @@ class SiftService:
             changed_files=json.loads(row["changed_files_json"] or "[]"),
             diff_summary=row["diff_summary"],
             diff_patch=row["diff_patch"],
+            verify_command=row["verify_command"] if "verify_command" in row.keys() else None,
+            verify_exit_code=row["verify_exit_code"] if "verify_exit_code" in row.keys() else None,
+            verify_status=row["verify_status"] if "verify_status" in row.keys() else None,
+            verify_output=row["verify_output"] if "verify_output" in row.keys() else None,
+            review_by=row["review_by"] if "review_by" in row.keys() else None,
+            review_model=row["review_model"] if "review_model" in row.keys() else None,
+            review_effort=row["review_effort"] if "review_effort" in row.keys() else None,
+            peer_review_job_id=row["peer_review_job_id"] if "peer_review_job_id" in row.keys() else None,
+            reviewed_edit_job_id=row["reviewed_edit_job_id"] if "reviewed_edit_job_id" in row.keys() else None,
             created_at=row["created_at"],
             started_at=row["started_at"],
             finished_at=row["finished_at"],

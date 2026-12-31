@@ -59,9 +59,9 @@ async def test_three_agent_multiprocess_ipc_and_restart_persistence(tmp_path: Pa
             await cl.initialize()
             await cx.initialize()
 
-            # Verify 52 tools advertised over real MCP stdio
+            # Verify 56 tools advertised over real MCP stdio
             listed = await ag.list_tools()
-            assert len(listed.tools) == 52
+            assert len(listed.tools) == 56
 
             # 1. Antigravity messages Claude
             m1 = await _call_tool(

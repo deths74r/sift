@@ -92,11 +92,16 @@ def format_job_notification(job: DispatchJobRecord) -> tuple[str, str]:
         if job.job_type == "workspace_edit":
             if job.worktree_status == "ready_for_review":
                 n_files = len(job.changed_files)
+                verify_tag = f", verify={job.verify_status}" if job.verify_status else ""
+                review_tag = f", peer review queued ({job.review_by})" if job.peer_review_job_id else ""
                 title = f"Sift: {job.target_agent}{model_part} edit ready"
-                body = f"{job.id}: {n_files} file(s) changed on {job.worktree_branch} — run: sift worker diff {job.id}"
+                body = f"{job.id}: {n_files} file(s) changed on {job.worktree_branch}{verify_tag}{review_tag} — run: sift worker diff {job.id}"
             else:
                 title = f"Sift: {job.target_agent}{model_part} edit finished (no changes)"
                 body = f"{job.id} completed with no file changes; result posted to {job.requested_by}'s inbox."
+        elif job.reviewed_edit_job_id:
+            title = f"Sift: {job.target_agent}{model_part} peer review done"
+            body = f"{job.id} reviewed edit {job.reviewed_edit_job_id} — check inbox or run: sift worker diff {job.reviewed_edit_job_id}"
         else:
             title = f"Sift: {job.target_agent}{model_part} review completed"
             body = f"{job.id} ({job.job_type}) finished — result posted to {job.requested_by}'s inbox."

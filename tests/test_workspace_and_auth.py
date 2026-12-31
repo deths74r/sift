@@ -87,9 +87,9 @@ async def test_multi_workspace_mcp_tool_roots_and_db_isolation(tmp_path: Path):
         home_dir=tmp_path / "home",
     )
 
-    # Verify all 52 tools are registered
+    # Verify all 56 tools are registered
     tools = await mcp.list_tools()
-    assert len(tools) == 52
+    assert len(tools) == 56
 
     # Mock Context with roots/list pointing to repo2
     async def _list_roots():

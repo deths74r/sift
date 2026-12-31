@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +23,199 @@ class GitCommitResult:
     changed_files: list[str]
     diff_summary: str
     diff_patch: str
+
+
+@dataclass(frozen=True)
+class WorktreeVerifyResult:
+    command: str
+    status: str  # passed | failed | timeout | cancelled | error
+    exit_code: int | None
+    output: str
+    duration_seconds: float
+
+
+_FORBIDDEN_SHELL_PATTERNS = ("&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "\r")
+
+
+def detect_git_head_info(workspace_path: Path) -> tuple[str | None, str | None]:
+    """Best-effort detection of current Git branch and HEAD commit SHA (never raises)."""
+    try:
+        top = _run_git(["rev-parse", "--show-toplevel"], cwd=workspace_path, timeout=10)
+        if top.returncode != 0:
+            return None, None
+        branch_res = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=workspace_path, timeout=10)
+        sha_res = _run_git(["rev-parse", "HEAD"], cwd=workspace_path, timeout=10)
+        branch = branch_res.stdout.strip() if branch_res.returncode == 0 else None
+        sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
+        return branch or None, sha or None
+    except Exception:
+        return None, None
+
+
+def parse_and_validate_verify_command(command: str) -> list[str]:
+    """Parse verify_command into argv strictly for shell=False execution, blocking shell chaining/sudo/git push."""
+    raw = (command or "").strip()
+    if not raw:
+        raise SiftError(ErrorCode.VALIDATION_ERROR, "verify_command cannot be empty.")
+    for pat in _FORBIDDEN_SHELL_PATTERNS:
+        if pat in raw:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"verify_command must be a direct command without shell operator '{pat}' (shell=False enforced).",
+                {"verify_command": raw},
+            )
+    try:
+        tokens = shlex.split(raw, posix=(os.name != "nt"))
+    except ValueError as exc:
+        raise SiftError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Could not parse verify_command: {exc}",
+            {"verify_command": raw},
+        ) from exc
+
+    cleaned: list[str] = []
+    for tok in tokens:
+        if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+
+    if not cleaned:
+        raise SiftError(ErrorCode.VALIDATION_ERROR, "verify_command produced empty argv.")
+
+    lowered = [Path(t).name.lower() if idx == 0 else t.lower() for idx, t in enumerate(cleaned)]
+    if lowered[0] in {"sudo", "sudo.exe", "su", "runas", "runas.exe"}:
+        raise SiftError(ErrorCode.DISPATCH_POLICY_ERROR, "verify_command cannot invoke privilege escalation.")
+    if lowered[0] in {"git", "git.exe"} and "push" in lowered[1:]:
+        raise SiftError(ErrorCode.DISPATCH_POLICY_ERROR, "verify_command cannot run 'git push'.")
+
+    return cleaned
+
+
+def _terminate_verify_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_worktree_verify_command(
+    worktree_path: Path,
+    command: str,
+    timeout_seconds: int = 300,
+    cancel_event: threading.Event | None = None,
+    max_output_bytes: int = 16384,
+) -> WorktreeVerifyResult:
+    """Execute a validated verify_command inside the isolated worktree with shell=False and bounded output."""
+    argv = parse_and_validate_verify_command(command)
+    env = dict(os.environ)
+    env["SIFT_AUTOMATED_DISPATCH"] = "1"
+    env["SIFT_NO_RECURSIVE_DELEGATION"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(worktree_path),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "shell": False,
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)  # type: ignore[arg-type]
+    except FileNotFoundError:
+        return WorktreeVerifyResult(
+            command=command,
+            status="error",
+            exit_code=127,
+            output=f"Executable not found: {argv[0]}",
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+    except OSError as exc:
+        return WorktreeVerifyResult(
+            command=command,
+            status="error",
+            exit_code=1,
+            output=f"Failed to start verify_command: {exc}",
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+
+    chunks: list[str] = []
+
+    def _drain() -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for line in proc.stdout:
+                chunks.append(line)
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+
+    deadline = started + max(1, int(timeout_seconds))
+    timed_out = False
+    cancelled = False
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            _terminate_verify_proc(proc)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _terminate_verify_proc(proc)
+            break
+        time.sleep(0.1)
+
+    reader.join(timeout=2.0)
+    duration = round(time.monotonic() - started, 3)
+    raw_out = "".join(chunks)
+    out_bytes = raw_out.encode("utf-8", errors="replace")
+    if len(out_bytes) > max_output_bytes:
+        raw_out = (
+            out_bytes[:max_output_bytes].decode("utf-8", errors="ignore")
+            + f"\n... [verify output truncated at {max_output_bytes} bytes] ...\n"
+        )
+
+    if cancelled:
+        return WorktreeVerifyResult(command=command, status="cancelled", exit_code=proc.returncode, output=raw_out, duration_seconds=duration)
+    if timed_out:
+        return WorktreeVerifyResult(command=command, status="timeout", exit_code=proc.returncode, output=raw_out, duration_seconds=duration)
+    rc = int(proc.returncode if proc.returncode is not None else 1)
+    return WorktreeVerifyResult(
+        command=command,
+        status="passed" if rc == 0 else "failed",
+        exit_code=rc,
+        output=raw_out.strip(),
+        duration_seconds=duration,
+    )
 
 
 def _run_git(

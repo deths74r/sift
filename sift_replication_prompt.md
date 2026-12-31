@@ -71,7 +71,7 @@ Each MCP client launches its own lightweight `sift-mcp` stdio server process. Al
   - Windows: `%LOCALAPPDATA%\sift\` (data & state) and `%APPDATA%\sift\` (config)
 - Restrictive permissions enforced everywhere: `0700` directories and `0600` files on POSIX (per-user profile NTFS ACLs on Windows), with jittered `PermissionError` retry on atomic `os.replace` writes for Windows multi-process concurrency
 - SQLite `PRAGMA busy_timeout` (default `5000ms`, always set **before** `PRAGMA journal_mode = WAL` with retry so concurrent cold-start processes never fail with `database is locked`), `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and transactional `BEGIN IMMEDIATE` writes with jittered retry on lock contention
-- Versioned, transactional SQL schema migrations (`001_initial.sql` through `004_worktree_edit_jobs.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
+- Versioned, transactional SQL schema migrations (`001_initial.sql` through `005_handoffs_and_edit_verification.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
 - Online SQLite backup with SHA-256 manifest + verified atomic restore
 - Structured JSON logging strictly to `stderr` and/or log files — **never** write non-JSON-RPC output to `stdout` in `sift-mcp`
 - No Docker, Redis, PostgreSQL, cloud infrastructure, or network listener required
@@ -107,7 +107,7 @@ Support dual-boot and multi-machine workflows (e.g., Windows 11 + Linux/Fedora o
 
 ---
 
-## 5. Complete MCP Tool Surface (52 Tools)
+## 5. Complete MCP Tool Surface (56 Tools)
 
 Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accurate MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — marking read-only tools `readOnlyHint=true, destructiveHint=false, openWorldHint=false`, local DB writes `destructiveHint=false, openWorldHint=false`, and external dispatch tools `openWorldHint=true` so clients like Codex/ChatGPT Desktop and Claude don't treat local Sift tools as destructive/external), consistent JSON envelopes (`{"ok": true, "data": ...}` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
 
@@ -140,18 +140,20 @@ Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accu
 - Decisions capture rationale, alternatives, tradeoffs, evidence, participants, dissenting opinions, and date; never silently overwrite historical decisions (append-only supersession). Only the human admin approves binding `human_approved_decision` records via CLI.
 - Findings explicitly distinguish `observation`, `verified_fact`, `assumption`, and `hypothesis`.
 
-### Coordination (8)
+### Coordination, Briefings & Structured Handoffs (12)
 - `register_session`, `heartbeat`, `list_active_agents`
 - `acquire_file_lease`, `renew_file_lease`, `release_file_lease`, `list_file_leases`
 - `get_project_status`
+- `get_briefing` (one-call orientation returning project context, latest open handoff, unacknowledged inbox messages honoring sealed-review rules, assigned/open tasks, approved decisions, pending reviews, active file leases, and notable dispatch jobs)
+- `create_handoff`, `get_latest_handoff`, `list_handoffs` (structured cross-agent & cross-OS handoff packets auto-capturing Git branch/commit, OS/machine label, files touched, test results, blockers, next steps, recommended model/effort, automatic supersession, optional inbox notification, and `mark_picked_up=True` pickup)
 - File leases use DB-enforced mutual exclusion for active leases, TTL expiration, ownership checks, path-traversal rejection, and stale lease recovery. Document clearly that they are advisory locks for cooperating agents.
 
 ### Model Discovery, Capability Profiling & Automated Dispatch (7)
 - `list_available_models` (returns locally installed models across `antigravity`, `claude`, `codex`, stored capability profiles, `unprofiled_main_models`, provider adapter probe status, and live worker status/allowlists)
 - `upsert_model_profile` (persists researched summary, strengths, weaknesses, recommended tasks, speed/cost tiers, effort-by-task guidance, and source URLs into SQLite)
-- `dispatch_agent` (supports `target_agent` in `antigravity | claude | codex`, `job_type` in `read_only_review | independent_review | workspace_edit`, explicit `model`/`effort`/`selection_rationale`, optional `wait_seconds` up to 120)
-- `request_edit` (ergonomic wrapper that creates/links a Sift task, validates git repo & `base_ref`, and dispatches an isolated Git-worktree `workspace_edit` job to `antigravity`, `claude`, or `codex` with optional `target_files`, `acceptance_criteria`, `model`/`effort`, and `wait_seconds`)
-- `get_edit_diff` (returns `worktree_branch`, `worktree_commit_sha`, `worktree_status`, `changed_files`, `diff_summary`, and `diff_patch` for any `workspace_edit` job)
+- `dispatch_agent` (supports `target_agent` in `antigravity | claude | codex`, `job_type` in `read_only_review | independent_review | workspace_edit`, explicit `model`/`effort`/`selection_rationale`, optional `verify_command` + `review_by`/`review_model`/`review_effort` for `workspace_edit`, optional `wait_seconds` up to 120)
+- `request_edit` (ergonomic wrapper that creates/links a Sift task, validates git repo & `base_ref`, and dispatches an isolated Git-worktree `workspace_edit` job to `antigravity`, `claude`, or `codex` with optional `target_files`, `acceptance_criteria`, `model`/`effort`, `verify_command`, `review_by`/`review_model`/`review_effort`, and `wait_seconds`)
+- `get_edit_diff` (returns `worktree_branch`, `worktree_commit_sha`, `worktree_status`, `changed_files`, `diff_summary`, `diff_patch`, `verify_command`/`verify_status`/`verify_exit_code`/`verify_output`, and `review_by`/`peer_review_job_id` for any `workspace_edit` job)
 - `get_dispatch_job` (supports optional `wait_seconds` up to 120 to block until terminal state)
 - `list_dispatch_jobs`
 
@@ -216,7 +218,7 @@ When `workspace_edit` is enabled and a peer invokes `request_edit` or `dispatch_
 1. Validate at enqueue time that the workspace is a Git repository with a resolvable commit for `base_ref` (default `HEAD`) and normalize any `target_files` (blocking path traversal).
 2. On execution, create a dedicated worktree **outside** the repo at `~/.local/share/sift/worktrees/<workspace_id>/<job_id>` on branch `sift/<job_id>` from `base_sha`. Your active checkout is never touched.
 3. Execute the target CLI with `cwd = <worktree_path>` in `workspace_edit` mode so it can edit files and run sandboxed tests/linters inside that worktree.
-4. On completion, auto-stage and commit any worktree changes onto `sift/<job_id>` (`commit.gpgsign=false`, local author `Sift Worker (<agent>) <sift-worker@local>`), capture `worktree_commit_sha`, `changed_files`, `diff_summary`, and `diff_patch` (capped cleanly), append a note to the linked task's history, and post a structured summary + branch/diff commands back into the Sift thread. Clean up empty no-op or empty failed worktrees automatically (`worktree_status = 'cleaned'`).
+4. On completion, auto-stage and commit any worktree changes onto `sift/<job_id>` (`commit.gpgsign=false`, local author `Sift Worker (<agent>) <sift-worker@local>`), capture `worktree_commit_sha`, `changed_files`, `diff_summary`, and `diff_patch` (capped cleanly), optionally run `verify_command` inside the isolated worktree (`shell=False`, rejecting shell operators/`sudo`/`git push`, recording `verify_status`, `verify_exit_code`, and bounded `verify_output`), optionally enqueue a pre-authorized 1-hop read-only peer review (`review_by`, never chaining further) pointed at the committed diff + verification output, append a note to the linked task's history, and post a structured summary + branch/diff/verification/peer-review details back into the Sift thread. Clean up empty no-op or empty failed worktrees automatically (`worktree_status = 'cleaned'`).
 5. Never auto-merge into the user's live branch from MCP. Provide safe CLI operations (`sift worker diff|merge|discard <job_id>`):
    - `merge` refuses if the main checkout has uncommitted changes, aborts cleanly (`git merge --abort`) on any merge conflict leaving zero conflict markers behind, and removes the worktree + deletes the merged branch on success.
    - `discard` idempotently removes the worktree and deletes the branch.
@@ -245,7 +247,8 @@ Provide native OS background service installers (never auto-enabled without user
 
 Provide readable terminal output (Rich tables/panels) AND `--json` output across all commands, plus Markdown export:
 
-- `sift banner`, `sift status`, `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
+- `sift banner`, `sift status`, `sift briefing [--agent <id>]`, `sift watch [--interval 2.0] [--once] [--all-workspaces]` (live Rich terminal dashboard), `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
+- `sift handoffs` (`list`, `latest [--pickup]`, `create`)
 - `sift tasks` (list/create/assign/update/complete/block/reopen/history)
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
@@ -289,9 +292,10 @@ Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, 
 9. Discussion round limit terminates potential infinite loops + parallel blind-review round counting + recursive delegation guard.
 10. Model catalog discovery/sync (Claude, Codex, Antigravity), profile preservation across re-sync, alias/effort validation, and effort-cap/model-allowlist enforcement.
 11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings).
-12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `get_edit_diff` returns branch/patch, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
-13. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration), dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation), private `sift sync bootstrap` generation (LF + `100755` `bootstrap.sh` & `bootstrap.ps1` preserved across subsequent `sync push`/`pull`), and non-blocking debounced `auto_push` after durable local writes (skipping noisy heartbeats/sessions and propagating `SIFT_DATA_DIR`/`SIFT_STATE_DIR`).
-14. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
+12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `verify_command` (rejecting shell operators/`sudo`/`git push`, recording pass & fail exit codes/output) + 1-hop automated peer review (`review_by` running read-only over diff + verify output without further recursion), `get_edit_diff` returns branch/patch/verify/peer-review metadata, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
+13. One-call `get_briefing` (including sealed-review non-disclosure), structured handoffs (`create_handoff` / `get_latest_handoff` / `list_handoffs` with Git branch/SHA auto-detection, supersession, notification, pickup), and live terminal monitor (`sift watch --once` Rich & `--json`).
+14. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration), dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation), private `sift sync bootstrap` generation (LF + `100755` `bootstrap.sh` & `bootstrap.ps1` preserved across subsequent `sync push`/`pull`), and non-blocking debounced `auto_push` after durable local writes (skipping noisy heartbeats/sessions and propagating `SIFT_DATA_DIR`/`SIFT_STATE_DIR`).
+15. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
 
 ### Deliverables
 

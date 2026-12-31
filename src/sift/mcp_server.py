@@ -1,4 +1,4 @@
-"""Stdio MCP server (`sift-mcp`) exposing all 52 Sift tools with strict identity & workspace isolation."""
+"""Stdio MCP server (`sift-mcp`) exposing all 56 Sift tools with strict identity & workspace isolation."""
 
 from __future__ import annotations
 
@@ -44,9 +44,11 @@ def _build_server_instructions(service: SiftService, agent_id: str) -> str:
         f"You are connected to Sift as agent `{agent_id}`.",
         "Sift is a local-first peer collaboration server shared across Google Antigravity, Claude Code, and OpenAI Codex under human direction.",
         "Guidelines:",
-        "- Check `read_inbox`, `get_project_context`, and `list_decisions` when starting work.",
+        "- Start or resume work with one call to `get_briefing` (returns project context, open handoff, unacknowledged inbox messages, tasks, approved decisions, pending reviews, file leases, and notable jobs).",
+        "- Use `create_handoff` when pausing, handing off to another agent, or switching OSes (e.g. Windows <-> Fedora), and `get_latest_handoff(mark_picked_up=True)` when taking over.",
         "- Claim tasks atomically via `claim_task` and acquire advisory leases via `acquire_file_lease` before editing shared files.",
         "- Prefer blind independent reviews (`request_review(..., independent=True)`) and evidence-based disagreement; never optimize for agreement.",
+        "- When delegating code edits with `request_edit`, optionally pass `verify_command` (auto-run tests inside the isolated worktree) and `review_by` (auto-dispatch a peer agent to review the resulting diff).",
         "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`.",
         "- Non-hanging dispatch protocol: pass `wait_seconds=60` on `dispatch_agent` / `request_edit` for quick jobs; if still `queued`/`running`, re-check with `get_dispatch_job(job_id, wait_seconds=60)` at most 2-3 times (never hang indefinitely). For longer jobs, report the `job_id` to the user or continue parallel work, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.",
         f"- Locally discovered models: {model_summary}.",
@@ -155,6 +157,8 @@ def create_mcp_server(
         "list_active_agents",
         "list_file_leases",
         "get_project_status",
+        "get_briefing",
+        "list_handoffs",
         "list_available_models",
         "get_edit_diff",
         "get_dispatch_job",
@@ -1155,6 +1159,114 @@ def create_mcp_server(
         """Summarize workspace activity counts and live background worker configuration."""
         return await _run_tool(workspace, ctx, lambda ws: service.get_project_status(ws=ws))
 
+    @_sift_tool()
+    async def get_briefing(
+        max_messages: int = 10,
+        max_tasks: int = 15,
+        max_decisions: int = 10,
+        max_jobs: int = 10,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """One-call orientation briefing: returns project context, latest open handoff, unacknowledged messages, your/open tasks, approved decisions, pending reviews, active file leases, and notable dispatch jobs."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_briefing(
+                ws=ws,
+                agent_id=agent_id,
+                session_id=session_ids.get(ws.workspace_id),
+                max_messages=max_messages,
+                max_tasks=max_tasks,
+                max_decisions=max_decisions,
+                max_jobs=max_jobs,
+            ),
+        )
+
+    @_sift_tool()
+    async def create_handoff(
+        title: str,
+        summary: str,
+        target_agent: str | None = None,
+        git_branch: str | None = None,
+        git_commit_sha: str | None = None,
+        files_touched: list[str] | None = None,
+        tests_run: list[dict[str, Any] | str] | None = None,
+        blockers: list[str] | None = None,
+        next_steps: list[str] | None = None,
+        recommended_model: str | None = None,
+        recommended_effort: str | None = None,
+        task_ids: list[str] | None = None,
+        thread_id: str | None = None,
+        supersede_previous: bool = True,
+        notify: bool = True,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Create a structured handoff packet (branch/commit, files touched, test results, blockers, next steps) for another agent or OS boot."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.create_handoff(
+                ws=ws,
+                actor=agent_id,
+                title=title,
+                summary=summary,
+                target_agent=target_agent,
+                git_branch=git_branch,
+                git_commit_sha=git_commit_sha,
+                files_touched=files_touched,
+                tests_run=tests_run,
+                blockers=blockers,
+                next_steps=next_steps,
+                recommended_model=recommended_model,
+                recommended_effort=recommended_effort,
+                task_ids=task_ids,
+                thread_id=thread_id,
+                supersede_previous=supersede_previous,
+                notify=notify,
+            ),
+        )
+
+    @_sift_tool()
+    async def get_latest_handoff(
+        target_agent: str | None = None,
+        include_picked_up: bool = False,
+        mark_picked_up: bool = False,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Fetch the latest structured handoff addressed to this agent (or broadcast), optionally marking it picked up."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_latest_handoff(
+                ws=ws,
+                actor=agent_id,
+                target_agent=target_agent,
+                include_picked_up=include_picked_up,
+                mark_picked_up=mark_picked_up,
+            ),
+        )
+
+    @_sift_tool()
+    async def list_handoffs(
+        status: str | None = None,
+        target_agent: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List structured handoff packets in the workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_handoffs(
+                ws=ws, status=status, target_agent=target_agent, limit=limit, offset=offset
+            ),
+        )
+
     # =========================================================================
     # 6. MODEL DISCOVERY, PROFILING & AUTOMATED DISPATCH (7 tools)
     # =========================================================================
@@ -1226,6 +1338,10 @@ def create_mcp_server(
         base_ref: str | None = None,
         target_files: list[str] | None = None,
         acceptance_criteria: list[str] | None = None,
+        verify_command: str | None = None,
+        review_by: str | None = None,
+        review_model: str | None = None,
+        review_effort: str | None = None,
         wait_seconds: float | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
@@ -1252,6 +1368,10 @@ def create_mcp_server(
                 base_ref=base_ref,
                 target_files=target_files,
                 acceptance_criteria=acceptance_criteria,
+                verify_command=verify_command,
+                review_by=review_by,
+                review_model=review_model,
+                review_effort=review_effort,
                 wait_seconds=wait_seconds,
             ),
         )
@@ -1269,11 +1389,15 @@ def create_mcp_server(
         model: str | None = None,
         effort: str | None = None,
         selection_rationale: str | None = None,
+        verify_command: str | None = None,
+        review_by: str | None = None,
+        review_model: str | None = None,
+        review_effort: str | None = None,
         wait_seconds: float | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Create/link a task, validate git base_ref, and dispatch an isolated Git-worktree workspace_edit job."""
+        """Create/link a task, validate git base_ref, and dispatch an isolated Git-worktree workspace_edit job with optional post-edit verify_command and automated peer review_by."""
         return await _run_tool(
             workspace,
             ctx,
@@ -1291,6 +1415,10 @@ def create_mcp_server(
                 model=model,
                 effort=effort,
                 selection_rationale=selection_rationale,
+                verify_command=verify_command,
+                review_by=review_by,
+                review_model=review_model,
+                review_effort=review_effort,
                 wait_seconds=wait_seconds,
             ),
         )

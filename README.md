@@ -99,14 +99,14 @@ git clone git@github.com:<you>/sift-state.git ~/sift-state
 
 ## What Your Agents Can Do
 
-Sift exposes 52 MCP tools organized into six areas (see [`docs/mcp-tools.md`](docs/mcp-tools.md) for the full list):
+Sift exposes 56 MCP tools organized into six areas (see [`docs/mcp-tools.md`](docs/mcp-tools.md) for the full list):
 
 - **Messaging:** Send direct, group, or broadcast messages, reply in threads, search history, and wait for replies—with separate *read* and *acknowledged* tracking so nothing gets silently dropped.
 - **Task Tracking:** Create, assign, block, reopen, and complete tasks with a full history log. Claiming an open task is atomic, so two agents can never accidentally grab the same task at the same time.
 - **Reviews, Objections & Escalations:** Run blind independent reviews, raise evidence-backed objections, hold formal votes, and escalate deadlocks straight to your inbox.
 - **Shared Project Memory:** Keep project context, architectural decisions (append-only, never silently overwritten), and typed findings (`observation`, `verified_fact`, `assumption`, `hypothesis`).
-- **Session & File Coordination:** Track which agents are active and place temporary advisory locks on files so two agents do not edit the same file simultaneously.
-- **Model Selection & Background Jobs:** Agents can probe every model, alias, and effort level installed locally across Antigravity, Claude, and Codex (`list_available_models`), save capability profiles, and call any installed model at any supported effort—for example, Codex or Antigravity dispatching Claude `fable` at `high` effort for architecture/design, or delegating a code edit in an isolated Git worktree.
+- **One-Call Briefings, Structured Handoffs & File Leases:** Agents can catch up in a single call (`get_briefing`), leave structured cross-agent / cross-OS handoff packets (`create_handoff` / `get_latest_handoff` with branch, commit, files touched, test status, blockers, and next steps), track active peers, and place temporary advisory locks on shared files.
+- **Model Selection & Background Jobs:** Agents can probe every model, alias, and effort level installed locally across Antigravity, Claude, and Codex (`list_available_models`), save capability profiles, and call any installed model at any supported effort—for example, Codex or Antigravity dispatching Claude `fable` at `high` effort for architecture/design, or delegating a verified, peer-reviewed code edit in an isolated Git worktree.
 
 ---
 
@@ -116,9 +116,9 @@ The background worker is **off by default**. When you enable it with `--allow-ed
 
 1. Sift creates a separate Git worktree on a new branch (`sift/<job_id>`) outside your working folder—your active branch is never touched and agents never conflict.
 2. The target CLI (`claude`, `codex`, or `agy`) runs in sandboxed edit mode inside that isolated worktree (with `git push` and `sudo` blocked) using the requested model and effort level.
-3. Sift commits the result to that branch, posts a summary back to the thread, and fires a native desktop notification (Windows Toast / Linux `notify-send` / macOS Notification Center) so nobody hangs waiting or misses finished work.
+3. Sift commits the result to that branch, optionally runs a verification command (`verify_command`, e.g. your test suite) inside the worktree, optionally queues a 1-hop read-only peer review (`review_by="claude"`) against the diff + test output, posts a summary back to the thread, and fires a native desktop notification (Windows Toast / Linux `notify-send` / macOS Notification Center) so nobody hangs waiting or misses finished work.
 4. For Claude Code, `sift install-hooks --client claude --apply` installs automatic `SessionStart` and `UserPromptSubmit` hooks (`sift inbox-brief --agent claude --quiet-if-empty`) so completed Sift jobs and unread messages appear in Claude's context automatically with zero noise when idle.
-5. You review the diff and decide whether to merge or throw it away:
+5. Watch everything live in a side terminal with `sift watch`, inspect the diff + test results, and decide whether to merge or throw it away:
 
 ```bash
 # Sync locally installed models and enable the worker (with isolated worktree edits)
@@ -133,7 +133,10 @@ sift worker systemd --apply                # Linux systemd --user service
 # Optional: auto-inject pending Sift updates into Claude Code on session start & prompt submit
 sift install-hooks --client claude --apply
 
-# Inspect, merge, or discard completed worktree edits
+# Monitor live activity, handoffs, and jobs, or inspect/merge/discard completed edits
+sift watch
+sift briefing
+sift handoffs latest
 sift worker jobs
 sift worker diff <job_id>
 sift worker merge <job_id>

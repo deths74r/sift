@@ -25,6 +25,7 @@ from sift.worktree import (
     create_job_worktree,
     finalize_job_worktree,
     remove_job_worktree,
+    run_worktree_verify_command,
     validate_git_workspace,
 )
 
@@ -303,6 +304,10 @@ class DispatchWorker:
             diff_summary = None
             diff_patch = None
             wt_status = None
+            verify_status = None
+            verify_exit_code = None
+            verify_output = None
+            peer_review_job_id = None
 
             if execution_mode == "workspace_edit" and repo_root and wt_path and base_sha:
                 commit_res = finalize_job_worktree(
@@ -318,12 +323,61 @@ class DispatchWorker:
                     diff_summary = commit_res.diff_summary
                     diff_patch = commit_res.diff_patch
                     wt_status = "ready_for_review"
+
+                    # Optional post-edit verification command inside the isolated worktree
+                    if job.verify_command:
+                        vres = run_worktree_verify_command(
+                            worktree_path=wt_path,
+                            command=job.verify_command,
+                            timeout_seconds=min(cfg.worker.job_timeout_seconds, 300),
+                            cancel_event=cancel_ev,
+                        )
+                        verify_status = vres.status
+                        verify_exit_code = vres.exit_code
+                        verify_output = vres.output
+
+                    # Optional pre-authorized 1-hop read-only peer review of the committed diff
+                    if job.review_by:
+                        try:
+                            enriched_job = job.model_copy(
+                                update={
+                                    "worktree_branch": wt_branch,
+                                    "worktree_commit_sha": wt_commit_sha,
+                                    "worktree_status": wt_status,
+                                    "changed_files": changed_files,
+                                    "diff_summary": diff_summary,
+                                    "diff_patch": diff_patch,
+                                }
+                            )
+                            pr_job = self.service.enqueue_peer_review_for_edit_job(
+                                ws=ws,
+                                edit_job=enriched_job,
+                                diff_summary=diff_summary,
+                                diff_patch=diff_patch,
+                                changed_files=changed_files,
+                                verify_status=verify_status,
+                                verify_exit_code=verify_exit_code,
+                                verify_output=verify_output,
+                            )
+                            if pr_job is not None:
+                                peer_review_job_id = pr_job.id
+                        except SiftError as pr_exc:
+                            log_event(
+                                logger,
+                                logging.WARNING,
+                                "Auto peer review enqueue failed",
+                                job_id=job.id,
+                                review_by=job.review_by,
+                                error=str(pr_exc),
+                            )
                 else:
                     # Clean up empty no-op worktree automatically
                     remove_job_worktree(repo_root, wt_path, wt_branch, delete_branch=True)
                     diff_summary = commit_res.diff_summary
                     diff_patch = ""
                     wt_status = "cleaned"
+                    if job.verify_command:
+                        verify_status = "skipped"
 
                 # Append note to linked task history
                 if job.task_id:
@@ -336,6 +390,9 @@ class DispatchWorker:
                         commit_sha=wt_commit_sha,
                         changed_files=changed_files,
                         worktree_status=wt_status,
+                        verify_status=verify_status,
+                        verify_exit_code=verify_exit_code,
+                        peer_review_job_id=peer_review_job_id,
                     )
 
             # Post result back to Sift with idempotency key `dispatch:<job.id>`
@@ -348,6 +405,10 @@ class DispatchWorker:
                 changed_files=changed_files,
                 diff_summary=diff_summary,
                 wt_status=wt_status,
+                verify_status=verify_status,
+                verify_exit_code=verify_exit_code,
+                verify_output=verify_output,
+                peer_review_job_id=peer_review_job_id,
             )
 
             now = utc_now_iso()
@@ -363,6 +424,10 @@ class DispatchWorker:
                         changed_files_json = ?,
                         diff_summary = ?,
                         diff_patch = ?,
+                        verify_status = ?,
+                        verify_exit_code = ?,
+                        verify_output = ?,
+                        peer_review_job_id = ?,
                         finished_at = ?,
                         updated_at = ?
                     WHERE id = ?
@@ -375,6 +440,10 @@ class DispatchWorker:
                         json.dumps(changed_files),
                         diff_summary,
                         diff_patch,
+                        verify_status,
+                        verify_exit_code,
+                        verify_output,
+                        peer_review_job_id,
                         now,
                         now,
                         job.id,
@@ -440,6 +509,9 @@ class DispatchWorker:
         commit_sha: str | None,
         changed_files: list[str],
         worktree_status: str,
+        verify_status: str | None = None,
+        verify_exit_code: int | None = None,
+        peer_review_job_id: str | None = None,
     ) -> None:
         self.service.db.run_write(
             lambda conn: self.service._record_task_event(
@@ -454,6 +526,9 @@ class DispatchWorker:
                     "worktree_commit_sha": commit_sha,
                     "changed_files": changed_files,
                     "worktree_status": worktree_status,
+                    "verify_status": verify_status,
+                    "verify_exit_code": verify_exit_code,
+                    "peer_review_job_id": peer_review_job_id,
                 },
             )
         )
@@ -468,6 +543,10 @@ class DispatchWorker:
         changed_files: list[str],
         diff_summary: str | None,
         wt_status: str | None,
+        verify_status: str | None = None,
+        verify_exit_code: int | None = None,
+        verify_output: str | None = None,
+        peer_review_job_id: str | None = None,
     ) -> str:
         idemp_key = f"dispatch:{job.id}"
 
@@ -518,6 +597,21 @@ class DispatchWorker:
                         f"- Branch: `{wt_branch}`",
                         f"- Commit: `{wt_commit_sha}`",
                         f"- Changed files ({len(changed_files)}): {', '.join(changed_files)}",
+                    ]
+                )
+                if job.verify_command:
+                    meta_lines.append(
+                        f"- Verification (`{job.verify_command}`): **{verify_status}** (exit={verify_exit_code})"
+                    )
+                    if verify_output:
+                        snippet = verify_output.strip().splitlines()[-8:]
+                        meta_lines.append("  ```text\n  " + "\n  ".join(snippet) + "\n  ```")
+                if peer_review_job_id:
+                    meta_lines.append(
+                        f"- Automated peer review queued: `{peer_review_job_id}` (reviewer: `{job.review_by}`)"
+                    )
+                meta_lines.extend(
+                    [
                         f"- Inspect diff: `sift worker diff {job.id}`",
                         f"- Merge safely: `sift worker merge {job.id}`",
                         f"- Discard: `sift worker discard {job.id}`",
@@ -526,6 +620,12 @@ class DispatchWorker:
             elif diff_summary:
                 meta_lines.append(f"- Result: {diff_summary}")
             body_parts.append("\n".join(meta_lines))
+        elif job.reviewed_edit_job_id:
+            body_parts.append(
+                f"\n---\nPeer review of edit job `{job.reviewed_edit_job_id}` "
+                f"(inspect diff: `sift worker diff {job.reviewed_edit_job_id}`, "
+                f"merge: `sift worker merge {job.reviewed_edit_job_id}`)"
+            )
 
         msg_res = self.service.send_message(
             ws=ws,

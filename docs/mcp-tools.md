@@ -1,4 +1,4 @@
-# Sift MCP Tool Reference (52 Tools)
+# Sift MCP Tool Reference (56 Tools)
 
 Every `sift-mcp` tool accepts an optional `workspace: str | None = None` parameter and returns a uniform JSON envelope:
 
@@ -29,16 +29,20 @@ Every `sift-mcp` tool accepts an optional `workspace: str | None = None` paramet
 - `record_finding` (`observation` | `verified_fact` | `assumption` | `hypothesis`), `search_knowledge`.
 - `get_project_context`, `update_project_context`.
 
-## 5. Coordination (8)
+## 5. Coordination, Briefings & Structured Handoffs (12)
 - `register_session`, `heartbeat`, `list_active_agents`.
 - `acquire_file_lease`, `renew_file_lease`, `release_file_lease`, `list_file_leases` (advisory locks for cooperating agents).
 - `get_project_status`.
+- `get_briefing`: One-call orientation briefing returning project context, latest open handoff, unacknowledged messages, assigned/open tasks, approved decisions, pending reviews, active leases, and notable dispatch jobs.
+- `create_handoff`: Create a structured handoff packet (auto-detecting Git branch/commit, OS/machine label, files touched, tests run, blockers, next steps, recommended model/effort) and optionally notify the target agent.
+- `get_latest_handoff`: Fetch the latest open handoff addressed to this agent (or broadcast), optionally marking it `picked_up`.
+- `list_handoffs`: List handoff history for the workspace.
 
 ## 6. Model Discovery, Capability Profiling & Automated Dispatch (7)
 - `list_available_models`: Local catalogs across Antigravity/Claude/Codex, stored profiles, `unprofiled_main_models`, provider probe status, and live worker status/allowlists.
 - `upsert_model_profile`: Save researched capability metadata into SQLite (preserved across re-syncs).
-- `dispatch_agent`: Enqueue `read_only_review`, `independent_review`, or `workspace_edit` job with explicit model/effort validation and optional `wait_seconds` (<= 120s).
-- `request_edit`: Create/link task, validate git `base_ref` and `target_files`, and enqueue an isolated Git-worktree `workspace_edit` job.
-- `get_edit_diff`: Retrieve `worktree_branch`, `worktree_commit_sha`, `worktree_status`, `changed_files`, `diff_summary`, and `diff_patch`.
+- `dispatch_agent`: Enqueue `read_only_review`, `independent_review`, or `workspace_edit` job with explicit model/effort validation, optional `verify_command` / `review_by` (for `workspace_edit`), and optional `wait_seconds` (<= 120s).
+- `request_edit`: Create/link task, validate git `base_ref` and `target_files`, and enqueue an isolated Git-worktree `workspace_edit` job with optional post-edit `verify_command` (runs inside the worktree with `shell=False`) and automated 1-hop read-only peer review (`review_by`, `review_model`, `review_effort`).
+- `get_edit_diff`: Retrieve `worktree_branch`, `worktree_commit_sha`, `worktree_status`, `changed_files`, `diff_summary`, `diff_patch`, `verify_status`/`verify_output`, and `peer_review_job_id`.
 - `get_dispatch_job`: Fetch job status/result with optional `wait_seconds` (<= 120s).
 - `list_dispatch_jobs`: List dispatch jobs for the workspace.

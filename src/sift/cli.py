@@ -32,6 +32,7 @@ from sift.models import error_envelope, ok_envelope, serialize_data
 from sift.paths import check_private_permissions, resolve_paths
 from sift.service import SiftService, is_pid_alive
 from sift.sync import GitSyncService, install_sync_hooks
+from sift.watch import collect_watch_snapshot, run_watch_loop
 from sift.worker import DispatchWorker
 from sift.workspace import ResolvedWorkspace, canonicalize_path, compute_workspace_id
 
@@ -61,6 +62,7 @@ escalations_app = typer.Typer(help="Inspect and resolve human escalations.")
 models_app = typer.Typer(help="Discover, sync, and profile local models across providers.")
 worker_app = typer.Typer(help="Manage the background dispatch worker and isolated worktree edits.")
 sync_app = typer.Typer(help="Sync Sift SQLite state across OS boots or machines via a private Git repo.")
+handoffs_app = typer.Typer(help="Create, inspect, and pick up structured cross-agent / cross-OS handoffs.")
 
 app.add_typer(tasks_app, name="tasks")
 app.add_typer(reviews_app, name="reviews")
@@ -70,6 +72,7 @@ app.add_typer(escalations_app, name="escalations")
 app.add_typer(models_app, name="models")
 app.add_typer(worker_app, name="worker")
 app.add_typer(sync_app, name="sync")
+app.add_typer(handoffs_app, name="handoffs")
 
 
 @dataclass
@@ -167,6 +170,187 @@ def cmd_status(ctx: typer.Context) -> None:
         console.print(table)
 
     _emit(cli, data, _render)
+
+
+@app.command("briefing")
+def cmd_briefing(
+    ctx: typer.Context,
+    agent: str | None = typer.Option(None, "--agent", "-a", help="Agent identity (defaults to human admin)."),
+) -> None:
+    """Show a one-call orientation briefing (context, open handoff, inbox, tasks, decisions, leases, jobs)."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        target = agent or svc.config.human_admin_id
+        data = svc.get_briefing(cli.resolved_workspace(), agent_id=target)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        c = d["counts"]
+        lines = [
+            f"Agent: [cyan]{d['agent_id']}[/cyan] | Project: [bold]{d['workspace']['project_name']}[/bold]",
+            f"Unread msgs: {c['unacknowledged_messages']} | My tasks: {c['my_tasks']} | Open tasks: {c['open_unclaimed_tasks']} | Pending reviews: {c['pending_reviews']} | Ready edits: {c['ready_edit_jobs']} | Active leases: {c['active_file_leases']}",
+        ]
+        ho = d.get("latest_handoff")
+        if ho is not None:
+            lines.append(
+                f"Latest handoff: [green]{ho.id}[/green] — {ho.title} (from {ho.created_by}, branch={ho.git_branch or 'n/a'})"
+            )
+        if d["project_context"].get("summary"):
+            lines.append(f"Context: {d['project_context']['summary'][:160]}")
+        console.print(Panel("\n".join(lines), title="Sift Briefing"))
+        if d["unacknowledged_messages"]:
+            t = Table(title="Unacknowledged Messages")
+            t.add_column("ID", style="dim")
+            t.add_column("From", style="cyan")
+            t.add_column("Summary")
+            for m in d["unacknowledged_messages"]:
+                t.add_row(m["id"], m["sender"], (m["subject"] or m["body"]).replace("\n", " ")[:90])
+            console.print(t)
+        if d["notable_jobs"]:
+            jt = Table(title="Notable Dispatch Jobs")
+            jt.add_column("ID", style="dim")
+            jt.add_column("Agent", style="cyan")
+            jt.add_column("Status")
+            jt.add_column("Worktree")
+            jt.add_column("Verify")
+            jt.add_column("Peer Review")
+            for j in d["notable_jobs"]:
+                jt.add_row(
+                    j["id"],
+                    j["target_agent"],
+                    j["status"],
+                    j.get("worktree_status") or "-",
+                    j.get("verify_status") or "-",
+                    j.get("peer_review_job_id") or "-",
+                )
+            console.print(jt)
+
+    _emit(cli, data, _render)
+
+
+@app.command("watch")
+def cmd_watch(
+    ctx: typer.Context,
+    interval: float = typer.Option(2.0, "--interval", "-n", help="Refresh interval in seconds."),
+    once: bool = typer.Option(False, "--once", help="Render a single dashboard snapshot and exit."),
+    all_workspaces: bool = typer.Option(False, "--all-workspaces", help="Show dispatch jobs across all workspaces."),
+) -> None:
+    """Live Rich terminal monitor for agents, jobs, blind reviews, leases, handoffs, and sync status."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    ws = cli.resolved_workspace()
+    if cli.json_output:
+        snap = collect_watch_snapshot(svc, ws, all_workspaces=all_workspaces)
+        _emit(cli, snap)
+        return
+    run_watch_loop(svc, ws, console=console, interval=interval, once=once, all_workspaces=all_workspaces)
+
+
+@handoffs_app.command("list")
+def cmd_handoffs_list(
+    ctx: typer.Context,
+    status: str | None = typer.Option(None, "--status", help="open | picked_up | superseded"),
+    target: str | None = typer.Option(None, "--target", help="Filter by target agent."),
+    limit: int = typer.Option(20, "--limit"),
+) -> None:
+    """List structured handoff packets in this workspace."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    data = svc.list_handoffs(cli.resolved_workspace(), status=status, target_agent=target, limit=limit)
+
+    def _render(d: dict[str, Any]) -> None:
+        t = Table(title="Structured Handoffs")
+        t.add_column("ID", style="dim")
+        t.add_column("From -> To", style="cyan")
+        t.add_column("OS / Label")
+        t.add_column("Branch")
+        t.add_column("Status")
+        t.add_column("Title")
+        for h in d["handoffs"]:
+            t.add_row(
+                h.id,
+                f"{h.created_by} -> {h.target_agent or 'any'}",
+                h.machine_label or h.source_os or "-",
+                h.git_branch or "-",
+                h.status,
+                h.title,
+            )
+        console.print(t)
+
+    _emit(cli, data, _render)
+
+
+@handoffs_app.command("latest")
+def cmd_handoffs_latest(
+    ctx: typer.Context,
+    target: str | None = typer.Option(None, "--target", help="Target agent (defaults to human admin)."),
+    include_picked_up: bool = typer.Option(False, "--include-picked-up"),
+    pickup: bool = typer.Option(False, "--pickup", help="Mark the handoff as picked up."),
+) -> None:
+    """Show the latest open handoff packet for this workspace."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    actor = target or svc.config.human_admin_id
+    ho = svc.get_latest_handoff(
+        cli.resolved_workspace(),
+        actor=actor,
+        target_agent=actor,
+        include_picked_up=include_picked_up,
+        mark_picked_up=pickup,
+    )
+
+    def _render(h: Any) -> None:
+        if h is None:
+            console.print("[dim]No matching handoff found.[/dim]")
+            return
+        lines = [
+            f"From: [cyan]{h.created_by}[/cyan] -> [cyan]{h.target_agent or 'any'}[/cyan] | Status: {h.status}",
+            f"Origin: {h.machine_label or h.source_os or '-'} | Branch: {h.git_branch or '-'} @ {(h.git_commit_sha or '')[:12] or '-'}",
+            "",
+            h.summary,
+        ]
+        if h.files_touched:
+            lines.append("\nFiles touched: " + ", ".join(h.files_touched))
+        if h.blockers:
+            lines.append("\nBlockers:\n" + "\n".join(f"- {b}" for b in h.blockers))
+        if h.next_steps:
+            lines.append("\nNext steps:\n" + "\n".join(f"- {s}" for s in h.next_steps))
+        console.print(Panel("\n".join(lines), title=f"Handoff {h.id} — {h.title}"))
+
+    _emit(cli, ho, _render)
+
+
+@handoffs_app.command("create")
+def cmd_handoffs_create(
+    ctx: typer.Context,
+    title: str = typer.Option(..., "--title", "-t"),
+    summary: str = typer.Option(..., "--summary", "-s"),
+    target: str | None = typer.Option(None, "--target", help="Target agent (antigravity|claude|codex|any)."),
+    next_step: list[str] = typer.Option([], "--next-step", help="Repeatable next step."),
+    blocker: list[str] = typer.Option([], "--blocker", help="Repeatable blocker."),
+    file_touched: list[str] = typer.Option([], "--file", help="Repeatable touched file path."),
+) -> None:
+    """Create a structured handoff packet for another agent or OS boot."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        ho = svc.create_handoff(
+            ws=cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            title=title,
+            summary=summary,
+            target_agent=target,
+            files_touched=file_touched or None,
+            blockers=blocker or None,
+            next_steps=next_step or None,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, ho, lambda h: console.print(f"[green]Created handoff[/green] {h.id} ({h.title})"))
 
 
 @app.command("agents")
@@ -1049,6 +1233,10 @@ def cmd_worker_enqueue(
     model: str | None = typer.Option(None, "--model"),
     effort: str | None = typer.Option(None, "--effort"),
     base_ref: str | None = typer.Option(None, "--base-ref"),
+    verify_command: str | None = typer.Option(None, "--verify-command", help="Optional test command to run in the isolated worktree after edits."),
+    review_by: str | None = typer.Option(None, "--review-by", help="Optional peer agent to auto-review the committed edit diff."),
+    review_model: str | None = typer.Option(None, "--review-model"),
+    review_effort: str | None = typer.Option(None, "--review-effort"),
 ) -> None:
     cli = _get_cli_ctx(ctx)
     try:
@@ -1062,6 +1250,10 @@ def cmd_worker_enqueue(
             model=model,
             effort=effort,
             base_ref=base_ref,
+            verify_command=verify_command,
+            review_by=review_by,
+            review_model=review_model,
+            review_effort=review_effort,
         )
     except SiftError as exc:
         _handle_error(cli, exc)
@@ -1089,9 +1281,12 @@ def cmd_worker_jobs(
         table.add_column("Status")
         table.add_column("Model/Effort")
         table.add_column("Worktree")
+        table.add_column("Verify")
+        table.add_column("Peer Review")
         for j in d["jobs"]:
             me = f"{j.model or 'default'}/{j.effort or '-'}"
-            table.add_row(j.id, j.target_agent, j.job_type, j.status, me, j.worktree_status or "-")
+            pr = j.peer_review_job_id or (f"-> {j.reviewed_edit_job_id}" if j.reviewed_edit_job_id else "-")
+            table.add_row(j.id, j.target_agent, j.job_type, j.status, me, j.worktree_status or "-", j.verify_status or "-", pr)
         console.print(table)
 
     _emit(cli, data, _render)
@@ -1108,16 +1303,27 @@ def cmd_worker_diff(ctx: typer.Context, job_id: str) -> None:
         return
 
     def _render(d: dict[str, Any]) -> None:
+        extra: list[str] = []
+        if d.get("verify_command"):
+            extra.append(
+                f"Verify (`{d['verify_command']}`): {d.get('verify_status') or 'pending'} (exit={d.get('verify_exit_code')})"
+            )
+        if d.get("peer_review_job_id"):
+            extra.append(f"Peer review ({d.get('review_by')}): {d['peer_review_job_id']}")
+        extra_block = ("\n" + "\n".join(extra)) if extra else ""
         console.print(
             Panel(
                 f"Branch: [cyan]{d['worktree_branch']}[/cyan]\n"
                 f"Commit: {d['worktree_commit_sha']}\n"
                 f"Status: {d['worktree_status']}\n"
-                f"Changed files: {', '.join(d['changed_files'])}\n\n"
+                f"Changed files: {', '.join(d['changed_files'])}"
+                f"{extra_block}\n\n"
                 f"{d['diff_summary'] or ''}",
                 title=f"Edit Diff — {d['job_id']}",
             )
         )
+        if d.get("verify_output"):
+            console.print(Panel(d["verify_output"][:2000], title="Verification Output"))
         if d["diff_patch"]:
             typer.echo(d["diff_patch"])
 
