@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# Sift Exact-Version Installer for Linux (e.g. Fedora) and macOS
+#
+# Installs the exact locked version of Sift from this repository so dual-boot
+# and multi-machine setups stay 100% schema- and version-compatible with `sift sync`.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+CLIENTS="auto"
+INSTALL_HOOKS="auto"
+SYNC_REMOTE=""
+SYNC_BRANCH="main"
+SYNC_LABEL=""
+SYNC_AUTO_PUSH="1"
+ENABLE_WORKER="0"
+ALLOW_EDITS="0"
+WORKSPACE_BASE=""
+SKIP_SERVICE="0"
+DRY_RUN="0"
+WORKER_AGENTS=()
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/install.sh [OPTIONS]
+
+Installs the exact version of Sift from this repository, configures detected
+local AI coding clients (with backups), syncs installed models, and optionally
+connects cross-OS private Git sync and the background dispatch worker.
+
+Options:
+  --clients <mode>          Clients to configure: auto (default), all, none, or
+                            comma-separated list (antigravity,claude,claude-desktop,codex)
+  --hooks / --no-hooks      Install or skip Claude Code auto-check hooks (default: auto)
+  --sync-remote <git_url>   Initialize private Git sync and pull existing state if present
+  --sync-label <label>      OS/machine label for sync (default: auto-detected e.g. fedora-45)
+  --sync-branch <branch>    Git branch for sync repo (default: main)
+  --no-auto-push            Disable debounced background auto-push during sync init
+  --enable-worker           Enable the background dispatch worker and OS service (systemd --user)
+  --allow-edits             Opt in to isolated Git-worktree edits (implies --enable-worker)
+  --agent <id>              Allowlisted worker agent (repeatable: antigravity|claude|codex)
+  --workspace-base <dir>    Allowed base directory for worker jobs (default: ~/repos or ~)
+  --skip-service            Configure worker without enabling/starting systemd --user service
+  --dry-run                 Preview actions without making changes
+  -h, --help                Show this help message
+
+Examples:
+  # Standard install (auto-detect clients, sync models)
+  ./scripts/install.sh
+
+  # Dual-boot Fedora install matching an existing Windows Sift setup
+  ./scripts/install.sh \
+    --sync-remote git@github.com:<you>/sift-state.git \
+    --sync-label fedora-45 \
+    --enable-worker --allow-edits --workspace-base ~/repos
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --clients)
+      CLIENTS="${2:?Missing value for --clients}"
+      shift 2
+      ;;
+    --hooks)
+      INSTALL_HOOKS="yes"
+      shift
+      ;;
+    --no-hooks)
+      INSTALL_HOOKS="no"
+      shift
+      ;;
+    --sync-remote)
+      SYNC_REMOTE="${2:?Missing value for --sync-remote}"
+      shift 2
+      ;;
+    --sync-label)
+      SYNC_LABEL="${2:?Missing value for --sync-label}"
+      shift 2
+      ;;
+    --sync-branch)
+      SYNC_BRANCH="${2:?Missing value for --sync-branch}"
+      shift 2
+      ;;
+    --no-auto-push)
+      SYNC_AUTO_PUSH="0"
+      shift
+      ;;
+    --enable-worker)
+      ENABLE_WORKER="1"
+      shift
+      ;;
+    --allow-edits)
+      ENABLE_WORKER="1"
+      ALLOW_EDITS="1"
+      shift
+      ;;
+    --agent)
+      WORKER_AGENTS+=("${2:?Missing value for --agent}")
+      shift 2
+      ;;
+    --workspace-base)
+      WORKSPACE_BASE="${2:?Missing value for --workspace-base}"
+      shift 2
+      ;;
+    --skip-service)
+      SKIP_SERVICE="1"
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown option '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+run_cmd() {
+  if [[ "$DRY_RUN" == "1" ]]; then
+    printf '[dry-run]'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+detect_os_label() {
+  if [[ -r /etc/os-release ]]; then
+    local id version_id
+    id="$(. /etc/os-release && printf '%s' "${ID:-linux}")"
+    version_id="$(. /etc/os-release && printf '%s' "${VERSION_ID:-}")"
+    if [[ -n "$version_id" ]]; then
+      printf '%s-%s' "$id" "$version_id"
+      return
+    fi
+    printf '%s' "$id"
+    return
+  fi
+  uname -s | tr '[:upper:]' '[:lower:]'
+}
+
+if [[ ! -f "$REPO_ROOT/pyproject.toml" ]]; then
+  echo "Error: pyproject.toml not found in $REPO_ROOT. Run this script from inside the sift repository." >&2
+  exit 1
+fi
+
+export PATH="$HOME/.local/bin:$PATH"
+
+echo "==> Installing exact Sift build from $REPO_ROOT"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "==> 'uv' not found; installing uv via official Astral installer..."
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "[dry-run] curl -LsSf https://astral.sh/uv/install.sh | sh"
+  else
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"
+  fi
+fi
+
+run_cmd uv tool install --editable --force "$REPO_ROOT"
+
+SIFT_BIN="$(command -v sift || printf '%s' "$HOME/.local/bin/sift")"
+
+# Determine which MCP clients to configure
+SELECTED_CLIENTS=()
+if [[ "$CLIENTS" == "none" ]]; then
+  SELECTED_CLIENTS=()
+elif [[ "$CLIENTS" == "all" ]]; then
+  SELECTED_CLIENTS=(antigravity claude claude-desktop codex)
+elif [[ "$CLIENTS" == "auto" ]]; then
+  if command -v agy >/dev/null 2>&1 || [[ -d "$HOME/.gemini" ]]; then
+    SELECTED_CLIENTS+=(antigravity)
+  fi
+  if command -v claude >/dev/null 2>&1 || [[ -f "$HOME/.claude.json" ]] || [[ -d "$HOME/.claude" ]]; then
+    SELECTED_CLIENTS+=(claude)
+  fi
+  if [[ -d "$HOME/.config/Claude" ]] || [[ -d "$HOME/Library/Application Support/Claude" ]]; then
+    SELECTED_CLIENTS+=(claude-desktop)
+  fi
+  if command -v codex >/dev/null 2>&1 || [[ -d "$HOME/.codex" ]]; then
+    SELECTED_CLIENTS+=(codex)
+  fi
+else
+  IFS=',' read -r -a SELECTED_CLIENTS <<< "$CLIENTS"
+fi
+
+if [[ ${#SELECTED_CLIENTS[@]} -gt 0 ]]; then
+  echo "==> Configuring MCP clients: ${SELECTED_CLIENTS[*]}"
+  for client in "${SELECTED_CLIENTS[@]}"; do
+    client="$(printf '%s' "$client" | tr -d '[:space:]')"
+    [[ -z "$client" ]] && continue
+    run_cmd "$SIFT_BIN" install --client "$client" --apply
+  done
+else
+  echo "==> No MCP clients selected/detected (you can run 'sift install --client all --apply' later)."
+fi
+
+# Claude Code auto-check hooks
+SHOULD_INSTALL_HOOKS="0"
+if [[ "$INSTALL_HOOKS" == "yes" ]]; then
+  SHOULD_INSTALL_HOOKS="1"
+elif [[ "$INSTALL_HOOKS" == "auto" ]]; then
+  if command -v claude >/dev/null 2>&1 || [[ -d "$HOME/.claude" ]]; then
+    SHOULD_INSTALL_HOOKS="1"
+  fi
+fi
+
+if [[ "$SHOULD_INSTALL_HOOKS" == "1" ]]; then
+  echo "==> Installing Claude Code SessionStart & UserPromptSubmit Sift hooks"
+  run_cmd "$SIFT_BIN" install-hooks --client claude --apply
+fi
+
+echo "==> Syncing locally installed model catalogs"
+run_cmd "$SIFT_BIN" models sync
+
+# Optional private Git sync
+if [[ -n "$SYNC_REMOTE" ]]; then
+  if [[ -z "$SYNC_LABEL" ]]; then
+    SYNC_LABEL="$(detect_os_label)"
+  fi
+  echo "==> Initializing private Git sync (label=$SYNC_LABEL, branch=$SYNC_BRANCH)"
+  SYNC_INIT_ARGS=(sync init --remote "$SYNC_REMOTE" --branch "$SYNC_BRANCH" --label "$SYNC_LABEL")
+  if [[ "$SYNC_AUTO_PUSH" == "1" ]]; then
+    SYNC_INIT_ARGS+=(--auto-push)
+  fi
+  run_cmd "$SIFT_BIN" "${SYNC_INIT_ARGS[@]}"
+  echo "==> Pulling latest remote Sift snapshot (if remote already has data)"
+  run_cmd "$SIFT_BIN" sync pull --if-newer
+  echo "==> Installing OS login-pull / shutdown-push sync hooks"
+  run_cmd "$SIFT_BIN" sync hooks --apply
+  if [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+    echo "==> Enabling systemd --user sift-sync.service"
+    if [[ "$DRY_RUN" == "1" ]]; then
+      echo "[dry-run] systemctl --user enable --now sift-sync.service"
+    else
+      systemctl --user daemon-reload || true
+      systemctl --user enable --now sift-sync.service || echo "Note: Could not enable systemd --user unit in this session; run 'systemctl --user enable --now sift-sync.service' from a normal desktop/login shell."
+    fi
+  fi
+fi
+
+# Optional background dispatch worker
+if [[ "$ENABLE_WORKER" == "1" ]]; then
+  if [[ -z "$WORKSPACE_BASE" ]]; then
+    if [[ -d "$HOME/repos" ]]; then
+      WORKSPACE_BASE="$HOME/repos"
+    else
+      WORKSPACE_BASE="$HOME"
+    fi
+  fi
+  if [[ ${#WORKER_AGENTS[@]} -eq 0 ]]; then
+    command -v agy >/dev/null 2>&1 && WORKER_AGENTS+=(antigravity)
+    command -v claude >/dev/null 2>&1 && WORKER_AGENTS+=(claude)
+    command -v codex >/dev/null 2>&1 && WORKER_AGENTS+=(codex)
+    if [[ ${#WORKER_AGENTS[@]} -eq 0 ]]; then
+      WORKER_AGENTS=(antigravity claude codex)
+    fi
+  fi
+  WORKER_ARGS=(worker enable --allow-workspace-base "$WORKSPACE_BASE")
+  for agent in "${WORKER_AGENTS[@]}"; do
+    WORKER_ARGS+=(--agent "$agent")
+  done
+  if [[ "$ALLOW_EDITS" == "1" ]]; then
+    WORKER_ARGS+=(--allow-edits)
+  fi
+  echo "==> Enabling background dispatch worker (agents=${WORKER_AGENTS[*]}, base=$WORKSPACE_BASE, allow_edits=$ALLOW_EDITS)"
+  run_cmd "$SIFT_BIN" "${WORKER_ARGS[@]}"
+
+  if [[ "$SKIP_SERVICE" != "1" ]] && [[ "$(uname -s)" == "Linux" ]]; then
+    echo "==> Installing systemd --user background worker service"
+    run_cmd "$SIFT_BIN" worker systemd --apply
+    if command -v systemctl >/dev/null 2>&1; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        echo "[dry-run] systemctl --user enable --now sift-worker.service"
+      else
+        systemctl --user daemon-reload || true
+        systemctl --user enable --now sift-worker.service || echo "Note: Run 'systemctl --user enable --now sift-worker.service' in a normal login shell to start the worker."
+      fi
+    fi
+  fi
+fi
+
+echo "==> Running sift doctor"
+run_cmd "$SIFT_BIN" doctor
+
+cat <<EOF
+
+Done! Sift is installed from this exact repository ($REPO_ROOT).
+
+Helpful commands:
+  sift doctor
+  sift models list
+  sift worker status
+  sift sync status
+
+Note: Make sure "$HOME/.local/bin" is in your shell PATH, then restart any open
+desktop apps or terminal agent sessions so they pick up the Sift MCP server.
+EOF

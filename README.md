@@ -49,7 +49,36 @@ Each desktop app and CLI client (Antigravity Desktop + `agy`, Claude Desktop + C
 
 ## Installation & Setup
 
-To install, configure, or rebuild Sift for your machine and coding clients, follow (or hand your coding agent) the complete setup prompt in **[`sift_replication_prompt.md`](sift_replication_prompt.md)**.
+### Option 1: Install this exact build (Recommended — required for dual-boot / multi-machine sync)
+
+Clone this repository and run the installer for your OS. Using the exact same repository across machines guarantees identical database schemas, workspace IDs, and `sift sync` compatibility (and if your machine has non-standard client paths, you can simply tell your coding agent to clone this repo and run the installer):
+
+**Linux (e.g. Fedora) / macOS:**
+```bash
+git clone https://github.com/deths74r/sift.git
+cd sift
+./scripts/install.sh
+
+# Or wire up dual-boot sync + background worker + systemd --user in one step:
+./scripts/install.sh \
+  --sync-remote git@github.com:<you>/sift-state.git \
+  --sync-label fedora-45 \
+  --enable-worker --allow-edits --workspace-base ~/repos
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/deths74r/sift.git
+cd sift
+.\scripts\install.ps1
+
+# Or wire up sync + background worker + Windows Task Scheduler in one step:
+.\scripts\install.ps1 -SyncRemote "git@github.com:<you>/sift-state.git" -SyncLabel "windows-11" -EnableWorker -AllowEdits -WorkspaceBase "$HOME\Documents\repos"
+```
+
+### Option 2: Build your own version from scratch
+
+If you want your coding agent to build or customize Sift from scratch for your environment, hand it the complete prompt in **[`sift_replication_prompt.md`](sift_replication_prompt.md)**. *(Once built on your first machine, install that same repo onto any additional OS or computer using `scripts/install.sh` / `scripts/install.ps1` rather than re-running the prompt.)*
 
 ---
 

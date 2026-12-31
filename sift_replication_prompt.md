@@ -1,5 +1,7 @@
 # Project: sift
 
+> **Already built Sift on another OS or machine?** Do **not** re-run this prompt on your second machine—regenerating the codebase from scratch can introduce subtle schema, migration, or `workspace_id` differences that break `sift sync`. Instead, push or copy your existing `sift` repository and run `./scripts/install.sh` (Linux/macOS) or `.\scripts\install.ps1` (Windows) so every OS runs the exact same locked build.
+
 Build a production-quality, local-first, vendor-independent Model Context Protocol (MCP) collaboration service called **`sift`** that enables multiple AI coding agents—**Google Antigravity** (desktop app + `agy` CLI), **Anthropic Claude Code CLI** (`claude`), and **OpenAI Codex CLI** (`codex`)—to communicate, coordinate development, independently review each other's work without anchoring bias, maintain persistent institutional memory, select the optimal local model for each job, wake each other automatically for read-only reviews, and optionally delegate isolated Git-worktree code edits with sandboxed test execution—all under human direction.
 
 Build the complete working application. You are responsible for architecture, implementation, database migrations, automated tests, documentation, local client integrations, and end-to-end verification.
@@ -263,6 +265,10 @@ Allow the human administrator to post messages, assign tasks, resolve objections
 - In Codex's `[mcp_servers.sift]` TOML block, include `default_tools_approval_mode = "approve"` so Codex CLI and ChatGPT/Codex Desktop do not prompt for confirmation on every local Sift tool call (document how users can optionally set `approval_mode = "prompt"` per tool for `dispatch_agent` / `request_edit`).
 - Make `sift install` idempotent with `--dry-run` default, timestamped backups of any modified config file, graceful handling of empty/0-byte JSON config files, safe TOML section replacement that never unescapes Windows path backslashes, and strict preservation of all existing MCP servers, settings, and credentials.
 - Generate concise, reusable instruction templates (`AGENTS.md`, `CLAUDE.md`, and Antigravity workspace rule) instructing agents to check inbox, load context, respect approved decisions, claim tasks atomically, lease shared files, communicate blockers, request blind independent reviews with model-aware dispatch, challenge flawed conclusions with evidence, delegate isolated worktree edits via `request_edit` / `get_edit_diff` when enabled, record epistemic findings, and clean up leases/tasks on completion.
+- Provide deterministic exact-version install scripts for moving this built repository onto another OS or machine without regenerating the code:
+  - `scripts/install.sh` (Linux/Fedora/macOS — enforce LF line endings via `.gitattributes` `*.sh text eol=lf` so Windows checkouts/pushes never break Linux execution)
+  - `scripts/install.ps1` (Windows PowerShell 5.1+/7+)
+  - Both scripts install the locked repo via `uv tool install --editable --force`, auto-detect installed MCP clients (with backups), install Claude Code hooks, sync local models, optionally initialize private Git sync (`--sync-remote`, pulling existing snapshots with `sift sync pull --if-newer` and installing OS sync hooks), optionally enable the background worker + native OS service (`systemd --user` on Linux or `SiftBackgroundWorker` Task Scheduler task on Windows), support `--dry-run`, and finish with `sift doctor`.
 
 ---
 
@@ -288,7 +294,7 @@ Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, 
 
 ### Deliverables
 
-Produce complete source code, lockfile, SQL migrations, automated tests, install/uninstall utilities, MCP config examples, instruction templates, optional systemd unit generator, 3-agent demo script, `README.md`, `DEVELOPMENT.md`, and docs (`architecture.md`, `data-model.md`, `mcp-tools.md`, `client-integrations.md`, `security-and-trust.md`, `backup-and-recovery.md`, `troubleshooting.md`, `verification-report.md`).
+Produce complete source code, lockfile, SQL migrations, automated tests, install/uninstall utilities, exact-version multi-OS install scripts (`scripts/install.sh` with `.gitattributes` LF rule and `scripts/install.ps1`), MCP config examples, instruction templates, optional systemd unit & Windows Task Scheduler generators, 3-agent demo script, `README.md`, `DEVELOPMENT.md`, and docs (`architecture.md`, `data-model.md`, `mcp-tools.md`, `client-integrations.md`, `security-and-trust.md`, `backup-and-recovery.md`, `troubleshooting.md`, `verification-report.md`).
 
 ### Execution Instructions
 
@@ -299,4 +305,6 @@ Produce complete source code, lockfile, SQL migrations, automated tests, install
    - Optionally initialize cross-OS private Git sync (`sift sync init --remote <private-url> --label <os> --auto-push`, `sift sync push` / `sift sync pull`, `sift sync hooks --apply`).
    - Enable the background worker (with `--allow-edits` if requested) and install + start the native persistent background service for this OS (`sift worker windows-task --apply --start` on Windows, or `sift worker systemd --apply` followed by `systemctl --user enable --now sift-worker.service` on Linux).
    - Run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
-3. Close with exact commands to check health (`sift doctor`), inspect/manage sync (`sift sync status|push|pull|auto|hooks`), inspect/manage the worker and OS service (`sift worker status|jobs|diff|merge|discard|systemd|windows-task`), and start using Sift across all three agents.
+3. Close with:
+   - Exact commands to check health (`sift doctor`), inspect/manage sync (`sift sync status|push|pull|auto|hooks`), inspect/manage the worker and OS service (`sift worker status|jobs|diff|merge|discard|systemd|windows-task`), and start using Sift across all three agents.
+   - An explicit reminder to the user: **if you later install Sift on another OS (e.g., dual-boot Linux/Windows) or another computer and plan to sync state with `sift sync`, do not re-run this replication prompt there**—push or copy this generated repository and run `./scripts/install.sh` (Linux/macOS) or `.\scripts\install.ps1` (Windows) so every machine runs the exact same codebase, schema migrations, and `workspace_id` logic.

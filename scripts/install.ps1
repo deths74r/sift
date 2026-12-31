@@ -1,0 +1,213 @@
+<#
+.SYNOPSIS
+  Sift Exact-Version Installer for Windows (PowerShell 5.1+ / PowerShell 7+).
+
+.DESCRIPTION
+  Installs the exact locked version of Sift from this repository so dual-boot
+  and multi-machine setups stay 100% schema- and version-compatible with `sift sync`.
+
+.EXAMPLE
+  .\scripts\install.ps1
+
+.EXAMPLE
+  .\scripts\install.ps1 -SyncRemote "git@github.com:<you>/sift-state.git" -SyncLabel "windows-11" -EnableWorker -AllowEdits -WorkspaceBase "$HOME\Documents\repos"
+#>
+
+[CmdletBinding()]
+param(
+  [string]$Clients = "auto",
+  [ValidateSet("auto", "yes", "no")]
+  [string]$Hooks = "auto",
+  [string]$SyncRemote = "",
+  [string]$SyncLabel = "windows-11",
+  [string]$SyncBranch = "main",
+  [switch]$NoAutoPush,
+  [switch]$EnableWorker,
+  [switch]$AllowEdits,
+  [string[]]$Agent = @(),
+  [string]$WorkspaceBase = "",
+  [switch]$SkipService,
+  [switch]$DryRun
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not (Test-Path (Join-Path $RepoRoot "pyproject.toml"))) {
+  throw "pyproject.toml not found in $RepoRoot. Run this script from inside the sift repository."
+}
+
+if ($AllowEdits) {
+  $EnableWorker = $true
+}
+
+function Invoke-Step {
+  param(
+    [string]$Executable,
+    [string[]]$Arguments
+  )
+  if ($DryRun) {
+    Write-Host ("[dry-run] {0} {1}" -f $Executable, ($Arguments -join " "))
+    return
+  }
+  & $Executable @Arguments
+  if ($LASTEXITCODE -ne 0) {
+    throw "Command failed with exit code ${LASTEXITCODE}: $Executable $($Arguments -join ' ')"
+  }
+}
+
+# Refresh PATH with User entries (e.g. ~/.local/bin)
+$userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath) {
+  $env:PATH = "$userPath;$env:PATH"
+}
+$localBin = Join-Path $HOME ".local\bin"
+if ($env:PATH -notlike "*$localBin*") {
+  $env:PATH = "$localBin;$env:PATH"
+}
+
+Write-Host "==> Installing exact Sift build from $RepoRoot"
+
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+  Write-Host "==> 'uv' not found; installing uv via winget..."
+  if ($DryRun) {
+    Write-Host "[dry-run] winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements"
+  } else {
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+      winget install --id astral-sh.uv -e --accept-source-agreements --accept-package-agreements
+      $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+      if ($userPath) { $env:PATH = "$userPath;$env:PATH" }
+    } else {
+      throw "uv is not installed and winget was not found. Install uv from https://docs.astral.sh/uv/getting-started/installation/ and re-run."
+    }
+  }
+}
+
+Invoke-Step "uv" @("tool", "install", "--editable", "--force", $RepoRoot)
+
+# Ensure ~/.local/bin is on persistent User PATH
+if (-not $DryRun -and (Test-Path $localBin)) {
+  $curUserPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+  if (-not $curUserPath -or ($curUserPath -split ";" -notcontains $localBin)) {
+    $newUserPath = if ($curUserPath) { "$curUserPath;$localBin" } else { $localBin }
+    [System.Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+    Write-Host "==> Added $localBin to your User PATH"
+  }
+}
+
+$siftCmd = Get-Command sift -ErrorAction SilentlyContinue
+$SiftBin = if ($siftCmd) { $siftCmd.Source } else { Join-Path $localBin "sift.exe" }
+
+# Detect / resolve target MCP clients
+$SelectedClients = @()
+if ($Clients -eq "none") {
+  $SelectedClients = @()
+} elseif ($Clients -eq "all") {
+  $SelectedClients = @("antigravity", "claude", "claude-desktop", "codex")
+} elseif ($Clients -eq "auto") {
+  if ((Get-Command agy -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".gemini"))) {
+    $SelectedClients += "antigravity"
+  }
+  if ((Get-Command claude -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".claude.json")) -or (Test-Path (Join-Path $HOME ".claude"))) {
+    $SelectedClients += "claude"
+  }
+  $msixClaude = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA "Packages") -Filter "Claude_*" -Directory -ErrorAction SilentlyContinue
+  if ($msixClaude -or (Test-Path (Join-Path $env:APPDATA "Claude"))) {
+    $SelectedClients += "claude-desktop"
+  }
+  if ((Get-Command codex -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".codex"))) {
+    $SelectedClients += "codex"
+  }
+} else {
+  $SelectedClients = $Clients -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+
+if ($SelectedClients.Count -gt 0) {
+  Write-Host ("==> Configuring MCP clients: {0}" -f ($SelectedClients -join ", "))
+  foreach ($c in $SelectedClients) {
+    Invoke-Step $SiftBin @("install", "--client", $c, "--apply")
+  }
+} else {
+  Write-Host "==> No MCP clients selected/detected (you can run 'sift install --client all --apply' later)."
+}
+
+# Claude Code auto-check hooks
+$InstallClaudeHooks = ($Hooks -eq "yes") -or (
+  ($Hooks -eq "auto") -and (
+    (Get-Command claude -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".claude"))
+  )
+)
+if ($InstallClaudeHooks) {
+  Write-Host "==> Installing Claude Code SessionStart & UserPromptSubmit Sift hooks"
+  Invoke-Step $SiftBin @("install-hooks", "--client", "claude", "--apply")
+}
+
+Write-Host "==> Syncing locally installed model catalogs"
+Invoke-Step $SiftBin @("models", "sync")
+
+# Optional private Git sync
+if ($SyncRemote) {
+  Write-Host "==> Initializing private Git sync (label=$SyncLabel, branch=$SyncBranch)"
+  $syncInitArgs = @("sync", "init", "--remote", $SyncRemote, "--branch", $SyncBranch, "--label", $SyncLabel)
+  if (-not $NoAutoPush) {
+    $syncInitArgs += "--auto-push"
+  }
+  Invoke-Step $SiftBin $syncInitArgs
+  Write-Host "==> Pulling latest remote Sift snapshot (if remote already has data)"
+  Invoke-Step $SiftBin @("sync", "pull", "--if-newer")
+  Write-Host "==> Generating Windows login/logout sync hooks"
+  Invoke-Step $SiftBin @("sync", "hooks", "--apply")
+}
+
+# Optional background dispatch worker + Task Scheduler service
+if ($EnableWorker) {
+  if (-not $WorkspaceBase) {
+    $defaultRepos = Join-Path $HOME "Documents\repos"
+    $altRepos = Join-Path $HOME "repos"
+    if (Test-Path $defaultRepos) {
+      $WorkspaceBase = $defaultRepos
+    } elseif (Test-Path $altRepos) {
+      $WorkspaceBase = $altRepos
+    } else {
+      $WorkspaceBase = $HOME
+    }
+  }
+  if ($Agent.Count -eq 0) {
+    $detected = @()
+    if (Get-Command agy -ErrorAction SilentlyContinue) { $detected += "antigravity" }
+    if (Get-Command claude -ErrorAction SilentlyContinue) { $detected += "claude" }
+    if (Get-Command codex -ErrorAction SilentlyContinue) { $detected += "codex" }
+    if ($detected.Count -eq 0) { $detected = @("antigravity", "claude", "codex") }
+    $Agent = $detected
+  }
+
+  $workerArgs = @("worker", "enable", "--allow-workspace-base", $WorkspaceBase)
+  foreach ($a in $Agent) {
+    $workerArgs += @("--agent", $a)
+  }
+  if ($AllowEdits) {
+    $workerArgs += "--allow-edits"
+  }
+  Write-Host ("==> Enabling background dispatch worker (agents={0}, base={1}, allow_edits={2})" -f ($Agent -join ","), $WorkspaceBase, [bool]$AllowEdits)
+  Invoke-Step $SiftBin $workerArgs
+
+  if (-not $SkipService) {
+    Write-Host "==> Registering and starting Windows Task Scheduler service (SiftBackgroundWorker)"
+    Invoke-Step $SiftBin @("worker", "windows-task", "--apply", "--start")
+  }
+}
+
+Write-Host "==> Running sift doctor"
+Invoke-Step $SiftBin @("doctor")
+
+Write-Host ""
+Write-Host "Done! Sift is installed from this exact repository ($RepoRoot)."
+Write-Host ""
+Write-Host "Helpful commands:"
+Write-Host "  sift doctor"
+Write-Host "  sift models list"
+Write-Host "  sift worker status"
+Write-Host "  sift sync status"
+Write-Host ""
+Write-Host "Restart any open desktop apps or terminal agent sessions so they pick up the Sift MCP server."
