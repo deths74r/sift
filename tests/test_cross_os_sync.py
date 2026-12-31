@@ -314,3 +314,79 @@ def test_debounced_auto_push_after_durable_writes(tmp_path: Path):
     assert st.get("remote_generation", 0) >= 1
     assert st.get("state") == "in_sync"
 
+
+def test_private_bootstrap_scripts_in_sync_repo(tmp_path: Path):
+    sync_remote = tmp_path / "private-sift-state.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(sync_remote)], check=True, capture_output=True)
+
+    paths, svc = _make_os_instance(tmp_path, "win11_bootstrap")
+    ws_dir = tmp_path / "my_project"
+    init_git_repo(ws_dir)
+    ws = ResolvedWorkspace(compute_workspace_id(ws_dir), ws_dir, ws_dir.name)
+    svc.create_task(ws=ws, actor="claude", title="Initial synced task")
+
+    # Enable worker with allow-edits so bootstrap scripts inherit user preferences
+    from sift.config import load_config, save_config
+
+    cfg = load_config(paths.config_path, create_if_missing=True)
+    cfg.worker.enabled = True
+    cfg.worker.allowed_agents = ["antigravity", "claude", "codex"]
+    cfg.worker.allowed_job_types = ["read_only_review", "independent_review", "workspace_edit"]
+    save_config(cfg, paths.config_path)
+
+    sync_svc = GitSyncService(paths, svc.db, cfg)
+    sync_svc.init(str(sync_remote), branch="main", machine_label="windows-11", auto_push=True)
+    p1 = sync_svc.push()
+    assert p1["generation"] == 1
+
+    # Dry-run previews without modifying remote
+    preview = sync_svc.generate_bootstrap(
+        apply=False,
+        sift_repo_url="https://github.com/example/sift.git",
+        sift_ref="deadbeef1234567890",
+    )
+    assert preview["dry_run"] is True
+    assert preview["pushed"] is False
+    assert "deadbeef1234567890" in preview["files"]["bootstrap.sh"]
+    assert "--allow-edits" in preview["files"]["bootstrap.sh"]
+    assert "-AllowEdits" in preview["files"]["bootstrap.ps1"] or "AllowEdits = $true" in preview["files"]["bootstrap.ps1"]
+    assert "\r" not in preview["files"]["bootstrap.sh"]
+
+    # Apply + push commits executable bootstrap.sh (100755) & bootstrap.ps1 into private sync repo
+    applied = sync_svc.generate_bootstrap(
+        apply=True,
+        push=True,
+        sift_repo_url="https://github.com/example/sift.git",
+        sift_ref="deadbeef1234567890",
+    )
+    assert applied["applied"] is True
+    assert applied["committed"] is True
+    assert applied["pushed"] is True
+
+    # Inspect remote clone to confirm executable bit, LF endings, and preserved DB snapshot
+    check_clone = tmp_path / "check_clone"
+    subprocess.run(["git", "clone", str(sync_remote), str(check_clone)], check=True, capture_output=True)
+    ls_stage = subprocess.run(
+        ["git", "ls-files", "--stage", "bootstrap.sh"],
+        cwd=str(check_clone),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert ls_stage.startswith("100755 ")
+    assert b"\r" not in (check_clone / "bootstrap.sh").read_bytes()
+    assert (check_clone / "bootstrap.ps1").exists()
+    assert (check_clone / "sift_latest.db").exists()
+
+    # Subsequent sync push + second OS pull preserve bootstrap scripts and keep clean sync state
+    assert sync_svc.status()["state"] == "in_sync"
+    svc.create_task(ws=ws, actor="codex", title="After bootstrap task")
+    p2 = sync_svc.push()
+    assert p2["generation"] == 2
+
+    subprocess.run(["git", "pull", "--ff-only"], cwd=str(check_clone), check=True, capture_output=True)
+    assert (check_clone / "bootstrap.sh").exists()
+    assert (check_clone / "bootstrap.ps1").exists()
+    assert (check_clone / "sift_latest.db").exists()
+
+

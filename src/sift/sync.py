@@ -731,6 +731,319 @@ class GitSyncService:
             "health": restore_info["health"],
         }
 
+    def generate_bootstrap(
+        self,
+        *,
+        apply: bool = False,
+        push: bool = True,
+        sift_repo_url: str | None = None,
+        sift_ref: str | None = None,
+        linux_install_dir: str = "$HOME/repos/sift",
+        windows_install_dir: str = "$HOME\\Documents\\repos\\sift",
+    ) -> dict[str, Any]:
+        """Generate (and optionally commit + push) personal bootstrap.sh / bootstrap.ps1 into the private sync repo."""
+        remote_url, branch = self._require_configured()
+        detected = detect_sift_repo_source()
+        resolved_repo_url = (sift_repo_url or detected.get("repo_url") or "").strip()
+        if not resolved_repo_url:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                "Could not auto-detect the Sift git repository URL. Pass --sift-repo <git_url>.",
+            )
+        resolved_ref = (sift_ref or detected.get("commit_sha") or "main").strip()
+
+        cfg = load_config(self.paths.config_path, create_if_missing=True)
+        sh_content = render_private_bootstrap_sh(
+            sift_repo_url=resolved_repo_url,
+            sift_ref=resolved_ref,
+            sync_remote_url=remote_url,
+            sync_branch=branch,
+            sync_auto_push=cfg.sync.auto_push,
+            worker_enabled=cfg.worker.enabled,
+            allow_edits="workspace_edit" in cfg.worker.allowed_job_types,
+            worker_agents=list(cfg.worker.allowed_agents),
+            install_dir=linux_install_dir,
+        )
+        ps1_content = render_private_bootstrap_ps1(
+            sift_repo_url=resolved_repo_url,
+            sift_ref=resolved_ref,
+            sync_remote_url=remote_url,
+            sync_branch=branch,
+            sync_auto_push=cfg.sync.auto_push,
+            worker_enabled=cfg.worker.enabled,
+            allow_edits="workspace_edit" in cfg.worker.allowed_job_types,
+            worker_agents=list(cfg.worker.allowed_agents),
+            install_dir=windows_install_dir,
+        )
+
+        committed = False
+        pushed = False
+        commit_sha: str | None = None
+
+        if apply:
+            with _sync_process_lock(self.paths.sync_lock_path):
+                repo = self._ensure_local_mirror(remote_url, branch)
+                remote_has_branch, _, _ = self._fetch_remote_manifest(repo, branch)
+                if remote_has_branch:
+                    _run_git(["checkout", "-B", branch, f"origin/{branch}"], cwd=repo, check=True)
+                else:
+                    _run_git(["checkout", "-B", branch], cwd=repo, check=True)
+
+                sh_path = repo / "bootstrap.sh"
+                ps1_path = repo / "bootstrap.ps1"
+                gitattributes_path = repo / ".gitattributes"
+
+                # Write bootstrap.sh strictly with LF line endings
+                with sh_path.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write(sh_content)
+                set_private_file_permissions(sh_path)
+                atomic_write_text(ps1_path, ps1_content)
+
+                existing_attr = (
+                    gitattributes_path.read_text(encoding="utf-8") if gitattributes_path.exists() else ""
+                )
+                attr_lines = [ln for ln in existing_attr.splitlines() if ln.strip()]
+                if "*.sh text eol=lf" not in attr_lines:
+                    attr_lines.append("*.sh text eol=lf")
+                with gitattributes_path.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n".join(attr_lines) + "\n")
+
+                _run_git(["add", "bootstrap.sh", "bootstrap.ps1", ".gitattributes"], cwd=repo, check=True)
+                _run_git(["update-index", "--chmod=+x", "bootstrap.sh"], cwd=repo, check=True)
+
+                diff_check = _run_git(["diff", "--cached", "--quiet"], cwd=repo, check=False)
+                if diff_check.returncode != 0:
+                    now = utc_now_iso()
+                    msg = f"sift bootstrap update (pin {resolved_ref[:12]}) from {cfg.sync.machine_label} ({now})"
+                    _run_git(
+                        [
+                            "-c",
+                            "commit.gpgsign=false",
+                            "-c",
+                            f"user.name=Sift Sync ({cfg.sync.machine_label})",
+                            "-c",
+                            "user.email=sift-sync@local",
+                            "commit",
+                            "-m",
+                            msg,
+                        ],
+                        cwd=repo,
+                        check=True,
+                    )
+                    committed = True
+                commit_sha = _run_git(["rev-parse", "HEAD"], cwd=repo, check=False).stdout.strip() or None
+
+                if push and (committed or not remote_has_branch):
+                    _run_git(["push", "-u", "origin", branch], cwd=repo, check=True)
+                    pushed = True
+
+        return {
+            "applied": bool(apply),
+            "dry_run": not apply,
+            "committed": committed,
+            "pushed": pushed,
+            "commit_sha": commit_sha,
+            "remote_url": remote_url,
+            "branch": branch,
+            "sift_repo_url": resolved_repo_url,
+            "sift_ref": resolved_ref,
+            "files": {
+                "bootstrap.sh": sh_content,
+                "bootstrap.ps1": ps1_content,
+            },
+            "next_steps": [
+                f"Linux/macOS (e.g. Fedora): git clone {remote_url} ~/sift-state && ~/sift-state/bootstrap.sh",
+                f"Windows (PowerShell): git clone {remote_url} $HOME\\sift-state; & $HOME\\sift-state\\bootstrap.ps1",
+            ],
+        }
+
+
+def detect_sift_repo_source() -> dict[str, str | None]:
+    """Detect the Git remote URL and current HEAD commit SHA of the installed Sift repository."""
+    candidate = Path(__file__).resolve().parents[2]
+    if not (candidate / ".git").exists():
+        return {"repo_root": None, "repo_url": None, "commit_sha": None, "branch": None}
+    url_proc = _run_git(["remote", "get-url", "origin"], cwd=candidate, check=False)
+    sha_proc = _run_git(["rev-parse", "HEAD"], cwd=candidate, check=False)
+    br_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=candidate, check=False)
+    return {
+        "repo_root": str(candidate),
+        "repo_url": url_proc.stdout.strip() if url_proc.returncode == 0 else None,
+        "commit_sha": sha_proc.stdout.strip() if sha_proc.returncode == 0 else None,
+        "branch": br_proc.stdout.strip() if br_proc.returncode == 0 else None,
+    }
+
+
+def _sh_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def render_private_bootstrap_sh(
+    *,
+    sift_repo_url: str,
+    sift_ref: str,
+    sync_remote_url: str,
+    sync_branch: str,
+    sync_auto_push: bool,
+    worker_enabled: bool,
+    allow_edits: bool,
+    worker_agents: list[str],
+    install_dir: str = "$HOME/repos/sift",
+) -> str:
+    """Render a personal Linux/macOS bootstrap script stored inside the user's private sync repo."""
+    lines = [
+        "#!/usr/bin/env bash",
+        "# Personal Sift Bootstrap Script (stored in your PRIVATE sift-state repo)",
+        "# Installs the exact pinned Sift build and connects this OS to your private sync repo.",
+        "# Extra flags passed to ./bootstrap.sh are forwarded directly to scripts/install.sh.",
+        "",
+        "set -euo pipefail",
+        "",
+        f"SIFT_REPO_URL=\"${{SIFT_REPO_URL:-{sift_repo_url}}}\"",
+        f"SIFT_REF=\"${{SIFT_REF:-{sift_ref}}}\"",
+        f"SIFT_INSTALL_DIR=\"${{SIFT_INSTALL_DIR:-{install_dir}}}\"",
+        f"SIFT_SYNC_REMOTE=\"${{SIFT_SYNC_REMOTE:-{sync_remote_url}}}\"",
+        f"SIFT_SYNC_BRANCH=\"${{SIFT_SYNC_BRANCH:-{sync_branch}}}\"",
+        "",
+        "if [[ -z \"${SIFT_WORKSPACE_BASE:-}\" ]]; then",
+        "  if [[ -d \"$HOME/repos\" ]]; then",
+        "    SIFT_WORKSPACE_BASE=\"$HOME/repos\"",
+        "  else",
+        "    SIFT_WORKSPACE_BASE=\"$HOME\"",
+        "  fi",
+        "fi",
+        "",
+        "mkdir -p \"$(dirname \"$SIFT_INSTALL_DIR\")\"",
+        "if [[ ! -d \"$SIFT_INSTALL_DIR/.git\" ]]; then",
+        "  echo \"==> Cloning exact Sift repository into $SIFT_INSTALL_DIR\"",
+        "  git clone \"$SIFT_REPO_URL\" \"$SIFT_INSTALL_DIR\"",
+        "else",
+        "  echo \"==> Fetching latest refs in $SIFT_INSTALL_DIR\"",
+        "  git -C \"$SIFT_INSTALL_DIR\" fetch --all --tags",
+        "fi",
+        "",
+        "if [[ -n \"$(git -C \"$SIFT_INSTALL_DIR\" status --porcelain)\" ]]; then",
+        "  echo \"Warning: $SIFT_INSTALL_DIR has local uncommitted changes; skipping checkout of $SIFT_REF.\" >&2",
+        "else",
+        "  echo \"==> Checking out pinned Sift ref: $SIFT_REF\"",
+        "  git -C \"$SIFT_INSTALL_DIR\" checkout \"$SIFT_REF\"",
+        "fi",
+        "",
+        "INSTALL_ARGS=(",
+        "  --sync-remote \"$SIFT_SYNC_REMOTE\"",
+        "  --sync-branch \"$SIFT_SYNC_BRANCH\"",
+    ]
+    if not sync_auto_push:
+        lines.append("  --no-auto-push")
+    if worker_enabled:
+        lines.append("  --enable-worker")
+        if allow_edits:
+            lines.append("  --allow-edits")
+        for agent in worker_agents:
+            lines.append(f"  --agent {_sh_single_quote(agent)}")
+        lines.append("  --workspace-base \"$SIFT_WORKSPACE_BASE\"")
+    lines.extend(
+        [
+            ")",
+            "",
+            "exec bash \"$SIFT_INSTALL_DIR/scripts/install.sh\" \"${INSTALL_ARGS[@]}\" \"$@\"",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_private_bootstrap_ps1(
+    *,
+    sift_repo_url: str,
+    sift_ref: str,
+    sync_remote_url: str,
+    sync_branch: str,
+    sync_auto_push: bool,
+    worker_enabled: bool,
+    allow_edits: bool,
+    worker_agents: list[str],
+    install_dir: str = "$HOME\\Documents\\repos\\sift",
+) -> str:
+    """Render a personal Windows PowerShell bootstrap script stored inside the user's private sync repo."""
+    lines = [
+        "# Personal Sift Bootstrap Script (stored in your PRIVATE sift-state repo)",
+        "# Installs the exact pinned Sift build and connects Windows to your private sync repo.",
+        "",
+        "[CmdletBinding()]",
+        "param(",
+        f"  [string]$SiftRepoUrl = {_ps_single_quote(sift_repo_url)},",
+        f"  [string]$SiftRef = {_ps_single_quote(sift_ref)},",
+        f"  [string]$InstallDir = \"{install_dir}\",",
+        f"  [string]$SyncRemote = {_ps_single_quote(sync_remote_url)},",
+        f"  [string]$SyncBranch = {_ps_single_quote(sync_branch)},",
+        "  [string]$SyncLabel = 'windows-11',",
+        "  [string]$WorkspaceBase = '',",
+        "  [switch]$DryRun",
+        ")",
+        "",
+        "Set-StrictMode -Version Latest",
+        "$ErrorActionPreference = 'Stop'",
+        "",
+        "if (-not $WorkspaceBase) {",
+        "  $defaultRepos = Join-Path $HOME 'Documents\\repos'",
+        "  $WorkspaceBase = if (Test-Path $defaultRepos) { $defaultRepos } else { $HOME }",
+        "}",
+        "",
+        "$parentDir = Split-Path -Parent $InstallDir",
+        "if ($parentDir -and -not (Test-Path $parentDir)) {",
+        "  New-Item -ItemType Directory -Path $parentDir -Force | Out-Null",
+        "}",
+        "",
+        "if (-not (Test-Path (Join-Path $InstallDir '.git'))) {",
+        "  Write-Host \"==> Cloning exact Sift repository into $InstallDir\"",
+        "  git clone $SiftRepoUrl $InstallDir",
+        "  if ($LASTEXITCODE -ne 0) { throw 'git clone failed.' }",
+        "} else {",
+        "  Write-Host \"==> Fetching latest refs in $InstallDir\"",
+        "  git -C $InstallDir fetch --all --tags",
+        "  if ($LASTEXITCODE -ne 0) { throw 'git fetch failed.' }",
+        "}",
+        "",
+        "$dirty = git -C $InstallDir status --porcelain",
+        "if ($dirty) {",
+        "  Write-Warning \"$InstallDir has local uncommitted changes; skipping checkout of $SiftRef.\"",
+        "} else {",
+        "  Write-Host \"==> Checking out pinned Sift ref: $SiftRef\"",
+        "  git -C $InstallDir checkout $SiftRef",
+        "  if ($LASTEXITCODE -ne 0) { throw \"git checkout $SiftRef failed.\" }",
+        "}",
+        "",
+        "$installParams = @{",
+        "  SyncRemote = $SyncRemote",
+        "  SyncBranch = $SyncBranch",
+        "  SyncLabel  = $SyncLabel",
+    ]
+    if not sync_auto_push:
+        lines.append("  NoAutoPush = $true")
+    if worker_enabled:
+        lines.append("  EnableWorker = $true")
+        if allow_edits:
+            lines.append("  AllowEdits = $true")
+        if worker_agents:
+            agents_ps = ", ".join(_ps_single_quote(a) for a in worker_agents)
+            lines.append(f"  Agent = @({agents_ps})")
+        lines.append("  WorkspaceBase = $WorkspaceBase")
+    lines.extend(
+        [
+            "}",
+            "if ($DryRun) { $installParams['DryRun'] = $true }",
+            "",
+            "& (Join-Path $InstallDir 'scripts\\install.ps1') @installParams",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
 
 # ---- Cross-Platform OS Auto-Sync Hook Generators (Fedora systemd + Windows PowerShell/Task Scheduler) ----
 

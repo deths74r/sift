@@ -49,36 +49,51 @@ Each desktop app and CLI client (Antigravity Desktop + `agy`, Claude Desktop + C
 
 ## Installation & Setup
 
-### Option 1: Install this exact build (Recommended — required for dual-boot / multi-machine sync)
+Sift separates **generic code** from **your personal setup** so nothing private ever touches a public repository, and every OS or computer you use stays on the exact same version.
 
-Clone this repository and run the installer for your OS. Using the exact same repository across machines guarantees identical database schemas, workspace IDs, and `sift sync` compatibility (and if your machine has non-standard client paths, you can simply tell your coding agent to clone this repo and run the installer):
+### How it works for your setup
 
-**Linux (e.g. Fedora) / macOS:**
+1. **First machine — install Sift (pick either path):**
+   - **Option A — Install this exact build (fastest):** Clone this repository and run the generic installer script (`./scripts/install.sh` on Linux/macOS or `.\scripts\install.ps1` on Windows). It detects your installed clients (Antigravity, Claude Desktop, Claude Code, ChatGPT/Codex), configures them with backups, and syncs your local models.
+   - **Option B — Build your own tailored copy from scratch:** Hand **[`sift_replication_prompt.md`](sift_replication_prompt.md)** to your coding agent. Because every machine is different, the agent inspects your OS, CLIs, and paths, builds your own Sift repo, and tests it end-to-end.
+2. **Keep your personal setup in your own private sync repo:**
+   - The `sift` repo only holds generic code and flag-driven installers—never your personal paths, sync URLs, or worker preferences.
+   - If you want to sync across operating systems (like dual-booting Windows 11 and Fedora) or multiple computers, create your own **private** Git repository (e.g. `sift-state`), connect it with `sift sync init`, and run `sift sync bootstrap --apply`.
+   - That saves personal `bootstrap.sh` (Linux/macOS) and `bootstrap.ps1` (Windows) scripts directly inside your **private** `sift-state` repo, pinned to the exact commit of Sift you built/installed along with your preferred worker and sync flags.
+3. **Second OS or new machine — one command, exact same version:**
+   - **Do not re-run the replication prompt on a second OS or machine.** Regenerating the code from scratch can introduce tiny database schema or workspace-ID differences that conflict with `sift sync`.
+   - Instead, clone your **private** `sift-state` repo and run its `./bootstrap.sh` (Linux/macOS) or `.\bootstrap.ps1` (Windows). That checks out your exact pinned Sift commit, installs it globally, configures the clients on that OS, pulls your synced Sift database, and sets up the native OS background worker service (`systemd --user` on Linux or Task Scheduler on Windows).
+
+### Quick commands
+
+**First machine — install this exact build:**
 ```bash
+# Linux (e.g. Fedora) / macOS
 git clone https://github.com/deths74r/sift.git
 cd sift
 ./scripts/install.sh
-
-# Or wire up dual-boot sync + background worker + systemd --user in one step:
-./scripts/install.sh \
-  --sync-remote git@github.com:<you>/sift-state.git \
-  --sync-label fedora-45 \
-  --enable-worker --allow-edits --workspace-base ~/repos
 ```
-
-**Windows (PowerShell):**
 ```powershell
+# Windows (PowerShell)
 git clone https://github.com/deths74r/sift.git
 cd sift
 .\scripts\install.ps1
-
-# Or wire up sync + background worker + Windows Task Scheduler in one step:
-.\scripts\install.ps1 -SyncRemote "git@github.com:<you>/sift-state.git" -SyncLabel "windows-11" -EnableWorker -AllowEdits -WorkspaceBase "$HOME\Documents\repos"
 ```
 
-### Option 2: Build your own version from scratch
+**Save your personal bootstrap into your private `sift-state` repo (once you've set up `sift sync`):**
+```bash
+sift sync init --remote git@github.com:<you>/sift-state.git --label windows-11 --auto-push
+sift sync push
+sift sync bootstrap --apply
+```
 
-If you want your coding agent to build or customize Sift from scratch for your environment, hand it the complete prompt in **[`sift_replication_prompt.md`](sift_replication_prompt.md)**. *(Once built on your first machine, install that same repo onto any additional OS or computer using `scripts/install.sh` / `scripts/install.ps1` rather than re-running the prompt.)*
+**Second OS or machine (e.g. Fedora 45 dual-boot):**
+```bash
+git clone git@github.com:<you>/sift-state.git ~/sift-state
+~/sift-state/bootstrap.sh
+```
+
+*(Prefer building Sift from scratch? Hand **[`sift_replication_prompt.md`](sift_replication_prompt.md)** to your coding agent on your first machine—it generates these same install and private-bootstrap tools automatically.)*
 
 ---
 

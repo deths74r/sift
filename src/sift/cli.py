@@ -1412,6 +1412,46 @@ def cmd_sync_hooks(
     _emit(cli, data, _render)
 
 
+@sync_app.command("bootstrap")
+def cmd_sync_bootstrap(
+    ctx: typer.Context,
+    apply: bool = typer.Option(False, "--apply", help="Write, commit, and push personal bootstrap scripts into your private sync repo."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview generated bootstrap scripts without writing (default)."),
+    no_push: bool = typer.Option(False, "--no-push", help="Commit to local sync mirror without pushing to remote."),
+    sift_repo: str | None = typer.Option(None, "--sift-repo", help="Override Sift Git repo URL (default: auto-detected origin)."),
+    sift_ref: str | None = typer.Option(None, "--sift-ref", help="Pin specific commit SHA, tag, or branch (default: current HEAD commit)."),
+) -> None:
+    """Generate personal bootstrap.sh / bootstrap.ps1 inside your private sift-state repo for 1-command multi-OS setup."""
+    cli = _get_cli_ctx(ctx)
+    do_apply = apply and not dry_run
+    try:
+        svc = cli.make_service()
+        sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
+        data = sync_svc.generate_bootstrap(
+            apply=do_apply,
+            push=not no_push,
+            sift_repo_url=sift_repo,
+            sift_ref=sift_ref,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        status_label = "PUSHED" if d["pushed"] else ("COMMITTED" if d["committed"] else ("UP-TO-DATE" if d["applied"] else "DRY-RUN"))
+        console.print(
+            f"[green]Private bootstrap scripts ({status_label})[/green] -> {d['remote_url']} "
+            f"(pinned to {d['sift_repo_url']} @ {d['sift_ref'][:12]})"
+        )
+        if not d["applied"]:
+            for name, content in d["files"].items():
+                console.print(Panel(content, title=f"Preview: {name}"))
+        for step in d["next_steps"]:
+            console.print(f"  - {step}")
+
+    _emit(cli, data, _render)
+
+
 # =============================================================================
 # Install, Uninstall, Doctor, Backup, Restore, Export
 # =============================================================================
