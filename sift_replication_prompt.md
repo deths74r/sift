@@ -98,7 +98,7 @@ Every MCP tool accepts an optional `workspace: str | None = None` parameter.
 
 ## 5. Complete MCP Tool Surface (52 Tools)
 
-Implement all MCP tools with Pydantic-validated inputs, clear descriptions, consistent JSON envelopes (`{"ok": true, "data": ...}` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
+Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accurate MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — marking read-only tools `readOnlyHint=true, destructiveHint=false, openWorldHint=false`, local DB writes `destructiveHint=false, openWorldHint=false`, and external dispatch tools `openWorldHint=true` so clients like Codex/ChatGPT Desktop and Claude don't treat local Sift tools as destructive/external), consistent JSON envelopes (`{"ok": true, "data": ...}` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
 
 ### Messaging (8)
 - `send_message`, `read_inbox`, `read_thread`, `reply_to_message`, `acknowledge_message`, `broadcast_message`, `search_messages`, `wait_for_message`
@@ -152,7 +152,7 @@ Reload `~/.config/sift/config.json` dynamically on dispatch/status calls in live
 
 Implement `ModelCatalogService` with a `model_profiles` SQLite table so agents can inspect what models are actually installed locally, research what they excel at once, store those profiles persistently, and route every dispatch job to the best `(model, effort)` for the task:
 
-- **Claude Code**: Read `~/.claude/cache/model-catalog/*-cc.json` (newest non-badges file) + `~/.claude/settings.json` for aliases (`opus`, `sonnet`, `haiku`, etc.), context windows, effort options, sections (`main`/`overflow`), and user default.
+- **Claude Code**: Read `~/.claude/cache/model-catalog/*.json` (preferring newest non-badges `*-cc.json` or `*-ccd.json` file) + `~/.claude/settings.json` for aliases (`opus`, `sonnet`, `haiku`, etc.), context windows, effort options, sections (`main`/`overflow`), and user default.
 - **Codex CLI**: Read `~/.codex/models_cache.json` + `~/.codex/config.toml` for slugs, descriptions, visibility (`main`/`hidden`), supported reasoning levels, context windows, and user default.
 - **Antigravity CLI (`agy`)**: Maintain a local JSON cache (`~/.local/share/sift/antigravity_models_cache.json`, `0600`) refreshed on demand via `sift models sync` running `agy models` (never block MCP startup on network calls). Handle both tab-separated piped output and multi-space TTY output; group effort-suffixed slugs (e.g., `gemini-4-neon-low/medium/high/xhigh`) into base model families (`gemini-4-neon`) with `supported_efforts` and suffixed slugs as `aliases`, marking `gemini-*` as `main` and non-Gemini hosted models as `overflow`.
 - **Profile preservation**: Re-syncing local catalogs updates availability/metadata without ever overwriting stored researched profile fields (`profile_summary`, `strengths`, `weaknesses`, `recommended_tasks`, `speed_tier`, `cost_tier`, `source_urls`, `profiled_at`).
@@ -229,7 +229,7 @@ Provide readable terminal output (Rich tables/panels) AND `--json` output across
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
 - `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`)
-- `sift install [--client all|antigravity|claude|codex] [--dry-run|--apply]` and `sift uninstall`
+- `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]` and `sift uninstall`
 - `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, and all 3 provider adapters)
 - `sift backup`, `sift restore`, `sift export` (Markdown export of threads, reviews, decisions, and project summaries)
 
@@ -239,8 +239,9 @@ Allow the human administrator to post messages, assign tasks, resolve objections
 
 ## 9. Client Integrations & Instruction Templates
 
-- Prepare verified MCP configurations for Google Antigravity (`--multi-workspace --workspace-base ~`), Claude Code, and Codex CLI, preferring the globally installed `sift-mcp` executable path (`shutil.which("sift-mcp")`).
-- Make `sift install` idempotent with `--dry-run` default, timestamped backups of any modified config file, and strict preservation of all existing MCP servers, settings, and credentials.
+- Prepare verified MCP configurations for Google Antigravity (`~/.gemini/config/mcp_config.json`, shared by Antigravity Desktop and `agy` CLI, using `--multi-workspace --workspace-base ~`), Claude Code (`~/.claude.json`), Claude Desktop (`claude_desktop_config.json` — auto-detecting Windows Store/MSIX `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\`, standard Windows `%APPDATA%\Claude\`, macOS `~/Library/Application Support/Claude/`, and Linux `~/.config/Claude/`, using `--multi-workspace --workspace-base ~`), and OpenAI Codex CLI + ChatGPT/Codex Desktop (`~/.codex/config.toml`), preferring the globally installed `sift-mcp` executable path (`shutil.which("sift-mcp")`).
+- In Codex's `[mcp_servers.sift]` TOML block, include `default_tools_approval_mode = "approve"` so Codex CLI and ChatGPT/Codex Desktop do not prompt for confirmation on every local Sift tool call (document how users can optionally set `approval_mode = "prompt"` per tool for `dispatch_agent` / `request_edit`).
+- Make `sift install` idempotent with `--dry-run` default, timestamped backups of any modified config file, graceful handling of empty/0-byte JSON config files, safe TOML section replacement that never unescapes Windows path backslashes, and strict preservation of all existing MCP servers, settings, and credentials.
 - Generate concise, reusable instruction templates (`AGENTS.md`, `CLAUDE.md`, and Antigravity workspace rule) instructing agents to check inbox, load context, respect approved decisions, claim tasks atomically, lease shared files, communicate blockers, request blind independent reviews with model-aware dispatch, challenge flawed conclusions with evidence, delegate isolated worktree edits via `request_edit` / `get_edit_diff` when enabled, record epistemic findings, and clean up leases/tasks on completion.
 
 ---

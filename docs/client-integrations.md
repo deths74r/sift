@@ -17,9 +17,22 @@ sift install --client all --apply
 
 | Client | Config File | Workspace Mode |
 | --- | --- | --- |
-| **Google Antigravity** | `~/.gemini/config/mcp_config.json` | `--agent antigravity --multi-workspace --workspace-base <home>` |
-| **Anthropic Claude Code** | `~/.claude.json` (`mcpServers.sift`) | `--agent claude` (pinned to repo `cwd`) |
-| **OpenAI Codex CLI** | `~/.codex/config.toml` (`[mcp_servers.sift]`) | `--agent codex` (pinned to repo `cwd`) |
+| **Google Antigravity (Desktop + `agy` CLI)** | `~/.gemini/config/mcp_config.json` | `--agent antigravity --multi-workspace --workspace-base <home>` |
+| **Anthropic Claude Code CLI** | `~/.claude.json` (`mcpServers.sift`) | `--agent claude` (pinned to repo `cwd`) |
+| **Claude Desktop** | Windows MSIX `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude_desktop_config.json`, `%APPDATA%\Claude\`, macOS `~/Library/Application Support/Claude/`, Linux `~/.config/Claude/` | `--agent claude --multi-workspace --workspace-base <home>` |
+| **OpenAI Codex CLI + ChatGPT/Codex Desktop** | `~/.codex/config.toml` (`[mcp_servers.sift]`, with `default_tools_approval_mode = "approve"`) | `--agent codex` (pinned to repo `cwd`) |
+
+### Codex / ChatGPT Desktop Tool Approvals
+
+`sift install --client codex --apply` sets `default_tools_approval_mode = "approve"` under `[mcp_servers.sift]` so Codex and ChatGPT Desktop do not prompt on every local Sift tool call. If you want interactive confirmation specifically for background dispatch tools, add per-tool overrides to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.sift.tools.dispatch_agent]
+approval_mode = "prompt"
+
+[mcp_servers.sift.tools.request_edit]
+approval_mode = "prompt"
+```
 
 ## Verified Provider Dispatch Flags
 
