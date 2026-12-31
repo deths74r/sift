@@ -225,7 +225,7 @@ Provide `sift worker systemd [--dry-run | --apply]` generating `~/.config/system
 
 - Place top-level `--db` **before** the subcommand: `ExecStart=<sift_bin> --db <db_path> worker start --foreground`
 - Include `Restart=on-failure`, `RestartSec=10`, `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`.
-- **Important operational rule**: Never leave a detached `sift worker start` daemon running if spawned from inside an IDE agent tool subshell (which may attach a short-lived local `HTTPS_PROXY`/`SSL_CERT_FILE` that dies when the command finishes). Document and use either a normal user terminal or `systemd --user` so the worker runs cleanly in the user's native environment and survives reboots.
+- **Important operational rule**: Never leave a detached `sift worker start` daemon running if spawned from inside an IDE agent tool subshell (which may attach a short-lived local `HTTPS_PROXY`/`SSL_CERT_FILE` that dies when the command finishes). Document and use a normal user terminal, `systemd --user` on Linux (`sift worker systemd --apply`), or Windows Task Scheduler on Windows (`sift worker windows-task --apply --start`, configured with `ExecutionTimeLimit = 0`, battery-friendly, restart-on-failure, and logon trigger) so the worker runs cleanly in the user's native environment and survives reboots.
 
 ---
 
@@ -237,7 +237,7 @@ Provide readable terminal output (Rich tables/panels) AND `--json` output across
 - `sift tasks` (list/create/assign/update/complete/block/reopen/history)
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
-- `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`)
+- `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`, `windows-task [--dry-run|--apply|--start|--remove]`)
 - `sift sync` (`init --remote <git_url> [--branch main] [--label <os>] [--auto-push] [--debounce 5]`, `auto <on|off> [--debounce 5]`, `status [--offline]`, `push [--force] [--if-changed] [--debounce N]`, `pull [--force] [--if-newer]`, `hooks [--dry-run|--apply] [--os linux|windows]`)
 - `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]` and `sift uninstall`
 - `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, Git sync status, and all 3 provider adapters)

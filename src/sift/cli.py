@@ -23,6 +23,7 @@ from sift.installers import (
     inspect_client_configs,
     install_client_config,
     install_systemd_unit,
+    install_windows_worker_task,
     uninstall_client_config,
 )
 from sift.logging_utils import configure_logging
@@ -1095,6 +1096,43 @@ def cmd_worker_systemd(
 
     def _render(d: dict[str, Any]) -> None:
         console.print(Panel(d["content"], title=f"systemd unit ({'WRITTEN' if d['applied'] else 'DRY-RUN'}) -> {d['unit_path']}"))
+        for step in d["next_steps"]:
+            console.print(f"  - {step}")
+
+    _emit(cli, data, _render)
+
+
+@worker_app.command("windows-task")
+def cmd_worker_windows_task(
+    ctx: typer.Context,
+    apply: bool = typer.Option(False, "--apply", help="Write launcher script and register Windows Task Scheduler logon task."),
+    start: bool = typer.Option(False, "--start", help="Start the registered Scheduled Task immediately (requires --apply)."),
+    remove: bool = typer.Option(False, "--remove", help="Stop and unregister the Scheduled Task (requires --apply)."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview launcher script without registering (default)."),
+) -> None:
+    """Register a Windows Task Scheduler logon task so the worker runs automatically in your native user session."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    do_apply = apply and not dry_run
+    try:
+        data = install_windows_worker_task(
+            svc.paths,
+            apply=do_apply,
+            start_now=start,
+            remove=remove,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        if remove:
+            console.print(f"Task {d['task_name']}: {'removed' if d['removed'] else 'would remove (dry-run)'}")
+            return
+        state = "REGISTERED" if d["registered"] else ("WRITTEN" if d["applied"] else "DRY-RUN")
+        console.print(Panel(d["content"], title=f"Windows Task '{d['task_name']}' ({state}) -> {d['script_path']}"))
+        if d.get("started"):
+            console.print(f"[green]Started Scheduled Task '{d['task_name']}' in native Windows session.[/green]")
         for step in d["next_steps"]:
             console.print(f"  - {step}")
 

@@ -13,6 +13,7 @@ from sift.errors import ErrorCode, SiftError
 from sift.installers import (
     install_client_config,
     install_systemd_unit,
+    install_windows_worker_task,
     uninstall_client_config,
 )
 
@@ -133,6 +134,11 @@ def test_client_installers_preserve_existing_configs_and_systemd_unit(sift_env):
     assert "UMask=0077" in content
     assert "NoNewPrivileges=true" in content
     assert "PrivateTmp=true" in content
+
+    # Windows Task Scheduler launcher dry-run places --db before `worker start --foreground`
+    wt = install_windows_worker_task(paths, apply=False, sift_bin=r"C:\Users\test\.local\bin\sift.exe")
+    assert wt["dry_run"] is True
+    assert wt["content"].index("--db") < wt["content"].index("worker start --foreground")
 
 
 def test_cli_json_commands_and_export(sift_env):

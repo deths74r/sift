@@ -68,8 +68,10 @@ The background worker is **off by default**. When you enable it with `--allow-ed
 sift models sync
 sift worker enable --agent antigravity --agent claude --agent codex --allow-workspace-base ~/repos --allow-edits
 
-# Run the worker in a regular user terminal (or via `sift worker systemd` on Linux)
+# Run the worker in a regular user terminal, or install as a persistent OS background service:
 sift worker start --foreground
+sift worker windows-task --apply --start   # Windows Task Scheduler (starts at login)
+sift worker systemd --apply                # Linux systemd --user service
 
 # Inspect, merge, or discard completed worktree edits
 sift worker jobs

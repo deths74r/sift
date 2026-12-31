@@ -388,6 +388,120 @@ def install_systemd_unit(
         ]
         if os.name == "posix"
         else [
-            "Windows detected: systemd is Linux-only. Run `sift worker start --foreground` in a native user terminal or configure Windows Task Scheduler."
+            "Windows detected: use `sift worker windows-task --apply` to register a native Windows Task Scheduler logon task."
+        ],
+    }
+
+
+def render_windows_worker_launcher(
+    paths: SiftPaths,
+    sift_bin: str | None = None,
+) -> str:
+    """Render PowerShell launcher script invoked by Windows Task Scheduler."""
+    exe = sift_bin or resolve_sift_executable()
+    return (
+        "# Sift Background Dispatch Worker — launched in native Windows user session\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        f'& "{exe}" --db "{paths.db_path}" --config "{paths.config_path}" worker start --foreground\n'
+    )
+
+
+def install_windows_worker_task(
+    paths: SiftPaths,
+    apply: bool = False,
+    start_now: bool = False,
+    remove: bool = False,
+    task_name: str = "SiftBackgroundWorker",
+    sift_bin: str | None = None,
+) -> dict[str, Any]:
+    """Generate and optionally register/start/remove a Windows Task Scheduler logon task for sift worker."""
+    hooks_dir = paths.config_dir / "hooks"
+    script_path = hooks_dir / "sift-worker-start.ps1"
+    content = render_windows_worker_launcher(paths, sift_bin=sift_bin)
+
+    if remove:
+        removed = False
+        if apply and os.name == "nt":
+            subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    f"Stop-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue; "
+                    f"Unregister-ScheduledTask -TaskName '{task_name}' -Confirm:$false -ErrorAction SilentlyContinue",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            removed = True
+        return {
+            "task_name": task_name,
+            "script_path": str(script_path),
+            "removed": removed,
+            "dry_run": not apply,
+        }
+
+    registered = False
+    started = False
+    register_stderr = ""
+    if apply:
+        ensure_private_dir(hooks_dir)
+        atomic_write_text(script_path, content)
+        if os.name == "nt":
+            ps_register = (
+                "$ErrorActionPreference = 'Stop'; "
+                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
+                f"-Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{script_path}\"'; "
+                "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
+                "$settings = New-ScheduledTaskSettingsSet "
+                "-ExecutionTimeLimit ([TimeSpan]::Zero) "
+                "-AllowStartIfOnBatteries "
+                "-DontStopIfGoingOnBatteries "
+                "-RestartCount 3 "
+                "-RestartInterval (New-TimeSpan -Minutes 1) "
+                "-MultipleInstances IgnoreNew; "
+                f"Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger "
+                "-Settings $settings -Description 'Sift Multi-Agent Background Dispatch Worker' -Force | Out-Null"
+            )
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps_register],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                register_stderr = (res.stderr or res.stdout).strip()
+                raise SiftError(
+                    ErrorCode.INTERNAL_ERROR,
+                    f"Failed to register Windows Scheduled Task '{task_name}': {register_stderr}",
+                )
+            registered = True
+            if start_now:
+                st = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-Command",
+                        f"Start-ScheduledTask -TaskName '{task_name}'",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                started = st.returncode == 0
+
+    return {
+        "task_name": task_name,
+        "script_path": str(script_path),
+        "applied": bool(apply),
+        "dry_run": not apply,
+        "registered": registered,
+        "started": started,
+        "content": content,
+        "next_steps": [
+            f"Start now: Start-ScheduledTask -TaskName '{task_name}'",
+            f"Check task: Get-ScheduledTask -TaskName '{task_name}' | Get-ScheduledTaskInfo",
+            f"Stop task: Stop-ScheduledTask -TaskName '{task_name}'",
+            "Check worker: sift worker status",
         ],
     }
