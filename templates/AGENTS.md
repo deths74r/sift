@@ -17,6 +17,7 @@ When working in this repository with the `sift` MCP server connected:
    - Call `list_available_models` to inspect locally installed models and capability profiles before dispatching peers. If main models lack capability profiles, research them and save profiles via `upsert_model_profile`.
    - When automated dispatch is enabled, pass explicit `model`, `effort`, and `selection_rationale` to `request_review(..., auto_dispatch=True)`, `dispatch_agent`, or `request_edit`.
    - Use `request_edit` + `get_edit_diff` for isolated Git-worktree edits when enabled; never expect automatic merges into the live checkout.
+   - **Never hang waiting for background jobs:** Pass `wait_seconds=60` for quick jobs and re-check via `get_dispatch_job(job_id, wait_seconds=60)` at most 2–3 times. For longer jobs, continue parallel work or share the `job_id` with the user (desktop notifications will alert when done) and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` on your next turn.
 5. **Institutional Memory & Cleanup**
    - Record durable findings with `record_finding` using accurate epistemic types (`observation`, `verified_fact`, `assumption`, `hypothesis`).
    - Acknowledge processed messages (`acknowledge_message`), complete tasks (`complete_task`), and release all file leases before finishing.

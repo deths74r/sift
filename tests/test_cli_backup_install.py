@@ -11,11 +11,13 @@ from typer.testing import CliRunner
 from sift.cli import app
 from sift.errors import ErrorCode, SiftError
 from sift.installers import (
+    install_claude_code_hooks,
     install_client_config,
     install_systemd_unit,
     install_windows_worker_task,
     uninstall_client_config,
 )
+from sift.notifications import format_job_notification, send_desktop_notification
 
 runner = CliRunner()
 
@@ -186,3 +188,87 @@ def test_cli_json_commands_and_export(sift_env):
     assert r_exp.exit_code == 0, r_exp.output
     md = json.loads(r_exp.output)["data"]["markdown"]
     assert "CLI Decision" in md
+
+
+def test_inbox_brief_claude_hooks_and_notifications(sift_env):
+    svc = sift_env["service"]
+    ws = sift_env["ws"]
+    paths = sift_env["paths"]
+    home = sift_env["home_dir"]
+
+    # Notifications suppressed by autouse SIFT_DISABLE_NOTIFICATIONS=1
+    assert send_desktop_notification("Test", "Body") is False
+
+    # Empty inbox-brief prints nothing when --quiet-if-empty
+    base = [
+        "--db",
+        str(paths.db_path),
+        "--config",
+        str(paths.config_path),
+        "--workspace",
+        str(ws.workspace_path),
+    ]
+    r_empty = runner.invoke(app, [*base, "inbox-brief", "--agent", "claude", "--quiet-if-empty"])
+    assert r_empty.exit_code == 0
+    assert r_empty.output.strip() == ""
+
+    # After a message arrives, inbox-brief prints concise notification
+    svc.send_message(ws=ws, sender="antigravity", recipients=["claude"], subject="Diff ready", body="Check branch")
+    r_nonempty = runner.invoke(app, [*base, "inbox-brief", "--agent", "claude", "--quiet-if-empty"])
+    assert r_nonempty.exit_code == 0
+    assert "1 unacknowledged message(s)" in r_nonempty.output
+    assert "Diff ready" in r_nonempty.output
+
+    # Claude Code hook installer preserves existing settings & other hooks, and uninstalls cleanly
+    settings_path = home / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps(
+            {
+                "agentPushNotifEnabled": True,
+                "hooks": {
+                    "SessionStart": [
+                        {"matcher": "", "hooks": [{"type": "command", "command": "echo existing"}]}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dr = install_claude_code_hooks(apply=False, sift_bin="/usr/local/bin/sift", home_dir=home)
+    assert dr["dry_run"] is True
+    assert dr["applied"] is False
+
+    r1 = install_claude_code_hooks(apply=True, sift_bin="/usr/local/bin/sift", home_dir=home)
+    assert r1["applied"] is True
+    assert r1["backup_path"] is not None
+
+    # Idempotent second apply
+    r2 = install_claude_code_hooks(apply=True, sift_bin="/usr/local/bin/sift", home_dir=home)
+    assert r2["already_matching"] is True
+    assert r2["applied"] is False
+
+    saved = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert saved["agentPushNotifEnabled"] is True
+    assert len(saved["hooks"]["SessionStart"]) == 2
+    assert len(saved["hooks"]["UserPromptSubmit"]) == 1
+
+    # Remove leaves existing hook intact
+    rem = install_claude_code_hooks(apply=True, remove=True, sift_bin="/usr/local/bin/sift", home_dir=home)
+    assert rem["applied"] is True
+    after_rem = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert len(after_rem["hooks"]["SessionStart"]) == 1
+    assert "UserPromptSubmit" not in after_rem["hooks"]
+
+    # Job notification formatting smoke check
+    cfg = svc.reload_config()
+    cfg.worker.enabled = True
+    cfg.worker.allowed_agents = ["claude"]
+    cfg.worker.allowed_workspaces = [str(ws.workspace_path)]
+    from sift.config import save_config
+
+    save_config(cfg, paths.config_path)
+    job = svc.dispatch_agent(ws=ws, actor="antigravity", target_agent="claude", job_type="read_only_review", prompt="check")
+    title, body = format_job_notification(job)
+    assert "claude" in title and job.id in body

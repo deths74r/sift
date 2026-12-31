@@ -66,6 +66,7 @@ class WorkerConfig(BaseModel):
     max_invocations_per_project_per_hour: int = Field(default=20, ge=1, le=1000)
     poll_interval_seconds: float = Field(default=1.5, ge=0.1, le=60.0)
     max_diff_patch_bytes: int = Field(default=65536, ge=1024, le=1048576)
+    desktop_notifications: bool = True
 
 
 def default_machine_label() -> str:

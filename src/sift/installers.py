@@ -505,3 +505,89 @@ def install_windows_worker_task(
             "Check worker: sift worker status",
         ],
     }
+
+
+_CLAUDE_HOOK_MARKER = "inbox-brief --agent claude"
+
+
+def install_claude_code_hooks(
+    apply: bool = False,
+    remove: bool = False,
+    sift_bin: str | None = None,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Idempotently install/remove Sift auto-check SessionStart & UserPromptSubmit hooks in ~/.claude/settings.json."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    settings_path = home / ".claude" / "settings.json"
+    exe = sift_bin or resolve_sift_executable()
+    cmd = f'"{exe}" inbox-brief --agent claude --quiet-if-empty'
+
+    existing: dict[str, Any] = {}
+    if settings_path.exists():
+        raw_text = settings_path.read_text(encoding="utf-8").strip()
+        if raw_text:
+            try:
+                existing = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Existing {settings_path} is not valid JSON: {exc}",
+                ) from exc
+    if not isinstance(existing, dict):
+        raise SiftError(ErrorCode.VALIDATION_ERROR, f"{settings_path} must be a JSON object.")
+
+    hooks_root = dict(existing.get("hooks") or {})
+    changed = False
+
+    def _is_sift_group(group: Any) -> bool:
+        if not isinstance(group, dict):
+            return False
+        for h in group.get("hooks") or []:
+            if isinstance(h, dict) and _CLAUDE_HOOK_MARKER in str(h.get("command") or ""):
+                return True
+        return False
+
+    desired_group = {
+        "matcher": "",
+        "hooks": [{"type": "command", "command": cmd}],
+    }
+
+    for event_name in ("SessionStart", "UserPromptSubmit"):
+        groups = list(hooks_root.get(event_name) or [])
+        filtered = [g for g in groups if not _is_sift_group(g)]
+        if remove:
+            if len(filtered) != len(groups):
+                changed = True
+            if filtered:
+                hooks_root[event_name] = filtered
+            else:
+                hooks_root.pop(event_name, None)
+        else:
+            existing_sift = [g for g in groups if _is_sift_group(g)]
+            if existing_sift != [desired_group]:
+                changed = True
+            hooks_root[event_name] = [*filtered, desired_group]
+
+    new_data = dict(existing)
+    if hooks_root:
+        new_data["hooks"] = hooks_root
+    else:
+        new_data.pop("hooks", None)
+
+    backup_path = None
+    if apply and changed:
+        ensure_private_dir(settings_path.parent)
+        backup_path = _backup_file(settings_path)
+        atomic_write_text(settings_path, json.dumps(new_data, indent=2) + "\n")
+
+    return {
+        "client": "claude",
+        "settings_path": str(settings_path),
+        "command": cmd,
+        "events": ["SessionStart", "UserPromptSubmit"],
+        "action": "remove" if remove else "install",
+        "applied": bool(apply and changed),
+        "already_matching": not changed,
+        "dry_run": not apply,
+        "backup_path": str(backup_path) if backup_path else None,
+    }

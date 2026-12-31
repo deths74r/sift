@@ -3137,6 +3137,76 @@ class SiftService:
             "max_effort": cfg.worker.max_effort,
             "max_discussion_rounds": cfg.worker.max_discussion_rounds,
             "max_concurrent_jobs": cfg.worker.max_concurrent_jobs,
+            "desktop_notifications": cfg.worker.desktop_notifications,
+        }
+
+    def get_inbox_brief(
+        self,
+        ws: ResolvedWorkspace,
+        agent_id: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Fast read-only brief of unacknowledged messages and active/ready dispatch jobs for hooks."""
+        is_admin = self.reload_config().is_human_admin(agent_id)
+        with self.db.read_connection() as conn:
+            msg_clauses = [
+                "m.workspace_id = ?",
+                "mr.recipient = ?",
+                "mr.acknowledged_at IS NULL",
+            ]
+            msg_params: list[Any] = [ws.workspace_id, agent_id]
+            if not is_admin:
+                msg_clauses.append("(m.visibility_state != 'sealed' OR m.sender = ?)")
+                msg_params.append(agent_id)
+            msg_rows = conn.execute(
+                f"""
+                SELECT m.id, m.sender, m.priority, m.subject, m.body, m.kind, m.created_at
+                FROM messages m
+                JOIN message_recipients mr ON mr.message_id = m.id
+                WHERE {' AND '.join(msg_clauses)}
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                [*msg_params, limit],
+            ).fetchall()
+
+            job_rows = conn.execute(
+                """
+                SELECT id, target_agent, job_type, status, model, effort, worktree_status,
+                       worktree_branch, updated_at
+                FROM dispatch_jobs
+                WHERE workspace_id = ?
+                  AND requested_by = ?
+                  AND (
+                      status IN ('queued', 'running', 'ambiguous_review_required')
+                      OR worktree_status = 'ready_for_review'
+                  )
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, agent_id, limit),
+            ).fetchall()
+
+        messages = [
+            {
+                "id": r["id"],
+                "sender": r["sender"],
+                "priority": r["priority"],
+                "kind": r["kind"],
+                "preview": (r["subject"] or r["body"]).replace("\n", " ").strip()[:100],
+                "created_at": r["created_at"],
+            }
+            for r in msg_rows
+        ]
+        jobs = [dict(r) for r in job_rows]
+        has_updates = bool(messages or jobs)
+        return {
+            "workspace_id": ws.workspace_id,
+            "project_name": ws.project_name,
+            "agent_id": agent_id,
+            "has_updates": has_updates,
+            "unacknowledged_messages": messages,
+            "notable_jobs": jobs,
         }
 
     def list_available_models(

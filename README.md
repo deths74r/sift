@@ -60,8 +60,9 @@ The background worker is **off by default**. When you enable it with `--allow-ed
 
 1. Sift creates a separate Git worktree on a new branch (`sift/<job_id>`) outside your working folder—your active branch is never touched and agents never conflict.
 2. The target CLI (`claude`, `codex`, or `agy`) runs in sandboxed edit mode inside that isolated worktree (with `git push` and `sudo` blocked) using the requested model and effort level.
-3. Sift commits the result to that branch and posts a summary back to the thread.
-4. You review the diff and decide whether to merge or throw it away:
+3. Sift commits the result to that branch, posts a summary back to the thread, and fires a native desktop notification (Windows Toast / Linux `notify-send` / macOS Notification Center) so nobody hangs waiting or misses finished work.
+4. For Claude Code, `sift install-hooks --client claude --apply` installs automatic `SessionStart` and `UserPromptSubmit` hooks (`sift inbox-brief --agent claude --quiet-if-empty`) so completed Sift jobs and unread messages appear in Claude's context automatically with zero noise when idle.
+5. You review the diff and decide whether to merge or throw it away:
 
 ```bash
 # Sync locally installed models and enable the worker (with isolated worktree edits)
@@ -72,6 +73,9 @@ sift worker enable --agent antigravity --agent claude --agent codex --allow-work
 sift worker start --foreground
 sift worker windows-task --apply --start   # Windows Task Scheduler (starts at login)
 sift worker systemd --apply                # Linux systemd --user service
+
+# Optional: auto-inject pending Sift updates into Claude Code on session start & prompt submit
+sift install-hooks --client claude --apply
 
 # Inspect, merge, or discard completed worktree edits
 sift worker jobs

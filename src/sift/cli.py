@@ -21,6 +21,7 @@ from sift.errors import ErrorCode, SiftError
 from sift.installers import (
     SUPPORTED_CLIENTS,
     inspect_client_configs,
+    install_claude_code_hooks,
     install_client_config,
     install_systemd_unit,
     install_windows_worker_task,
@@ -235,6 +236,81 @@ def cmd_inbox(
         console.print(table)
 
     _emit(cli, data, _render)
+
+
+@app.command("inbox-brief")
+def cmd_inbox_brief(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent", "-a", help="Agent identity to check (antigravity | claude | codex)."),
+    quiet_if_empty: bool = typer.Option(
+        True,
+        "--quiet-if-empty/--show-empty",
+        help="Emit zero output when no unacknowledged messages or notable jobs exist (ideal for hooks).",
+    ),
+) -> None:
+    """Fast check of unacknowledged Sift messages and pending/ready dispatch jobs for client hooks."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_inbox_brief(cli.resolved_workspace(), agent_id=agent)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    if cli.json_output:
+        _emit(cli, data)
+        return
+
+    if not data["has_updates"]:
+        if not quiet_if_empty:
+            typer.echo(f"[Sift] No pending messages or dispatch updates for {agent}.")
+        return
+
+    lines = [
+        f"[Sift] Pending updates for `{agent}` in `{data['project_name']}` "
+        f"({len(data['unacknowledged_messages'])} unacknowledged message(s), "
+        f"{len(data['notable_jobs'])} active/ready job(s)):"
+    ]
+    for m in data["unacknowledged_messages"]:
+        lines.append(f"  - {m['id']} from {m['sender']} ({m['priority']}): {m['preview']}")
+    for j in data["notable_jobs"]:
+        me = f"{j['model'] or 'default'}/{j['effort'] or '-'}"
+        wt = f" [{j['worktree_status']} on {j['worktree_branch']}]" if j.get("worktree_status") else ""
+        lines.append(f"  - {j['id']} ({j['target_agent']} {me}, {j['job_type']}): {j['status']}{wt}")
+    lines.append(
+        "Call `read_inbox(unacknowledged_only=True)`, `get_dispatch_job(job_id)`, or `get_edit_diff(job_id)` to review."
+    )
+    typer.echo("\n".join(lines))
+
+
+@app.command("install-hooks")
+def cmd_install_hooks(
+    ctx: typer.Context,
+    client: str = typer.Option("claude", "--client", help="Client to configure auto-check hooks for (claude)."),
+    apply: bool = typer.Option(False, "--apply", help="Apply hook changes (creates backup). Defaults to dry-run."),
+    remove: bool = typer.Option(False, "--remove", help="Remove Sift hooks."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing."),
+) -> None:
+    """Install automatic Sift inbox/job check-in hooks (e.g. Claude Code SessionStart & UserPromptSubmit)."""
+    cli = _get_cli_ctx(ctx)
+    if client != "claude":
+        _handle_error(cli, SiftError(ErrorCode.VALIDATION_ERROR, "Currently supported hook client: claude"))
+        return
+    do_apply = apply and not dry_run
+    try:
+        data = install_claude_code_hooks(apply=do_apply, remove=remove)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(
+        cli,
+        data,
+        lambda d: console.print(
+            f"[green]Claude Code hooks ({d['action']})[/green]: "
+            f"{'applied' if d['applied'] else ('already configured' if d['already_matching'] else 'would update (dry-run)')} "
+            f"-> {d['settings_path']} (events={d['events']})"
+        ),
+    )
 
 
 @app.command("send")
@@ -853,6 +929,11 @@ def cmd_worker_enable(
     allow_edits: bool = typer.Option(False, "--allow-edits", help="Opt in to isolated Git-worktree workspace_edit jobs."),
     max_effort: str | None = typer.Option(None, "--max-effort"),
     max_rounds: int | None = typer.Option(None, "--max-rounds"),
+    notifications: bool | None = typer.Option(
+        None,
+        "--notifications/--no-notifications",
+        help="Enable/disable OS desktop notifications when dispatch jobs finish.",
+    ),
 ) -> None:
     cli = _get_cli_ctx(ctx)
     try:
@@ -882,6 +963,8 @@ def cmd_worker_enable(
             cfg.worker.max_effort = max_effort
         if max_rounds is not None:
             cfg.worker.max_discussion_rounds = max_rounds
+        if notifications is not None:
+            cfg.worker.desktop_notifications = notifications
 
         save_config(cfg, svc.paths.config_path)
         data = svc.worker_status_summary()

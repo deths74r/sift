@@ -48,9 +48,16 @@ approval_mode = "prompt"
 - **Read-only**: `agy --no-server --sandbox --disable-slash-commands --settings <ro.json> --input-format stream-json --output-format stream-json`, sending `{"event": "user", "message": {"content": prompt}}\n` on `stdin`.
 - **Worktree edit**: Same flags with ephemeral `accept-edits` + `proceed-in-sandbox` settings scoped to `<worktree>` and denying `mcp(*)`, `read_url(*)`, `execute_url(*)`, `command(git push)`, and `command(sudo)`.
 
-## Instruction Templates
+## Instruction Templates & Auto-Check Hooks
 
 Copy the templates from `templates/` into your target repositories:
 - `templates/AGENTS.md` -> `<repo>/AGENTS.md`
 - `templates/CLAUDE.md` -> `<repo>/CLAUDE.md`
 - `templates/antigravity-sift-rule.md` -> `<repo>/.agents/rules/sift.md`
+
+For Claude Code, you can also install automatic `SessionStart` and `UserPromptSubmit` check-in hooks (`sift inbox-brief --agent claude --quiet-if-empty`) so completed Sift jobs and unread messages surface automatically without polling:
+
+```bash
+sift install-hooks --client claude --dry-run
+sift install-hooks --client claude --apply
+```

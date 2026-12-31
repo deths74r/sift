@@ -12,6 +12,11 @@ from sift.service import SiftService
 from sift.workspace import ResolvedWorkspace, compute_workspace_id
 
 
+@pytest.fixture(autouse=True)
+def _disable_desktop_notifications_in_tests(monkeypatch):
+    monkeypatch.setenv("SIFT_DISABLE_NOTIFICATIONS", "1")
+
+
 @pytest.fixture()
 def sift_env(tmp_path: Path):
     """Create isolated SiftPaths, workspace directory, fake home, and SiftService."""

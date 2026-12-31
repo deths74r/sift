@@ -48,6 +48,7 @@ def _build_server_instructions(service: SiftService, agent_id: str) -> str:
         "- Claim tasks atomically via `claim_task` and acquire advisory leases via `acquire_file_lease` before editing shared files.",
         "- Prefer blind independent reviews (`request_review(..., independent=True)`) and evidence-based disagreement; never optimize for agreement.",
         "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`.",
+        "- Non-hanging dispatch protocol: pass `wait_seconds=60` on `dispatch_agent` / `request_edit` for quick jobs; if still `queued`/`running`, re-check with `get_dispatch_job(job_id, wait_seconds=60)` at most 2-3 times (never hang indefinitely). For longer jobs, report the `job_id` to the user or continue parallel work, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.",
         f"- Locally discovered models: {model_summary}.",
     ]
     if unprofiled_main > 0:

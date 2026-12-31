@@ -219,7 +219,12 @@ When `workspace_edit` is enabled and a peer invokes `request_edit` or `dispatch_
    - `merge` refuses if the main checkout has uncommitted changes, aborts cleanly (`git merge --abort`) on any merge conflict leaving zero conflict markers behind, and removes the worktree + deletes the merged branch on success.
    - `discard` idempotently removes the worktree and deletes the branch.
 
-### Optional Persistent User Service (`systemd --user`)
+- **Completion notifications & non-hanging agent protocol**:
+  - Fire best-effort native desktop notifications when a dispatch job finishes (`worker.desktop_notifications = true`, toggleable via `--notifications/--no-notifications` and suppressed when `SIFT_DISABLE_NOTIFICATIONS=1`): Windows 11 WinRT Toast via PowerShell AUMID, Linux `notify-send`, macOS `osascript`.
+  - Provide a fast (< 50ms) `sift inbox-brief --agent <id> --quiet-if-empty` CLI command plus `sift install-hooks --client claude [--dry-run|--apply|--remove]` installing `SessionStart` and `UserPromptSubmit` hooks in `~/.claude/settings.json` (preserving all existing keys/hooks with backups) so completed jobs and unread messages surface automatically without polling or token noise.
+  - Instruct agents (in `MCPServer(instructions=...)` and `AGENTS.md`/`CLAUDE.md`/Antigravity templates) to use bounded `wait_seconds=60` chunks (at most 2–3 re-checks via `get_dispatch_job`), never hang indefinitely, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.
+
+### Optional Persistent User Service (`systemd --user` & Windows Task Scheduler)
 
 Provide `sift worker systemd [--dry-run | --apply]` generating `~/.config/systemd/user/sift-worker.service` (never auto-enabled without user approval):
 
@@ -233,13 +238,13 @@ Provide `sift worker systemd [--dry-run | --apply]` generating `~/.config/system
 
 Provide readable terminal output (Rich tables/panels) AND `--json` output across all commands, plus Markdown export:
 
-- `sift banner`, `sift status`, `sift agents`, `sift inbox`, `sift send`, `sift threads`, `sift thread <id>`
+- `sift banner`, `sift status`, `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
 - `sift tasks` (list/create/assign/update/complete/block/reopen/history)
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
-- `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`, `windows-task [--dry-run|--apply|--start|--remove]`)
+- `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ... --notifications/--no-notifications]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`, `windows-task [--dry-run|--apply|--start|--remove]`)
 - `sift sync` (`init --remote <git_url> [--branch main] [--label <os>] [--auto-push] [--debounce 5]`, `auto <on|off> [--debounce 5]`, `status [--offline]`, `push [--force] [--if-changed] [--debounce N]`, `pull [--force] [--if-newer]`, `hooks [--dry-run|--apply] [--os linux|windows]`)
-- `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]` and `sift uninstall`
+- `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]`, `sift uninstall`, and `sift install-hooks [--client claude] [--dry-run|--apply|--remove]`
 - `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, Git sync status, and all 3 provider adapters)
 - `sift backup`, `sift restore`, `sift export` (Markdown export of threads, reviews, decisions, and project summaries)
 

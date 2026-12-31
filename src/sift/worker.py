@@ -16,6 +16,7 @@ from typing import Any
 from sift.errors import SiftError
 from sift.logging_utils import log_event
 from sift.models import DispatchJobRecord, utc_now_iso
+from sift.notifications import notify_dispatch_job_finished
 from sift.paths import atomic_write_text
 from sift.providers import ExecutionMode, get_provider_adapter
 from sift.service import SiftService
@@ -205,7 +206,9 @@ class DispatchWorker:
 
         try:
             if self._check_cancelled_in_db(job.id):
-                return self.service.get_dispatch_job(None, job.id)
+                final_job = self.service.get_dispatch_job(None, job.id)
+                notify_dispatch_job_finished(final_job, enabled=cfg.worker.desktop_notifications)
+                return final_job
 
             # Setup isolated Git worktree for workspace_edit jobs
             if execution_mode == "workspace_edit":
@@ -290,7 +293,9 @@ class DispatchWorker:
                         ),
                     )
                 )
-                return self.service.get_dispatch_job(None, job.id)
+                final_job = self.service.get_dispatch_job(None, job.id)
+                notify_dispatch_job_finished(final_job, enabled=cfg.worker.desktop_notifications)
+                return final_job
 
             # Finalize worktree if workspace_edit
             wt_commit_sha = None
@@ -376,7 +381,9 @@ class DispatchWorker:
                     ),
                 )
             )
-            return self.service.get_dispatch_job(None, job.id)
+            completed_job = self.service.get_dispatch_job(None, job.id)
+            notify_dispatch_job_finished(completed_job, enabled=cfg.worker.desktop_notifications)
+            return completed_job
 
         except Exception as exc:
             log_event(logger, logging.ERROR, "Dispatch job raised exception", job_id=job.id, error=str(exc))
