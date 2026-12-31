@@ -1,3 +1,17 @@
+<p align="center">
+  <img src="assets/sift-logo-banner.png" alt="Sift — Local-First Multi-Agent MCP Collaboration Service" width="840" />
+</p>
+
+```text
+   o   o   o      ███████╗██╗███████╗████████╗
+  \::://\:::/     ██╔════╝██║██╔════╝╚══██╔══╝
+   \:+:+:+:/      ███████╗██║█████╗     ██║
+    \:+:+:/       ╚════██║██║██╔══╝     ██║
+     | : |        ███████║██║██║        ██║
+       *          ╚══════╝╚═╝╚═╝        ╚═╝
+                  [ LOCAL-FIRST MULTI-AGENT MCP // SYS.03 ]
+```
+
 # Sift
 
 **Sift** is a local-first, vendor-independent Model Context Protocol (MCP) collaboration service that lets multiple AI coding agents—**Google Antigravity** (desktop app + `agy` CLI), **Anthropic Claude Code CLI** (`claude`), and **OpenAI Codex CLI** (`codex`)—communicate, coordinate tasks and file leases, run blind independent peer reviews without anchoring bias, maintain persistent institutional memory, select the optimal local model for each job, wake each other automatically for read-only reviews, and optionally delegate isolated Git-worktree code edits—all under explicit human direction.

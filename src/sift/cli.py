@@ -35,6 +35,16 @@ from sift.workspace import ResolvedWorkspace, canonicalize_path, compute_workspa
 console = Console()
 err_console = Console(stderr=True)
 
+SIFT_ASCII_BANNER = (
+    "   o   o   o      ███████╗██╗███████╗████████╗\n"
+    "  \\::://\\:::/     ██╔════╝██║██╔════╝╚══██╔══╝\n"
+    "   \\:+:+:+:/      ███████╗██║█████╗     ██║\n"
+    "    \\:+:+:/       ╚════██║██║██╔══╝     ██║\n"
+    "     | : |        ███████║██║██║        ██║\n"
+    "       *          ╚══════╝╚═╝╚═╝        ╚═╝\n"
+    "                  [ LOCAL-FIRST MULTI-AGENT MCP // SYS.03 ]"
+)
+
 app = typer.Typer(
     name="sift",
     help="Sift: local-first, vendor-independent multi-agent MCP collaboration CLI.",
@@ -121,6 +131,13 @@ def main_callback(
 # =============================================================================
 # Core Status, Agents, Inbox & Threads
 # =============================================================================
+
+
+@app.command("banner")
+def cmd_banner(ctx: typer.Context) -> None:
+    """Display the Sift phosphor-green ASCII terminal banner."""
+    cli = _get_cli_ctx(ctx)
+    _emit(cli, {"banner": SIFT_ASCII_BANNER}, lambda _: console.print(f"[bold #00FF66]{SIFT_ASCII_BANNER}[/bold #00FF66]"))
 
 
 @app.command("status")
@@ -1171,6 +1188,7 @@ def cmd_doctor(ctx: typer.Context) -> None:
     }
 
     def _render(d: dict[str, Any]) -> None:
+        console.print(f"[bold #00FF66]{SIFT_ASCII_BANNER}[/bold #00FF66]\n")
         table = Table(title="Sift Doctor")
         table.add_column("Check", style="cyan")
         table.add_column("Status")
