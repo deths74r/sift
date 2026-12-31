@@ -31,3 +31,18 @@ When `DispatchWorker` starts, it automatically inspects any jobs left in `status
 - **Output already recorded** (`result_message_id` or idempotent message `dispatch:<job_id>` exists): reconciled to `completed` without re-running.
 - **External CLI already started** (`subprocess_started_at IS NOT NULL`): marked `ambiguous_review_required` for human inspection (never silently duplicated).
 - **Crashed before launching subprocess**: safely requeued to `queued`.
+
+## Cross-OS Private Git Sync (`sift sync`)
+
+For dual-boot (e.g., Windows 11 + Fedora) or multi-machine setups, `sift sync` synchronizes Sift's SQLite state through a private Git repository while keeping `config.json`, `worker.pid`, `worktrees/`, and `sift.log` local to each OS:
+
+```bash
+sift sync init --remote git@github.com:<you>/sift-state.git --label fedora-45
+sift sync pull    # verifies SHA-256 + integrity, takes a pre-sync-pull backup, restores atomically
+sift sync push    # checkpoints WAL, exports clean DELETE-mode snapshot + manifest, commits & pushes
+sift sync status  # shows in_sync | local_ahead | remote_ahead | diverged
+sift sync hooks --dry-run   # preview systemd --user (Linux) or PowerShell (Windows) login/shutdown hooks
+```
+
+- `push` refuses to overwrite if the remote has a higher `sync_generation` unless `--force` is specified.
+- `pull` refuses to overwrite unsynced local modifications unless `--force` is specified, and always creates a local `pre-sync-pull` safety backup before replacing `sift.db`.

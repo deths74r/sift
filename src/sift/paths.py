@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import random
 import stat
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,13 +60,32 @@ def check_private_permissions(path: Path, is_dir: bool) -> dict[str, object]:
 
 
 def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
-    """Atomically write text to a private (0600) file."""
+    """Atomically write text to a private (0600) file with Windows concurrent-replace retry."""
     ensure_private_dir(path.parent)
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     tmp_path.write_text(content, encoding=encoding)
     set_private_file_permissions(tmp_path)
-    os.replace(tmp_path, path)
-    set_private_file_permissions(path)
+    last_exc: OSError | None = None
+    try:
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, path)
+                set_private_file_permissions(path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt + 1 < 8:
+                    time.sleep(0.015 * (attempt + 1) + random.uniform(0.0, 0.015))
+                    continue
+                raise
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if last_exc is not None:
+            raise last_exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -94,12 +116,20 @@ class SiftPaths:
         return self.data_dir / "antigravity_models_cache.json"
 
     @property
+    def sync_repo_dir(self) -> Path:
+        return self.data_dir / "sync_repo"
+
+    @property
     def log_path(self) -> Path:
         return self.state_dir / "sift.log"
 
     @property
     def worker_pid_path(self) -> Path:
         return self.state_dir / "worker.pid"
+
+    @property
+    def sync_state_path(self) -> Path:
+        return self.state_dir / "sync_state.json"
 
     def ensure_all(self) -> None:
         ensure_private_dir(self.data_dir)
@@ -139,6 +169,10 @@ def resolve_paths(
 
     if db_override is not None:
         db_path = Path(db_override).expanduser().resolve()
+        if not os.environ.get("SIFT_DATA_DIR") and not os.environ.get("XDG_DATA_HOME"):
+            data_dir = db_path.parent
+        if not os.environ.get("SIFT_STATE_DIR") and not os.environ.get("XDG_STATE_HOME"):
+            state_dir = db_path.parent
     elif os.environ.get("SIFT_DB"):
         db_path = Path(os.environ["SIFT_DB"]).expanduser().resolve()
     else:

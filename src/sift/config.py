@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import platform
 import re
 from pathlib import Path
 from typing import Literal
@@ -67,12 +68,28 @@ class WorkerConfig(BaseModel):
     max_diff_patch_bytes: int = Field(default=65536, ge=1024, le=1048576)
 
 
+def default_machine_label() -> str:
+    sys_name = platform.system().lower() or "unknown"
+    node = platform.node() or "local"
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", f"{sys_name}-{node}").strip("-")
+    return cleaned or "local"
+
+
+class SyncConfig(BaseModel):
+    enabled: bool = False
+    remote_url: str | None = None
+    branch: str = "main"
+    auto_backup_before_pull: bool = True
+    machine_label: str = Field(default_factory=default_machine_label)
+
+
 class SiftConfig(BaseModel):
     version: int = 1
     human_admin_id: str = Field(default_factory=detect_human_admin_id)
     participants: list[ParticipantConfig] = Field(default_factory=list)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    sync: SyncConfig = Field(default_factory=SyncConfig)
     log_level: str = "INFO"
 
     def model_post_init(self, __context: object) -> None:

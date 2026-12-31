@@ -84,6 +84,16 @@ Support two explicit workspace modes in `sift-mcp`:
 
 Every MCP tool accepts an optional `workspace: str | None = None` parameter.
 
+### Cross-OS Portable Workspace Identity & Private Git Sync (`sift sync`)
+
+Support dual-boot and multi-machine workflows (e.g., Windows 11 + Linux/Fedora or macOS) seamlessly:
+
+- **Portable `workspace_id`**: Derive `workspace_id` deterministically across operating systems using: (1) optional `.sift-workspace` override file in the workspace root, (2) normalized Git `origin` remote URL (treating SSH and HTTPS variants identically) or fallback to the repo's initial root commit SHA (`git rev-list --max-parents=0 --all`) plus relative POSIX subpath for monorepo subdirectories, or (3) canonical local path for non-Git directories. Automatically migrate any legacy path-hashed workspace row to the portable ID in `ensure_workspace` without data loss.
+- **Private Git Sync (`sift sync`)**: Sync Sift's local SQLite state across OS boots/machines through a user-owned private Git repository (`<data_dir>/sync_repo/`), keeping OS-specific files (`config.json`, `worker.pid`, `sift.log`, `worktrees/`, `antigravity_models_cache.json`) strictly local per OS:
+  - Always checkpoint WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and export a clean single-file SQLite snapshot (`sift_latest.db`, `journal_mode = DELETE`, zero `-wal`/`-shm` files committed) alongside a SHA-256 + `sync_generation` manifest (`sift_latest.db.manifest.json`).
+  - Enforce generation/SHA conflict guards so neither OS silently overwrites newer remote commits or unsynced local changes (requiring explicit `--force`, with an automatic local `pre-sync-pull` backup before restoring).
+  - Support idempotent `--if-changed` (push) and `--if-newer` (pull) flags plus `sift sync hooks [--dry-run | --apply]` generating Linux `systemd --user` login-pull / shutdown-push units and Windows PowerShell/Task Scheduler scripts.
+
 ---
 
 ## 4. Agent Identities & Trust Model
@@ -229,6 +239,7 @@ Provide readable terminal output (Rich tables/panels) AND `--json` output across
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
 - `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ...]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`)
+- `sift sync` (`init --remote <git_url> [--branch main] [--label <os>]`, `status [--offline]`, `push [--force] [--if-changed]`, `pull [--force] [--if-newer]`, `hooks [--dry-run|--apply] [--os linux|windows]`)
 - `sift install [--client all|antigravity|claude|claude-desktop|codex] [--dry-run|--apply]` and `sift uninstall`
 - `sift doctor` (checks DB integrity, WAL, FKs, permissions, migrations, client configs, worker status, and all 3 provider adapters)
 - `sift backup`, `sift restore`, `sift export` (Markdown export of threads, reviews, decisions, and project summaries)
@@ -263,7 +274,8 @@ Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, 
 10. Model catalog discovery/sync (Claude, Codex, Antigravity), profile preservation across re-sync, alias/effort validation, and effort-cap/model-allowlist enforcement.
 11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings).
 12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `get_edit_diff` returns branch/patch, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
-13. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
+13. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration) and dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation).
+14. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
 
 ### Deliverables
 

@@ -29,6 +29,7 @@ from sift.logging_utils import configure_logging
 from sift.models import error_envelope, ok_envelope, serialize_data
 from sift.paths import check_private_permissions, resolve_paths
 from sift.service import SiftService, is_pid_alive
+from sift.sync import GitSyncService, install_sync_hooks
 from sift.worker import DispatchWorker
 from sift.workspace import ResolvedWorkspace, canonicalize_path, compute_workspace_id
 
@@ -57,6 +58,7 @@ decisions_app = typer.Typer(help="Inspect, record, approve, and supersede archit
 escalations_app = typer.Typer(help="Inspect and resolve human escalations.")
 models_app = typer.Typer(help="Discover, sync, and profile local models across providers.")
 worker_app = typer.Typer(help="Manage the background dispatch worker and isolated worktree edits.")
+sync_app = typer.Typer(help="Sync Sift SQLite state across OS boots or machines via a private Git repo.")
 
 app.add_typer(tasks_app, name="tasks")
 app.add_typer(reviews_app, name="reviews")
@@ -65,6 +67,7 @@ app.add_typer(decisions_app, name="decisions")
 app.add_typer(escalations_app, name="escalations")
 app.add_typer(models_app, name="models")
 app.add_typer(worker_app, name="worker")
+app.add_typer(sync_app, name="sync")
 
 
 @dataclass
@@ -1099,6 +1102,149 @@ def cmd_worker_systemd(
 
 
 # =============================================================================
+# Cross-OS Private Git Sync (`sift sync`)
+# =============================================================================
+
+
+@sync_app.command("init")
+def cmd_sync_init(
+    ctx: typer.Context,
+    remote: str = typer.Option(..., "--remote", "-r", help="Private Git remote URL (e.g. git@github.com:<user>/sift-state.git)."),
+    branch: str = typer.Option("main", "--branch", "-b", help="Sync branch name."),
+    label: str | None = typer.Option(None, "--label", help="Machine/OS label (e.g. windows-11 or fedora-45)."),
+) -> None:
+    """Initialize private Git sync for dual-boot or multi-machine Sift state."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
+        data = sync_svc.init(remote_url=remote, branch=branch, machine_label=label)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(
+        cli,
+        data,
+        lambda d: console.print(
+            f"[green]Sync initialized[/green] -> {d['remote_url']} ({d['branch']}, label={d['machine_label']})\n"
+            f"Next: {d['next_action']}"
+        ),
+    )
+
+
+@sync_app.command("status")
+def cmd_sync_status(
+    ctx: typer.Context,
+    offline: bool = typer.Option(False, "--offline", help="Skip git fetch and use cached remote metadata."),
+) -> None:
+    """Check whether local Sift state is in_sync, local_ahead, remote_ahead, or diverged."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
+        data = sync_svc.status(offline=offline)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        table = Table(title="Sift Sync Status")
+        table.add_column("Field", style="cyan")
+        table.add_column("Value")
+        table.add_row("Enabled", str(d["enabled"]))
+        table.add_row("State", str(d["state"]))
+        table.add_row("Remote", str(d.get("remote_url") or "-"))
+        table.add_row("Branch", str(d.get("branch") or "-"))
+        table.add_row("Machine Label", str(d.get("machine_label") or "-"))
+        if d["enabled"]:
+            table.add_row("Local Generation", str(d.get("local_generation", 0)))
+            table.add_row("Remote Generation", str(d.get("remote_generation", 0)))
+            rm = d.get("remote_manifest") or {}
+            if rm:
+                table.add_row(
+                    "Last Remote Push",
+                    f"{rm.get('source_machine_label')} at {rm.get('pushed_at')}",
+                )
+        console.print(table)
+
+    _emit(cli, data, _render)
+
+
+@sync_app.command("push")
+def cmd_sync_push(
+    ctx: typer.Context,
+    force: bool = typer.Option(False, "--force", help="Overwrite remote even if remote is ahead."),
+    if_changed: bool = typer.Option(False, "--if-changed", help="Skip commit/push if local DB matches last synced snapshot."),
+) -> None:
+    """Checkpoint local SQLite DB and push a verified snapshot to the private Git sync repo."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
+        data = sync_svc.push(force=force, if_changed=if_changed)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(
+        cli,
+        data,
+        lambda d: console.print(
+            "[dim]Sync push skipped (no changes).[/dim]"
+            if d.get("skipped")
+            else f"[green]Pushed generation {d['generation']}[/green] ({d['sha256'][:12]}...) to {d['remote_url']}"
+        ),
+    )
+
+
+@sync_app.command("pull")
+def cmd_sync_pull(
+    ctx: typer.Context,
+    force: bool = typer.Option(False, "--force", help="Overwrite unsynced local changes (local backup still taken first)."),
+    if_newer: bool = typer.Option(False, "--if-newer", help="Skip restore if local generation is already up-to-date."),
+) -> None:
+    """Fetch, verify SHA-256 + integrity, back up local DB, and atomically restore latest remote snapshot."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        sync_svc = GitSyncService(svc.paths, svc.db, svc.config)
+        data = sync_svc.pull(force=force, if_newer=if_newer)
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(
+        cli,
+        data,
+        lambda d: console.print(
+            f"[dim]Sync pull skipped ({d.get('reason')}).[/dim]"
+            if d.get("skipped")
+            else f"[green]Pulled generation {d['generation']}[/green] from {d.get('pulled_from')} (backup: {d.get('safety_backup') or 'none'})"
+        ),
+    )
+
+
+@sync_app.command("hooks")
+def cmd_sync_hooks(
+    ctx: typer.Context,
+    apply: bool = typer.Option(False, "--apply", help="Write OS login/logout sync hook files."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview hook files without writing (default)."),
+    target_os: str | None = typer.Option(None, "--os", help="Override target OS (linux | windows)."),
+) -> None:
+    """Generate login-pull / shutdown-push auto-sync hooks for Fedora (systemd --user) or Windows."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    do_apply = apply and not dry_run
+    data = install_sync_hooks(svc.paths, apply=do_apply, target_os=target_os)
+
+    def _render(d: dict[str, Any]) -> None:
+        for path, content in d["files"].items():
+            console.print(Panel(content, title=f"{d['platform']} hook ({'WRITTEN' if d['applied'] else 'DRY-RUN'}) -> {path}"))
+        for step in d["next_steps"]:
+            console.print(f"  - {step}")
+
+    _emit(cli, data, _render)
+
+
+# =============================================================================
 # Install, Uninstall, Doctor, Backup, Restore, Export
 # =============================================================================
 
@@ -1176,6 +1322,21 @@ def cmd_doctor(ctx: typer.Context) -> None:
     clients = inspect_client_configs()
     providers = {name: adapter.probe() for name, adapter in svc.provider_registry.items()}
     worker = svc.worker_status_summary()
+    sync_cfg = svc.reload_config().sync
+    sync_state = {}
+    if svc.paths.sync_state_path.exists():
+        try:
+            sync_state = json.loads(svc.paths.sync_state_path.read_text(encoding="utf-8"))
+        except Exception:
+            sync_state = {}
+    sync_info = {
+        "enabled": sync_cfg.enabled,
+        "remote_url": sync_cfg.remote_url,
+        "branch": sync_cfg.branch,
+        "machine_label": sync_cfg.machine_label,
+        "last_synced_generation": sync_state.get("last_synced_generation"),
+        "last_synced_at": sync_state.get("last_synced_at"),
+    }
     overall_ok = db_health["ok"] and all(p["ok"] for p in perms.values())
     data = {
         "ok": overall_ok,
@@ -1185,6 +1346,7 @@ def cmd_doctor(ctx: typer.Context) -> None:
         "clients": clients,
         "providers": providers,
         "worker": worker,
+        "sync": sync_info,
     }
 
     def _render(d: dict[str, Any]) -> None:
@@ -1212,6 +1374,11 @@ def cmd_doctor(ctx: typer.Context) -> None:
             "Worker",
             "[green]ENABLED[/green]" if d["worker"]["enabled"] else "[dim]disabled[/dim]",
             f"running={d['worker']['running']}, agents={d['worker']['allowed_agents']}, job_types={d['worker']['allowed_job_types']}",
+        )
+        table.add_row(
+            "Git Sync",
+            "[green]CONFIGURED[/green]" if d["sync"]["enabled"] else "[dim]disabled[/dim]",
+            f"remote={d['sync']['remote_url'] or '-'}, gen={d['sync']['last_synced_generation'] or 0}, label={d['sync']['machine_label']}",
         )
         console.print(table)
 

@@ -81,6 +81,30 @@ See [`docs/security-and-trust.md`](docs/security-and-trust.md) for details.
 
 ---
 
+## Dual-Boot & Multi-Machine Sync (`sift sync`)
+
+If you switch between operating systems (for example, dual-booting Windows 11 and Fedora) or work across multiple computers, Sift can keep your threads, tasks, reviews, decisions, and model profiles synced through your own private Git repository:
+
+- **Automatic cross-OS repo matching:** Sift identifies Git repositories by their normalized remote URL (or initial commit), so `C:\Users\...\myrepo` on Windows and `/home/.../myrepo` on Linux automatically share the exact same project workspace.
+- **Safe snapshots:** `sift sync push` checkpoints SQLite and pushes a single verified snapshot with a SHA-256 manifest (never committing live `-wal`/`-shm` files, and keeping OS-specific config and worktrees local).
+- **Conflict protection & backups:** `sift sync pull` checks checksums, backs up your local database first, and refuses to silently overwrite unsynced work.
+
+```bash
+# One-time setup on each OS (point to a private GitHub repo, e.g. sift-state)
+sift sync init --remote git@github.com:<you>/sift-state.git --label windows-11
+
+# Push before rebooting / pull after booting the other OS
+sift sync push
+sift sync pull
+sift sync status
+
+# Optional: generate login-pull / shutdown-push auto-sync hooks (systemd on Linux, PowerShell on Windows)
+sift sync hooks --dry-run
+sift sync hooks --apply
+```
+
+---
+
 ## Documentation
 
 - [Setup & Replication Prompt](sift_replication_prompt.md)

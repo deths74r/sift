@@ -1,0 +1,627 @@
+"""Private Git sync engine (`sift sync`) for cross-OS dual-boot & multi-machine state sync."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from sift.config import SiftConfig, load_config, save_config
+from sift.db import Database
+from sift.errors import ErrorCode, SiftError
+from sift.installers import resolve_sift_executable
+from sift.models import utc_now_iso
+from sift.paths import (
+    SiftPaths,
+    atomic_write_text,
+    ensure_private_dir,
+    set_private_file_permissions,
+)
+
+SNAPSHOT_FILENAME = "sift_latest.db"
+MANIFEST_FILENAME = "sift_latest.db.manifest.json"
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _run_git(
+    args: list[str],
+    cwd: Path,
+    check: bool = False,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise SiftError(ErrorCode.VALIDATION_ERROR, "git executable not found on PATH.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise SiftError(
+            ErrorCode.INTERNAL_ERROR,
+            f"git {' '.join(args)} timed out after {timeout}s.",
+        ) from exc
+
+    if check and proc.returncode != 0:
+        raise SiftError(
+            ErrorCode.INTERNAL_ERROR,
+            f"git {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}",
+            {"returncode": proc.returncode, "stderr": proc.stderr.strip()},
+        )
+    return proc
+
+
+def _export_clean_snapshot(db: Database, target_path: Path) -> dict[str, Any]:
+    """Checkpoint WAL and export a clean single-file SQLite snapshot (zero WAL/SHM sidecars)."""
+    ensure_private_dir(target_path.parent)
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    src = db.connect()
+    try:
+        # Flush any pending WAL frames into the main DB cleanly before online backup
+        src.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        dst = sqlite3.connect(str(tmp_path))
+        try:
+            src.backup(dst)
+            # Switch snapshot journal_mode to DELETE so the committed file is 100% self-contained
+            dst.execute("PRAGMA journal_mode = DELETE;")
+            integrity = dst.execute("PRAGMA integrity_check;").fetchone()[0]
+            user_version = int(dst.execute("PRAGMA user_version;").fetchone()[0])
+            dst.commit()
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+    if integrity != "ok":
+        tmp_path.unlink(missing_ok=True)
+        raise SiftError(
+            ErrorCode.DATABASE_ERROR,
+            f"Exported snapshot failed SQLite integrity_check: {integrity}",
+        )
+
+    os.replace(tmp_path, target_path)
+    set_private_file_permissions(target_path)
+    return {
+        "sha256": _sha256_file(target_path),
+        "size_bytes": target_path.stat().st_size,
+        "integrity_check": integrity,
+        "schema_user_version": user_version,
+    }
+
+
+def _compute_local_db_snapshot_sha(db: Database) -> str:
+    """Compute a deterministic SHA-256 of the local DB's clean exported snapshot."""
+    with tempfile.TemporaryDirectory(prefix="sift_sync_hash_") as td:
+        snap = Path(td) / SNAPSHOT_FILENAME
+        info = _export_clean_snapshot(db, snap)
+        return str(info["sha256"])
+
+
+class GitSyncService:
+    """Synchronizes Sift's local SQLite database across OS boots/machines via a private Git repo."""
+
+    def __init__(self, paths: SiftPaths, db: Database, config: SiftConfig) -> None:
+        self.paths = paths
+        self.db = db
+        self.config = config
+
+    def _load_local_state(self) -> dict[str, Any]:
+        if not self.paths.sync_state_path.exists():
+            return {}
+        try:
+            return json.loads(self.paths.sync_state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save_local_state(self, state: dict[str, Any]) -> None:
+        atomic_write_text(
+            self.paths.sync_state_path,
+            json.dumps(state, indent=2) + "\n",
+        )
+
+    def _require_configured(self) -> tuple[str, str]:
+        cfg = load_config(self.paths.config_path, create_if_missing=True)
+        self.config = cfg
+        if not cfg.sync.enabled or not cfg.sync.remote_url:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                "Git sync is not configured. Run `sift sync init --remote <private-git-url>` first.",
+            )
+        return cfg.sync.remote_url, cfg.sync.branch
+
+    def _ensure_local_mirror(self, remote_url: str, branch: str) -> Path:
+        repo = self.paths.sync_repo_dir
+        ensure_private_dir(repo.parent)
+        if not (repo / ".git").exists():
+            ensure_private_dir(repo)
+            _run_git(["init", "-b", branch], cwd=repo, check=True)
+            _run_git(["remote", "add", "origin", remote_url], cwd=repo, check=True)
+        else:
+            cur = _run_git(["remote", "get-url", "origin"], cwd=repo)
+            if cur.returncode != 0:
+                _run_git(["remote", "add", "origin", remote_url], cwd=repo, check=True)
+            elif cur.stdout.strip() != remote_url:
+                _run_git(["remote", "set-url", "origin", remote_url], cwd=repo, check=True)
+        return repo
+
+    def _fetch_remote_manifest(self, repo: Path, branch: str) -> tuple[bool, dict[str, Any] | None, str | None]:
+        """Fetch origin/<branch> and read its manifest without mutating local sift.db."""
+        fetch = _run_git(["fetch", "origin", branch], cwd=repo, check=False)
+        if fetch.returncode != 0:
+            # Handle brand-new empty remote repo cleanly
+            err = (fetch.stderr or fetch.stdout).lower()
+            if "couldn't find remote ref" in err or "does not appear" in err:
+                return False, None, None
+            # Check if remote exists at all with ls-remote
+            ls = _run_git(["ls-remote", "--heads", "origin", branch], cwd=repo, check=False)
+            if ls.returncode == 0 and not ls.stdout.strip():
+                return False, None, None
+            raise SiftError(
+                ErrorCode.INTERNAL_ERROR,
+                f"Failed to fetch sync remote: {(fetch.stderr or fetch.stdout).strip()}",
+            )
+
+        rev = _run_git(["rev-parse", "--verify", f"origin/{branch}"], cwd=repo, check=False)
+        if rev.returncode != 0:
+            return False, None, None
+        commit_sha = rev.stdout.strip()
+
+        show = _run_git(["show", f"origin/{branch}:{MANIFEST_FILENAME}"], cwd=repo, check=False)
+        if show.returncode != 0:
+            return True, None, commit_sha
+        try:
+            manifest = json.loads(show.stdout)
+        except json.JSONDecodeError:
+            manifest = None
+        return True, manifest, commit_sha
+
+    # ---- Public Operations ----
+
+    def init(
+        self,
+        remote_url: str,
+        branch: str = "main",
+        machine_label: str | None = None,
+    ) -> dict[str, Any]:
+        if not remote_url or not remote_url.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "remote_url is required.")
+        cfg = load_config(self.paths.config_path, create_if_missing=True)
+        cfg.sync.enabled = True
+        cfg.sync.remote_url = remote_url.strip()
+        cfg.sync.branch = branch.strip() or "main"
+        if machine_label:
+            cfg.sync.machine_label = machine_label.strip()
+        save_config(cfg, self.paths.config_path)
+        self.config = cfg
+
+        repo = self._ensure_local_mirror(cfg.sync.remote_url, cfg.sync.branch)
+        remote_has_branch, remote_manifest, commit_sha = self._fetch_remote_manifest(
+            repo, cfg.sync.branch
+        )
+
+        next_action = (
+            "Remote already contains a Sift snapshot. Run `sift sync pull` to load it locally."
+            if remote_manifest is not None
+            else "Remote is empty. Run `sift sync push` to publish your initial Sift snapshot."
+        )
+        return {
+            "configured": True,
+            "remote_url": cfg.sync.remote_url,
+            "branch": cfg.sync.branch,
+            "machine_label": cfg.sync.machine_label,
+            "sync_repo_dir": str(repo),
+            "remote_has_branch": remote_has_branch,
+            "remote_commit": commit_sha,
+            "remote_manifest": remote_manifest,
+            "next_action": next_action,
+        }
+
+    def status(self, offline: bool = False) -> dict[str, Any]:
+        cfg = load_config(self.paths.config_path, create_if_missing=True)
+        self.config = cfg
+        local_state = self._load_local_state()
+        if not cfg.sync.enabled or not cfg.sync.remote_url:
+            return {
+                "enabled": False,
+                "state": "disabled",
+                "remote_url": None,
+                "branch": cfg.sync.branch,
+                "machine_label": cfg.sync.machine_label,
+                "local_state": local_state,
+            }
+
+        repo = self._ensure_local_mirror(cfg.sync.remote_url, cfg.sync.branch)
+        remote_manifest = None
+        remote_commit = None
+        remote_has_branch = False
+
+        if not offline:
+            remote_has_branch, remote_manifest, remote_commit = self._fetch_remote_manifest(
+                repo, cfg.sync.branch
+            )
+        else:
+            rev = _run_git(["rev-parse", "--verify", f"origin/{cfg.sync.branch}"], cwd=repo)
+            if rev.returncode == 0:
+                remote_has_branch = True
+                remote_commit = rev.stdout.strip()
+                show = _run_git(["show", f"origin/{cfg.sync.branch}:{MANIFEST_FILENAME}"], cwd=repo)
+                if show.returncode == 0:
+                    try:
+                        remote_manifest = json.loads(show.stdout)
+                    except json.JSONDecodeError:
+                        pass
+
+        local_sha = _compute_local_db_snapshot_sha(self.db)
+        last_sha = local_state.get("last_synced_sha256")
+        local_gen = int(local_state.get("last_synced_generation") or 0)
+        remote_gen = int((remote_manifest or {}).get("sync_generation") or 0)
+        remote_sha = (remote_manifest or {}).get("sha256")
+
+        local_changed = last_sha is None or local_sha != last_sha
+        remote_ahead = remote_manifest is not None and (
+            remote_gen > local_gen or (remote_sha is not None and remote_sha != last_sha and remote_gen >= local_gen)
+        )
+
+        if remote_manifest is None:
+            sync_state = "remote_empty"
+        elif not local_changed and not remote_ahead:
+            sync_state = "in_sync"
+        elif local_changed and not remote_ahead:
+            sync_state = "local_ahead"
+        elif not local_changed and remote_ahead:
+            sync_state = "remote_ahead"
+        else:
+            sync_state = "diverged"
+
+        return {
+            "enabled": True,
+            "state": sync_state,
+            "remote_url": cfg.sync.remote_url,
+            "branch": cfg.sync.branch,
+            "machine_label": cfg.sync.machine_label,
+            "local_db_sha256": local_sha,
+            "local_generation": local_gen,
+            "remote_generation": remote_gen,
+            "remote_has_branch": remote_has_branch,
+            "remote_commit": remote_commit,
+            "remote_manifest": remote_manifest,
+            "local_state": local_state,
+        }
+
+    def push(self, force: bool = False, if_changed: bool = False) -> dict[str, Any]:
+        remote_url, branch = self._require_configured()
+        repo = self._ensure_local_mirror(remote_url, branch)
+        local_state = self._load_local_state()
+
+        remote_has_branch, remote_manifest, _ = self._fetch_remote_manifest(repo, branch)
+        local_gen = int(local_state.get("last_synced_generation") or 0)
+        remote_gen = int((remote_manifest or {}).get("sync_generation") or 0)
+
+        if remote_manifest is not None and remote_gen > local_gen and not force:
+            raise SiftError(
+                ErrorCode.CONFLICT,
+                (
+                    f"Sync conflict: remote is at generation {remote_gen} "
+                    f"(pushed by {remote_manifest.get('source_machine_label')} at {remote_manifest.get('pushed_at')}), "
+                    f"while this OS last synced generation {local_gen}. "
+                    "Run `sift sync pull` first or re-run with `--force` to overwrite remote."
+                ),
+                {
+                    "local_generation": local_gen,
+                    "remote_generation": remote_gen,
+                    "remote_manifest": remote_manifest,
+                },
+            )
+
+        # Align local mirror branch to remote (or start fresh orphan/initial branch)
+        if remote_has_branch:
+            _run_git(["checkout", "-B", branch, f"origin/{branch}"], cwd=repo, check=True)
+        else:
+            _run_git(["checkout", "-B", branch], cwd=repo, check=True)
+
+        snap_path = repo / SNAPSHOT_FILENAME
+        manifest_path = repo / MANIFEST_FILENAME
+        gitignore_path = repo / ".gitignore"
+
+        export_info = _export_clean_snapshot(self.db, snap_path)
+        new_sha = str(export_info["sha256"])
+
+        if (
+            if_changed
+            and remote_manifest is not None
+            and remote_manifest.get("sha256") == new_sha
+            and local_state.get("last_synced_sha256") == new_sha
+        ):
+            return {
+                "pushed": False,
+                "skipped": True,
+                "reason": "no_changes",
+                "generation": remote_gen,
+                "sha256": new_sha,
+            }
+
+        next_gen = max(local_gen, remote_gen) + 1
+        now = utc_now_iso()
+        manifest = {
+            "version": 1,
+            "sync_generation": next_gen,
+            "pushed_at": now,
+            "source_os": platform.system().lower(),
+            "source_host": platform.node(),
+            "source_machine_label": self.config.sync.machine_label,
+            "snapshot_file": SNAPSHOT_FILENAME,
+            "sha256": new_sha,
+            "parent_sha256": (remote_manifest or {}).get("sha256"),
+            "size_bytes": export_info["size_bytes"],
+            "integrity_check": export_info["integrity_check"],
+            "schema_user_version": export_info["schema_user_version"],
+        }
+        atomic_write_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
+        atomic_write_text(gitignore_path, "*.db-wal\n*.db-shm\n*.tmp\n")
+
+        _run_git(["add", SNAPSHOT_FILENAME, MANIFEST_FILENAME, ".gitignore"], cwd=repo, check=True)
+        msg = f"sift sync gen {next_gen} from {self.config.sync.machine_label} ({now})"
+        _run_git(
+            [
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                f"user.name=Sift Sync ({self.config.sync.machine_label})",
+                "-c",
+                "user.email=sift-sync@local",
+                "commit",
+                "-m",
+                msg,
+            ],
+            cwd=repo,
+            check=True,
+        )
+
+        push_args = ["push", "-u", "origin", branch]
+        if force:
+            push_args.insert(1, "--force-with-lease")
+        _run_git(push_args, cwd=repo, check=True)
+        commit_sha = _run_git(["rev-parse", "HEAD"], cwd=repo, check=True).stdout.strip()
+
+        self._save_local_state(
+            {
+                "last_synced_sha256": new_sha,
+                "last_synced_generation": next_gen,
+                "last_commit_sha": commit_sha,
+                "last_action": "push",
+                "last_synced_at": now,
+                "machine_label": self.config.sync.machine_label,
+            }
+        )
+        return {
+            "pushed": True,
+            "skipped": False,
+            "generation": next_gen,
+            "commit_sha": commit_sha,
+            "sha256": new_sha,
+            "size_bytes": export_info["size_bytes"],
+            "machine_label": self.config.sync.machine_label,
+            "remote_url": remote_url,
+            "branch": branch,
+        }
+
+    def pull(self, force: bool = False, if_newer: bool = False) -> dict[str, Any]:
+        remote_url, branch = self._require_configured()
+        repo = self._ensure_local_mirror(remote_url, branch)
+        local_state = self._load_local_state()
+
+        remote_has_branch, remote_manifest, commit_sha = self._fetch_remote_manifest(repo, branch)
+        if not remote_has_branch or remote_manifest is None:
+            if if_newer:
+                return {
+                    "pulled": False,
+                    "skipped": True,
+                    "reason": "remote_empty",
+                }
+            raise SiftError(
+                ErrorCode.NOT_FOUND,
+                f"Remote '{remote_url}' branch '{branch}' does not contain a Sift snapshot yet.",
+            )
+
+        local_gen = int(local_state.get("last_synced_generation") or 0)
+        remote_gen = int(remote_manifest.get("sync_generation") or 0)
+        remote_sha = str(remote_manifest.get("sha256") or "")
+
+        if if_newer and remote_gen <= local_gen and self.paths.db_path.exists():
+            return {
+                "pulled": False,
+                "skipped": True,
+                "reason": "up_to_date",
+                "local_generation": local_gen,
+                "remote_generation": remote_gen,
+            }
+
+        # Check for local unsynced changes before overwriting
+        last_sha = local_state.get("last_synced_sha256")
+        if not force and last_sha is not None and self.paths.db_path.exists():
+            current_local_sha = _compute_local_db_snapshot_sha(self.db)
+            if current_local_sha != last_sha and current_local_sha != remote_sha:
+                raise SiftError(
+                    ErrorCode.CONFLICT,
+                    (
+                        "Local Sift database has unsynced changes since last sync. "
+                        "Run `sift sync push` first or re-run `sift sync pull --force` "
+                        "(a local safety backup is always saved before overwriting)."
+                    ),
+                    {
+                        "local_sha256": current_local_sha,
+                        "last_synced_sha256": last_sha,
+                        "remote_sha256": remote_sha,
+                    },
+                )
+
+        _run_git(["checkout", "-B", branch, f"origin/{branch}"], cwd=repo, check=True)
+        snap_path = repo / SNAPSHOT_FILENAME
+        manifest_path = repo / MANIFEST_FILENAME
+        if not snap_path.exists() or not manifest_path.exists():
+            raise SiftError(
+                ErrorCode.NOT_FOUND,
+                "Sync snapshot or manifest missing from fetched branch.",
+            )
+
+        # Verify SHA-256 + integrity BEFORE touching live local DB
+        actual_sha = _sha256_file(snap_path)
+        if actual_sha != remote_sha:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                "Sync snapshot SHA-256 mismatch; aborting pull.",
+                {"expected": remote_sha, "actual": actual_sha},
+            )
+
+        safety_backup = None
+        if self.config.sync.auto_backup_before_pull and self.paths.db_path.exists():
+            safety_backup = self.db.backup(self.paths.backups_dir, label="pre-sync-pull")
+
+        # Atomically restore into local sift.db
+        restore_info = self.db.restore(snap_path, verify_manifest=True)
+        # Ensure local schema is up-to-date and mark sessions from the previous OS boot inactive
+        self.db.initialize()
+        self.db.run_write(
+            lambda conn: conn.execute(
+                "UPDATE agent_sessions SET status = 'inactive' WHERE status = 'active'"
+            )
+        )
+
+        # Record post-restore deterministic snapshot SHA so `sift sync status` immediately reads `in_sync`
+        post_pull_sha = _compute_local_db_snapshot_sha(self.db)
+        now = utc_now_iso()
+        self._save_local_state(
+            {
+                "last_synced_sha256": post_pull_sha,
+                "last_remote_sha256": remote_sha,
+                "last_synced_generation": remote_gen,
+                "last_commit_sha": commit_sha,
+                "last_action": "pull",
+                "last_synced_at": now,
+                "pulled_from_machine": remote_manifest.get("source_machine_label"),
+            }
+        )
+        return {
+            "pulled": True,
+            "skipped": False,
+            "generation": remote_gen,
+            "commit_sha": commit_sha,
+            "sha256": remote_sha,
+            "pulled_from": remote_manifest.get("source_machine_label"),
+            "safety_backup": safety_backup["backup_path"] if safety_backup else None,
+            "health": restore_info["health"],
+        }
+
+
+# ---- Cross-Platform OS Auto-Sync Hook Generators (Fedora systemd + Windows PowerShell/Task Scheduler) ----
+
+
+def render_linux_sync_systemd_unit(paths: SiftPaths, sift_bin: str | None = None) -> str:
+    exe = sift_bin or resolve_sift_executable()
+    return (
+        "[Unit]\n"
+        "Description=Sift Automatic Login Pull / Shutdown Push Git Sync\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=true\n"
+        f'ExecStart="{exe}" --db "{paths.db_path}" --config "{paths.config_path}" sync pull --if-newer\n'
+        f'ExecStop="{exe}" --db "{paths.db_path}" --config "{paths.config_path}" sync push --if-changed\n'
+        "UMask=0077\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def render_windows_sync_scripts(paths: SiftPaths, sift_bin: str | None = None) -> dict[str, str]:
+    exe = sift_bin or resolve_sift_executable()
+    login_ps1 = (
+        "# Sift Windows Logon Sync Hook — pulls latest Sift state from private Git sync repo\n"
+        f'& "{exe}" --db "{paths.db_path}" --config "{paths.config_path}" sync pull --if-newer\n'
+    )
+    logout_ps1 = (
+        "# Sift Windows Shutdown/Logoff Sync Hook — pushes local Sift changes before reboot\n"
+        f'& "{exe}" --db "{paths.db_path}" --config "{paths.config_path}" sync push --if-changed\n'
+    )
+    return {"login": login_ps1, "logout": logout_ps1}
+
+
+def install_sync_hooks(
+    paths: SiftPaths,
+    apply: bool = False,
+    sift_bin: str | None = None,
+    home_dir: Path | None = None,
+    target_os: str | None = None,
+) -> dict[str, Any]:
+    """Generate (and optionally write) OS-appropriate login/shutdown auto-sync hooks."""
+    resolved_os = (target_os or ("windows" if os.name == "nt" else "linux")).lower()
+    home = (home_dir or Path.home()).expanduser().resolve()
+
+    if resolved_os == "linux":
+        unit_path = home / ".config" / "systemd" / "user" / "sift-sync.service"
+        content = render_linux_sync_systemd_unit(paths, sift_bin=sift_bin)
+        daemon_reloaded = False
+        if apply:
+            ensure_private_dir(unit_path.parent)
+            atomic_write_text(unit_path, content)
+            if os.name == "posix" and shutil.which("systemctl"):
+                res = subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    capture_output=True,
+                    check=False,
+                )
+                daemon_reloaded = res.returncode == 0
+        return {
+            "platform": "linux",
+            "applied": bool(apply),
+            "dry_run": not apply,
+            "files": {str(unit_path): content},
+            "daemon_reloaded": daemon_reloaded,
+            "next_steps": [
+                "systemctl --user enable --now sift-sync.service",
+                "systemctl --user status sift-sync.service",
+            ],
+        }
+
+    hooks_dir = paths.config_dir / "hooks"
+    scripts = render_windows_sync_scripts(paths, sift_bin=sift_bin)
+    login_path = hooks_dir / "sift-sync-login.ps1"
+    logout_path = hooks_dir / "sift-sync-logout.ps1"
+    if apply:
+        ensure_private_dir(hooks_dir)
+        atomic_write_text(login_path, scripts["login"])
+        atomic_write_text(logout_path, scripts["logout"])
+    return {
+        "platform": "windows",
+        "applied": bool(apply),
+        "dry_run": not apply,
+        "files": {
+            str(login_path): scripts["login"],
+            str(logout_path): scripts["logout"],
+        },
+        "next_steps": [
+            f'schtasks /Create /TN "SiftSyncOnLogon" /SC ONLOGON /RL LIMITED /F /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"{login_path}\\""',
+            f'Run before rebooting into Fedora: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{logout_path}" (or `sift sync push`)',
+        ],
+    }

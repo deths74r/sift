@@ -151,6 +151,80 @@ class SiftService:
 
     def ensure_workspace(self, conn: sqlite3.Connection, ws: ResolvedWorkspace) -> None:
         now = utc_now_iso()
+        ws_path_str = str(ws.workspace_path)
+
+        # If a legacy path-hashed workspace row exists for the same workspace_path under a
+        # different workspace_id, migrate it cleanly to the portable workspace_id.
+        existing_by_path = conn.execute(
+            "SELECT workspace_id FROM workspaces WHERE workspace_path = ?",
+            (ws_path_str,),
+        ).fetchone()
+        if existing_by_path is not None and existing_by_path["workspace_id"] != ws.workspace_id:
+            old_id = existing_by_path["workspace_id"]
+            existing_new = conn.execute(
+                "SELECT workspace_id FROM workspaces WHERE workspace_id = ?",
+                (ws.workspace_id,),
+            ).fetchone()
+            # Move path off old_id first so UNIQUE(workspace_path) stays valid during migration
+            conn.execute(
+                "UPDATE workspaces SET workspace_path = ? WHERE workspace_id = ?",
+                (f"{ws_path_str}#migrating-{old_id}", old_id),
+            )
+            if existing_new is None:
+                conn.execute(
+                    """
+                    INSERT INTO workspaces (workspace_id, workspace_path, project_name, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ws.workspace_id, ws_path_str, ws.project_name, now, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE workspaces
+                    SET workspace_path = ?, project_name = ?, updated_at = ?
+                    WHERE workspace_id = ?
+                    """,
+                    (ws_path_str, ws.project_name, now, ws.workspace_id),
+                )
+
+            # Re-point all workspace-scoped child tables from old_id -> ws.workspace_id
+            for table in (
+                "threads",
+                "messages",
+                "tasks",
+                "task_events",
+                "review_requests",
+                "review_submissions",
+                "objections",
+                "consensus_requests",
+                "consensus_votes",
+                "escalations",
+                "decisions",
+                "findings",
+                "agent_sessions",
+                "file_leases",
+                "dispatch_jobs",
+            ):
+                conn.execute(
+                    f"UPDATE {table} SET workspace_id = ? WHERE workspace_id = ?",
+                    (ws.workspace_id, old_id),
+                )
+            # Handle project_context (workspace_id is PRIMARY KEY)
+            has_new_ctx = conn.execute(
+                "SELECT 1 FROM project_context WHERE workspace_id = ?", (ws.workspace_id,)
+            ).fetchone()
+            if has_new_ctx is None:
+                conn.execute(
+                    "UPDATE project_context SET workspace_id = ? WHERE workspace_id = ?",
+                    (ws.workspace_id, old_id),
+                )
+            else:
+                conn.execute("DELETE FROM project_context WHERE workspace_id = ?", (old_id,))
+
+            conn.execute("DELETE FROM workspaces WHERE workspace_id = ?", (old_id,))
+            return
+
         conn.execute(
             """
             INSERT INTO workspaces (workspace_id, workspace_path, project_name, created_at, updated_at)
@@ -160,7 +234,7 @@ class SiftService:
                 project_name = excluded.project_name,
                 updated_at = excluded.updated_at
             """,
-            (ws.workspace_id, str(ws.workspace_path), ws.project_name, now, now),
+            (ws.workspace_id, ws_path_str, ws.project_name, now, now),
         )
 
     def _ensure_thread(

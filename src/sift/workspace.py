@@ -1,14 +1,18 @@
-"""Workspace resolution, pinned/multi-workspace isolation, and safe relative path checks."""
+"""Workspace resolution, portable cross-OS Git identity, pinned/multi-workspace isolation, and safe path checks."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from sift.errors import ErrorCode, SiftError
+
+SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?(?P<host>[A-Za-z0-9.-]+):(?P<path>.+)$")
 
 
 def canonicalize_path(path: str | Path) -> Path:
@@ -31,9 +35,119 @@ def is_path_within(child: Path, base: Path) -> bool:
     return child_norm.startswith(prefix)
 
 
-def compute_workspace_id(workspace_path: Path) -> str:
+def normalize_git_remote_url(raw_url: str) -> str | None:
+    """Normalize SSH/HTTPS Git remote URLs into a canonical host/path string (None for local paths)."""
+    url = raw_url.strip()
+    if not url:
+        return None
+    # Reject local filesystem paths (drive letters, leading /, file://) so local-only remotes don't collide
+    if url.startswith("/") or url.startswith(".") or url.startswith("file://"):
+        return None
+    if len(url) >= 2 and url[1] == ":" and url[0].isalpha():
+        return None
+
+    host = ""
+    path_part = ""
+    if "://" in url:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path_part = parsed.path or ""
+    else:
+        m = SCP_REMOTE_RE.match(url)
+        if not m:
+            return None
+        host = m.group("host").lower()
+        path_part = m.group("path")
+
+    if not host:
+        return None
+    cleaned_path = path_part.strip().strip("/")
+    if cleaned_path.endswith(".git"):
+        cleaned_path = cleaned_path[:-4]
+    cleaned_path = cleaned_path.strip("/").lower()
+    if not cleaned_path:
+        return None
+    return f"{host}/{cleaned_path}"
+
+
+def compute_path_workspace_id(workspace_path: Path) -> str:
+    """Legacy/non-Git workspace ID computed from canonical local filesystem path."""
     canonical = _norm_for_compare(workspace_path)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _run_git_quiet(args: list[str], cwd: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    return out or None
+
+
+def compute_workspace_id(workspace_path: Path) -> str:
+    """Compute a deterministic, cross-OS-portable workspace_id.
+
+    Resolution order:
+    1. Explicit `.sift-workspace` file in workspace_path (optional user override)
+    2. Portable Git identity (normalized `origin` remote URL, or fallback to initial root commit SHA),
+       plus normalized relative POSIX subpath if workspace_path is a subdirectory of the repo
+    3. Canonical local filesystem path (for non-Git directories)
+    """
+    resolved = workspace_path.expanduser().resolve()
+
+    # 1. Explicit portable override file
+    override_file = resolved / ".sift-workspace"
+    if override_file.is_file():
+        try:
+            raw_override = override_file.read_text(encoding="utf-8").strip()
+            if raw_override:
+                return hashlib.sha256(f"explicit:{raw_override}".encode("utf-8")).hexdigest()[:16]
+        except OSError:
+            pass
+
+    # 2. Portable Git identity
+    if resolved.is_dir():
+        top_str = _run_git_quiet(["rev-parse", "--show-toplevel"], cwd=resolved)
+        if top_str:
+            repo_root = Path(top_str).resolve()
+            subpath = ""
+            if _norm_for_compare(resolved) != _norm_for_compare(repo_root):
+                try:
+                    rel = resolved.relative_to(repo_root)
+                    subpath = rel.as_posix().lower()
+                except ValueError:
+                    subpath = ""
+
+            remote_raw = _run_git_quiet(["config", "--get", "remote.origin.url"], cwd=repo_root)
+            norm_remote = normalize_git_remote_url(remote_raw) if remote_raw else None
+            if norm_remote:
+                key = f"git-remote:{norm_remote}"
+                if subpath:
+                    key = f"{key}::{subpath}"
+                return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+            roots_raw = _run_git_quiet(["rev-list", "--max-parents=0", "--all"], cwd=repo_root)
+            if roots_raw:
+                first_root = sorted(r.strip() for r in roots_raw.splitlines() if r.strip())[0]
+                key = f"git-root:{first_root}"
+                if subpath:
+                    key = f"{key}::{subpath}"
+                return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+    # 3. Fallback for non-Git directories or empty unborn repos
+    return compute_path_workspace_id(resolved)
 
 
 def file_uri_to_path(uri: str) -> Path | None:
