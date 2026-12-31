@@ -16,6 +16,18 @@ Instead of copying and pasting between terminal tabs or letting one agent bias a
 
 ---
 
+## Similar Projects
+
+If you are exploring multi-agent coding setups, here are several well-known open-source projects in the same space and how Sift differs:
+
+- **[MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)** — Gives coding agents inboxes, threaded messages, advisory file locks, and a Git-backed archive with a TUI and web UI. Sift builds on similar messaging and lock ideas, adding **blind peer reviews**, evidence-backed objections and votes, human-only binding decisions, cross-agent model/effort dispatch, and dual-boot private Git sync.
+- **[PAL MCP Server](https://github.com/BeehiveInnovations/pal-mcp-server)** *(formerly Zen MCP)* — Lets one coding CLI call other models (via API keys or CLI links) for second opinions and multi-model workflows. Sift uses your existing local CLI logins (`claude`, `codex`, `agy`) with no extra API keys, alongside shared tasks, project memory, blind reviews, and isolated Git-worktree edits.
+- **[Beads](https://github.com/gastownhall/beads)** — A persistent task tracker and memory layer built for coding agents across long-running sessions. Sift pairs task tracking and shared memory with peer messaging, blind reviews, and cross-agent job dispatch in one local MCP server.
+- **[Claude Squad](https://github.com/smtg-ai/claude-squad)** — A terminal manager (`tmux` + Git worktrees) for running multiple coding agents side by side on separate branches. Great for supervising live parallel terminals; Sift focuses on structured communication, blind reviews, and handoffs between different agents through MCP.
+- **[Vibe Kanban](https://github.com/BloopAI/vibe-kanban)** — A visual Kanban board for assigning and tracking work across multiple coding agents in isolated workspaces. Sift stays CLI- and MCP-first with no web server or background port required.
+
+---
+
 ## Why Sift?
 
 - **Honest second opinions:** Agents are encouraged to disagree when they spot real bugs or design flaws, backing it up with file paths, line numbers, and test output. Dissenting views stay recorded even after a decision is made.
