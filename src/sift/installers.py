@@ -14,7 +14,7 @@ from typing import Any
 from sift.errors import ErrorCode, SiftError
 from sift.paths import SiftPaths, atomic_write_text, ensure_private_dir, set_private_file_permissions
 
-SUPPORTED_CLIENTS = ("antigravity", "claude", "codex")
+SUPPORTED_CLIENTS = ("antigravity", "claude", "claude-desktop", "codex")
 
 
 def resolve_sift_mcp_executable() -> str:
@@ -79,12 +79,35 @@ def _remove_codex_toml_section(content: str) -> tuple[str, bool]:
     return (updated + "\n" if updated else ""), True
 
 
+def _detect_claude_desktop_config_path(home: Path) -> Path:
+    if os.name == "nt":
+        # Prefer installed Windows Store / MSIX Claude package path if present
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        packages_dir = local_app / "Packages"
+        if packages_dir.exists():
+            msix_matches = sorted(packages_dir.glob("Claude_*"))
+            for pkg in msix_matches:
+                roaming_claude = pkg / "LocalCache" / "Roaming" / "Claude"
+                if roaming_claude.exists():
+                    return roaming_claude / "claude_desktop_config.json"
+        roaming = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
+        return roaming / "Claude" / "claude_desktop_config.json"
+    if os.uname().sysname == "Darwin":  # type: ignore[attr-defined]
+        return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    return home / ".config" / "Claude" / "claude_desktop_config.json"
+
+
 def client_config_path(client: str, home_dir: Path | None = None) -> Path:
     home = (home_dir or Path.home()).expanduser().resolve()
     if client == "antigravity":
         return home / ".gemini" / "config" / "mcp_config.json"
     if client == "claude":
         return home / ".claude.json"
+    if client == "claude-desktop":
+        if home_dir is not None:
+            # Deterministic path when home_dir is explicitly injected in tests
+            return home / ".config" / "Claude" / "claude_desktop_config.json"
+        return _detect_claude_desktop_config_path(home)
     if client == "codex":
         return home / ".codex" / "config.toml"
     raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unknown client '{client}'.")
@@ -111,6 +134,14 @@ def build_client_entry(
         ]
     elif client == "claude":
         args = ["--agent", "claude"]
+    elif client == "claude-desktop":
+        args = [
+            "--agent",
+            "claude",
+            "--multi-workspace",
+            "--workspace-base",
+            str(ws_base),
+        ]
     elif client == "codex":
         args = ["--agent", "codex"]
     else:
@@ -143,16 +174,18 @@ def install_client_config(
         home_dir=home_dir,
     )
 
-    if client in ("antigravity", "claude"):
+    if client in ("antigravity", "claude", "claude-desktop"):
         existing_data: dict[str, Any] = {}
         if cfg_path.exists():
-            try:
-                existing_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                raise SiftError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Existing config {cfg_path} is not valid JSON: {exc}",
-                ) from exc
+            raw_text = cfg_path.read_text(encoding="utf-8").strip()
+            if raw_text:
+                try:
+                    existing_data = json.loads(raw_text)
+                except json.JSONDecodeError as exc:
+                    raise SiftError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Existing config {cfg_path} is not valid JSON: {exc}",
+                    ) from exc
         if not isinstance(existing_data, dict):
             raise SiftError(
                 ErrorCode.VALIDATION_ERROR,
@@ -224,8 +257,9 @@ def uninstall_client_config(
             "reason": "config_not_found",
         }
 
-    if client in ("antigravity", "claude"):
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if client in ("antigravity", "claude", "claude-desktop"):
+        raw_text = cfg_path.read_text(encoding="utf-8").strip()
+        data = json.loads(raw_text) if raw_text else {}
         servers = dict(data.get("mcpServers") or {})
         if "sift" not in servers:
             return {
@@ -275,8 +309,8 @@ def inspect_client_configs(home_dir: Path | None = None) -> dict[str, dict[str, 
         if exists:
             try:
                 text = cfg_path.read_text(encoding="utf-8")
-                if client in ("antigravity", "claude"):
-                    data = json.loads(text)
+                if client in ("antigravity", "claude", "claude-desktop"):
+                    data = json.loads(text) if text.strip() else {}
                     configured = isinstance(data, dict) and "sift" in (data.get("mcpServers") or {})
                 else:
                     configured = "[mcp_servers.sift]" in text

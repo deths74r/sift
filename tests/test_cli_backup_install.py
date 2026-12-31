@@ -72,17 +72,18 @@ def test_client_installers_preserve_existing_configs_and_systemd_unit(sift_env):
     cx_cfg.write_text('model = "gpt-6.3-astra"\n\n[mcp_servers.other]\ncommand = "baz"\n', encoding="utf-8")
 
     # Dry-run makes zero changes
-    for client in ("antigravity", "claude", "codex"):
+    for client in ("antigravity", "claude", "claude-desktop", "codex"):
         dr = install_client_config(client, apply=False, mcp_bin="/usr/local/bin/sift-mcp", home_dir=home)
         assert dr["dry_run"] is True
         assert dr["applied"] is False
 
     # Apply installs idempotently with backups and preserves all existing keys
-    for client in ("antigravity", "claude", "codex"):
+    for client in ("antigravity", "claude", "claude-desktop", "codex"):
         r1 = install_client_config(client, apply=True, mcp_bin="/usr/local/bin/sift-mcp", home_dir=home)
         assert r1["applied"] is True
-        assert r1["backup_path"] is not None
-        assert Path(r1["backup_path"]).exists()
+        if client != "claude-desktop":
+            assert r1["backup_path"] is not None
+            assert Path(r1["backup_path"]).exists()
         # Second apply is a no-op
         r2 = install_client_config(client, apply=True, mcp_bin="/usr/local/bin/sift-mcp", home_dir=home)
         assert r2["already_configured"] is True

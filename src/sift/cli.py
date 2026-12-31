@@ -1106,7 +1106,7 @@ def cmd_worker_systemd(
 @app.command("install")
 def cmd_install(
     ctx: typer.Context,
-    client: str = typer.Option("all", "--client", help="all | antigravity | claude | codex"),
+    client: str = typer.Option("all", "--client", help="all | antigravity | claude | claude-desktop | codex"),
     apply: bool = typer.Option(False, "--apply", help="Apply changes (with backups). Defaults to dry-run."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing."),
     workspace_base: Path | None = typer.Option(None, "--workspace-base", help="Base directory for Antigravity multi-workspace mode."),
@@ -1145,7 +1145,7 @@ def cmd_install(
 @app.command("uninstall")
 def cmd_uninstall(
     ctx: typer.Context,
-    client: str = typer.Option("all", "--client", help="all | antigravity | claude | codex"),
+    client: str = typer.Option("all", "--client", help="all | antigravity | claude | claude-desktop | codex"),
     apply: bool = typer.Option(False, "--apply"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
