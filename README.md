@@ -93,3 +93,9 @@ See [`docs/security-and-trust.md`](docs/security-and-trust.md) for details.
 - [Troubleshooting](docs/troubleshooting.md)
 - [Verification Report](docs/verification-report.md)
 - [Development Guide](DEVELOPMENT.md)
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
