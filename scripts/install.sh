@@ -17,6 +17,7 @@ SYNC_LABEL=""
 SYNC_AUTO_PUSH="1"
 ENABLE_WORKER="0"
 ALLOW_EDITS="0"
+MAX_ROUNDS=""
 WORKSPACE_BASE=""
 SKIP_SERVICE="0"
 INSTALL_WATCH_GUI="auto"
@@ -42,6 +43,7 @@ Options:
   --enable-worker           Enable the background dispatch worker and OS service (systemd --user)
   --allow-edits             Opt in to isolated Git-worktree edits (implies --enable-worker)
   --agent <id>              Allowlisted worker agent (repeatable: antigravity|claude|codex)
+  --max-rounds <N>          Max discussion rounds per thread before human override/escalation
   --workspace-base <dir>    Allowed base directory for worker jobs (default: ~/repos or ~)
   --skip-service            Configure worker without enabling/starting systemd --user service
   --watch-gui               Build & install native Rust + GPUI `sift-watch` desktop app + launcher (default: auto when cargo is present)
@@ -102,6 +104,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --agent)
       WORKER_AGENTS+=("${2:?Missing value for --agent}")
+      shift 2
+      ;;
+    --max-rounds)
+      MAX_ROUNDS="${2:?Missing value for --max-rounds}"
       shift 2
       ;;
     --workspace-base)
@@ -233,6 +239,25 @@ if [[ "$SHOULD_INSTALL_HOOKS" == "1" ]]; then
   run_cmd "$SIFT_BIN" install-hooks --client claude --apply
 fi
 
+# Install global agent rule files if missing (never overwrites existing user rules)
+install_rule_if_missing() {
+  local src="$1" dst="$2"
+  [[ -f "$src" ]] || return 0
+  if [[ -f "$dst" ]]; then
+    return 0
+  fi
+  echo "==> Installing default Sift collaboration rule: $dst"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "[dry-run] cp $src $dst"
+  else
+    mkdir -p "$(dirname "$dst")"
+    cp "$src" "$dst"
+  fi
+}
+[[ -d "$HOME/.claude" ]] && install_rule_if_missing "$REPO_ROOT/templates/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+[[ -d "$HOME/.codex" ]] && install_rule_if_missing "$REPO_ROOT/templates/AGENTS.md" "$HOME/.codex/AGENTS.md"
+[[ -d "$HOME/.gemini" ]] && install_rule_if_missing "$REPO_ROOT/templates/antigravity-sift-rule.md" "$HOME/.gemini/config/GEMINI.md"
+
 echo "==> Syncing locally installed model catalogs"
 run_cmd "$SIFT_BIN" models sync
 
@@ -285,6 +310,9 @@ if [[ "$ENABLE_WORKER" == "1" ]]; then
   done
   if [[ "$ALLOW_EDITS" == "1" ]]; then
     WORKER_ARGS+=(--allow-edits)
+  fi
+  if [[ -n "$MAX_ROUNDS" ]]; then
+    WORKER_ARGS+=(--max-rounds "$MAX_ROUNDS")
   fi
   echo "==> Enabling background dispatch worker (agents=${WORKER_AGENTS[*]}, base=$WORKSPACE_BASE, allow_edits=$ALLOW_EDITS)"
   run_cmd "$SIFT_BIN" "${WORKER_ARGS[@]}"

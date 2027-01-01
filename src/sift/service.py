@@ -4257,6 +4257,8 @@ class SiftService:
         review_effort: str | None = None,
         reviewed_edit_job_id: str | None = None,
         wait_seconds: float | None = None,
+        human_approved_override: bool = False,
+        override_reason: str | None = None,
         bypass_enabled_check: bool = False,
         allow_internal_peer_review: bool = False,
     ) -> DispatchJobRecord:
@@ -4406,6 +4408,7 @@ class SiftService:
                 )
 
             # Discussion round accounting:
+            # - Exclude cancelled AND failed jobs so transient errors never burn a round.
             # - For parallel independent_review fan-out, count per target_agent so 2-3 simultaneous
             #   reviewers all start at round 1.
             # - For sequential discussions (read_only_review / workspace_edit), count total jobs
@@ -4416,7 +4419,7 @@ class SiftService:
                         """
                         SELECT COUNT(*) FROM dispatch_jobs
                         WHERE root_request_id = ? AND target_agent = ?
-                          AND status NOT IN ('cancelled')
+                          AND status NOT IN ('cancelled', 'failed')
                         """,
                         (effective_root_id, target_agent),
                     ).fetchone()[0]
@@ -4426,27 +4429,35 @@ class SiftService:
                     conn.execute(
                         """
                         SELECT COUNT(*) FROM dispatch_jobs
-                        WHERE root_request_id = ? AND status NOT IN ('cancelled')
+                        WHERE root_request_id = ? AND status NOT IN ('cancelled', 'failed')
                         """,
                         (effective_root_id,),
                     ).fetchone()[0]
                 )
 
             next_round = prev_rounds + 1
-            if next_round > cfg.worker.max_discussion_rounds:
+            if next_round > cfg.worker.max_discussion_rounds and not human_approved_override:
                 raise SiftError(
                     ErrorCode.DISPATCH_POLICY_ERROR,
                     (
                         f"Discussion round limit exceeded (round {next_round} > "
                         f"max_discussion_rounds={cfg.worker.max_discussion_rounds}). "
-                        "Escalate to human administrator instead."
+                        "Ask the human user for explicit go-ahead and retry with "
+                        "`human_approved_override=True` (and `override_reason`), escalate via "
+                        "`escalate_to_human`, or raise the default via `sift worker enable --max-rounds N`."
                     ),
                     {
                         "root_request_id": effective_root_id,
                         "discussion_round": next_round,
                         "max_discussion_rounds": cfg.worker.max_discussion_rounds,
+                        "can_override_with_human_approval": True,
                     },
                 )
+
+            effective_rationale = selection_rationale
+            if human_approved_override:
+                tag = f"[HUMAN OVERRIDE: {(override_reason or 'explicitly approved by human in chat').strip()}]"
+                effective_rationale = f"{selection_rationale} {tag}".strip() if selection_rationale else tag
 
             jid = _new_id("job")
             now = utc_now_iso()
@@ -4489,7 +4500,7 @@ class SiftService:
                     next_round,
                     resolved_model,
                     resolved_effort,
-                    selection_rationale,
+                    effective_rationale,
                     prompt,
                     str(prompt_file),
                     resolved_base_ref,
@@ -4533,6 +4544,8 @@ class SiftService:
         review_model: str | None = None,
         review_effort: str | None = None,
         wait_seconds: float | None = None,
+        human_approved_override: bool = False,
+        override_reason: str | None = None,
     ) -> dict[str, Any]:
         # Validate git repo, target files, and optional verify_command / review_by up front before creating a task
         validate_git_workspace(ws.workspace_path, base_ref)
@@ -4625,6 +4638,8 @@ class SiftService:
             review_model=review_model,
             review_effort=review_effort,
             wait_seconds=wait_seconds,
+            human_approved_override=human_approved_override,
+            override_reason=override_reason,
         )
         return {"task": linked_task, "job": job}
 
@@ -4734,6 +4749,8 @@ class SiftService:
         thread_id: str | None = None,
         task_id: str | None = None,
         wait_seconds: float = 90.0,
+        human_approved_override: bool = False,
+        override_reason: str | None = None,
     ) -> dict[str, Any]:
         """One-call strictly read-only cross-vendor second opinion using smart model/effort routing."""
         clean_question = (question or "").strip()
@@ -4812,11 +4829,13 @@ class SiftService:
             prompt="\n\n".join(prompt_parts),
             thread_id=resolved_thread_id,
             task_id=task_id,
-            root_request_id=task_id or resolved_thread_id,
+            root_request_id=resolved_thread_id,
             model=resolved_model,
             effort=resolved_effort,
             selection_rationale=rationale,
             wait_seconds=clamped_wait,
+            human_approved_override=human_approved_override,
+            override_reason=override_reason,
         )
 
         response_text: str | None = None

@@ -268,8 +268,65 @@ def test_consult_peer_blocks_recursive_automated_dispatch(sift_env, monkeypatch)
 
     monkeypatch.setenv("SIFT_AUTOMATED_DISPATCH", "1")
     with pytest.raises(SiftError) as exc_info:
-        svc.consult_peer(ws=ws, actor="codex", question="Should fail recursively", wait_seconds=0.0)
+        svc.consult_peer(
+            ws=ws,
+            actor="codex",
+            question="Should fail recursively even with override",
+            wait_seconds=0.0,
+            human_approved_override=True,
+            override_reason="cannot bypass recursion guard",
+        )
     assert exc_info.value.code == ErrorCode.RECURSIVE_DELEGATION_ERROR
+
+
+def test_human_approved_override_failed_rounds_and_thread_scoping(sift_env):
+    svc = sift_env["service"]
+    paths = sift_env["paths"]
+    ws_dir = sift_env["ws_dir"]
+    _seed_multi_vendor_catalog(sift_env["home_dir"])
+    _enable_worker(svc, paths, ws_dir)
+    cfg = svc.reload_config()
+    cfg.worker.max_discussion_rounds = 2
+    save_config(cfg, paths.config_path)
+
+    ws = ResolvedWorkspace(compute_workspace_id(ws_dir), ws_dir, ws_dir.name)
+    task = svc.create_task(ws=ws, actor="codex", title="Long DSP verification task")
+
+    # 1. Three independent consult_peer calls on the same task_id (distinct threads) all succeed!
+    r1 = svc.consult_peer(ws=ws, actor="codex", question="Question A", task_id=task.id, wait_seconds=0.0)
+    r2 = svc.consult_peer(ws=ws, actor="codex", question="Question B", task_id=task.id, wait_seconds=0.0)
+    r3 = svc.consult_peer(ws=ws, actor="codex", question="Question C", task_id=task.id, wait_seconds=0.0)
+    assert r1["thread_id"] != r2["thread_id"] != r3["thread_id"]
+
+    # 2. Continuing on the SAME thread hits max_discussion_rounds=2 on round 3
+    same_tid = r1["thread_id"]
+    svc.consult_peer(ws=ws, actor="codex", question="Follow-up 2", thread_id=same_tid, wait_seconds=0.0)
+
+    with pytest.raises(SiftError) as exc_limit:
+        svc.consult_peer(ws=ws, actor="codex", question="Follow-up 3", thread_id=same_tid, wait_seconds=0.0)
+    assert exc_limit.value.code == ErrorCode.DISPATCH_POLICY_ERROR
+    assert exc_limit.value.details.get("can_override_with_human_approval") is True
+
+    # 3. With explicit human_approved_override=True, round 3 succeeds and audits the reason
+    r_override = svc.consult_peer(
+        ws=ws,
+        actor="codex",
+        question="Follow-up 3 approved",
+        thread_id=same_tid,
+        wait_seconds=0.0,
+        human_approved_override=True,
+        override_reason="Human gave go-ahead in chat",
+    )
+    assert r_override["job"].discussion_round == 3
+    assert "HUMAN OVERRIDE: Human gave go-ahead in chat" in (r_override["selection_rationale"] or "")
+
+    # 4. Failed jobs do not consume round limits
+    failed_tid = r2["thread_id"]
+    j_fail = svc.consult_peer(ws=ws, actor="codex", question="Will fail", thread_id=failed_tid, wait_seconds=0.0)["job"]
+    svc.db.run_write(lambda conn: conn.execute("UPDATE dispatch_jobs SET status = 'failed' WHERE id = ?", (j_fail.id,)))
+    # Now failed_tid only has 1 non-failed job (r2), so another follow-up stays at round 2 without needing override!
+    r_after_fail = svc.consult_peer(ws=ws, actor="codex", question="Retry after fail", thread_id=failed_tid, wait_seconds=0.0)
+    assert r_after_fail["job"].discussion_round == 2
 
 
 async def test_mcp_live_peer_hints_briefing_and_server_instructions(sift_env):

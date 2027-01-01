@@ -22,7 +22,7 @@ When working in this repository with the `sift` MCP server connected:
    - Prefer blind independent reviews (`request_review(..., independent=True)`) so reviewers evaluate without anchoring bias.
    - Format multi-term math equations and DSP/physics formulas using standard Markdown LaTeX (`$...$` inline, `$$...$$` display) rather than backticks so `sift-watch` and Obsidian typeset them cleanly.
    - Never optimize for agreement. Challenge flawed designs or patches with concrete evidence (file/line references, reproduction steps, test outputs) via `submit_review` or `raise_objection`. Store large logs, diffs, or benchmarks once with `attach_evidence` (`ev_...`) and cite the ID in messages/reviews/consults, reading slices on demand via `get_evidence(id, start_line=..., max_lines=..., query=...)`.
-   - Preserve dissenting opinions in `record_decision` and escalate deadlocks to the human admin via `escalate_to_human`.
+   - Preserve dissenting opinions in `record_decision` and escalate deadlocks to the human admin via `escalate_to_human`. If a thread hits `max_discussion_rounds` and the human explicitly gives you the go-ahead in chat, retry `consult_peer` / `dispatch_agent` / `request_edit` with `human_approved_override=True` and `override_reason`.
 5. **Model-Aware Dispatch & Isolated Worktree Edits**
    - Call `list_available_models` to inspect locally installed models and capability profiles before dispatching peers. If main models lack capability profiles, research them and save profiles via `upsert_model_profile`.
    - When automated dispatch is enabled, pass explicit `model`, `effort`, and `selection_rationale` to `request_review(..., auto_dispatch=True)`, `dispatch_agent`, or `request_edit`.

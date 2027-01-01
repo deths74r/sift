@@ -75,7 +75,7 @@ def _build_server_instructions(service: SiftService, agent_id: str) -> str:
         "- Store large logs, stack traces, diffs, or benchmarks once via `attach_evidence` (up to 128 KiB, SHA-256 deduplicated, synced across OSes) and cite the `ev_...` ID in messages/reviews/consults; use `get_evidence(id, start_line=..., max_lines=..., query=...)` to read only the lines you need.",
         "- When writing multi-term equations or DSP/math formulas in Sift messages, reviews, or consultations, use standard Markdown LaTeX (`$...$` inline, `$$...$$` display) rather than backticks so `sift-watch` and Obsidian typeset them cleanly.",
         "- When delegating code edits with `request_edit`, optionally pass `verify_command` (auto-run tests inside the isolated worktree) and `review_by` (auto-dispatch a peer agent to review the resulting diff).",
-        "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`.",
+        "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`. If a thread hits `max_discussion_rounds` and the human user explicitly gives you the go-ahead in chat to continue, retry `consult_peer` / `dispatch_agent` / `request_edit` with `human_approved_override=True` and a brief `override_reason` (never set this without explicit human go-ahead).",
         "- Non-hanging dispatch protocol: `consult_peer` waits up to `wait_seconds=90` inline and returns `response` directly when finished; for `dispatch_agent` / `request_edit`, pass `wait_seconds=60` for quick jobs; if still `queued`/`running`, re-check with `get_dispatch_job(job_id, wait_seconds=60)` at most 2-3 times (never hang indefinitely). For longer jobs, report the `job_id` to the user or continue parallel work, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.",
         f"- Locally discovered models: {model_summary}.",
     ]
@@ -1420,10 +1420,12 @@ def create_mcp_server(
         thread_id: str | None = None,
         task_id: str | None = None,
         wait_seconds: float = 90.0,
+        human_approved_override: bool = False,
+        override_reason: str | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Get a 1-call, strictly read-only second opinion from a different-vendor frontier model (auto-selects a cross-vendor flagship model at high effort if omitted, or honors any target_agent/model/effort you choose). Call proactively after 2 failed attempts, before locking non-trivial math/DSP/architecture/API choices, when hypotheses compete, or before finishing a risky change."""
+        """Get a 1-call, strictly read-only second opinion from a different-vendor frontier model (auto-selects a cross-vendor flagship model at high effort if omitted, or honors any target_agent/model/effort you choose). Call proactively after 2 failed attempts, before locking non-trivial math/DSP/architecture/API choices, when hypotheses compete, or before finishing a risky change. Pass `human_approved_override=True` (with `override_reason`) ONLY when the human user explicitly authorizes continuing past `max_discussion_rounds`."""
         return await _run_tool(
             workspace,
             ctx,
@@ -1440,6 +1442,8 @@ def create_mcp_server(
                 thread_id=thread_id,
                 task_id=task_id,
                 wait_seconds=wait_seconds,
+                human_approved_override=human_approved_override,
+                override_reason=override_reason,
             ),
         )
 
@@ -1515,10 +1519,12 @@ def create_mcp_server(
         review_model: str | None = None,
         review_effort: str | None = None,
         wait_seconds: float | None = None,
+        human_approved_override: bool = False,
+        override_reason: str | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Enqueue a background job for antigravity, claude, or codex (read_only_review | independent_review | workspace_edit)."""
+        """Enqueue a background job for antigravity, claude, or codex (read_only_review | independent_review | workspace_edit). Pass `human_approved_override=True` only when the human user explicitly approves continuing past `max_discussion_rounds`."""
         return await _run_tool(
             workspace,
             ctx,
@@ -1545,6 +1551,8 @@ def create_mcp_server(
                 review_model=review_model,
                 review_effort=review_effort,
                 wait_seconds=wait_seconds,
+                human_approved_override=human_approved_override,
+                override_reason=override_reason,
             ),
         )
 
@@ -1566,6 +1574,8 @@ def create_mcp_server(
         review_model: str | None = None,
         review_effort: str | None = None,
         wait_seconds: float | None = None,
+        human_approved_override: bool = False,
+        override_reason: str | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
@@ -1592,6 +1602,8 @@ def create_mcp_server(
                 review_model=review_model,
                 review_effort=review_effort,
                 wait_seconds=wait_seconds,
+                human_approved_override=human_approved_override,
+                override_reason=override_reason,
             ),
         )
 

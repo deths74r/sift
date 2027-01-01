@@ -25,6 +25,7 @@ param(
   [switch]$EnableWorker,
   [switch]$AllowEdits,
   [string[]]$Agent = @(),
+  [int]$MaxRounds = 0,
   [string]$WorkspaceBase = "",
   [ValidateSet("auto", "yes", "no")]
   [string]$WatchGui = "auto",
@@ -149,6 +150,25 @@ if ($InstallClaudeHooks) {
   Invoke-Step $SiftBin @("install-hooks", "--client", "claude", "--apply")
 }
 
+# Install global agent rule files if missing (never overwrites existing user rules)
+$rulePairs = @(
+  @{ CheckDir = (Join-Path $HOME ".claude"); Src = (Join-Path $RepoRoot "templates\CLAUDE.md"); Dst = (Join-Path $HOME ".claude\CLAUDE.md") },
+  @{ CheckDir = (Join-Path $HOME ".codex");  Src = (Join-Path $RepoRoot "templates\AGENTS.md"); Dst = (Join-Path $HOME ".codex\AGENTS.md") },
+  @{ CheckDir = (Join-Path $HOME ".gemini"); Src = (Join-Path $RepoRoot "templates\antigravity-sift-rule.md"); Dst = (Join-Path $HOME ".gemini\config\GEMINI.md") }
+)
+foreach ($rp in $rulePairs) {
+  if ((Test-Path $rp.CheckDir) -and (Test-Path $rp.Src) -and (-not (Test-Path $rp.Dst))) {
+    Write-Host "==> Installing default Sift collaboration rule: $($rp.Dst)"
+    if ($DryRun) {
+      Write-Host "[dry-run] Copy-Item $($rp.Src) $($rp.Dst)"
+    } else {
+      $dstDir = Split-Path -Parent $rp.Dst
+      if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+      Copy-Item -Path $rp.Src -Destination $rp.Dst
+    }
+  }
+}
+
 Write-Host "==> Syncing locally installed model catalogs"
 Invoke-Step $SiftBin @("models", "sync")
 
@@ -194,6 +214,9 @@ if ($EnableWorker) {
   }
   if ($AllowEdits) {
     $workerArgs += "--allow-edits"
+  }
+  if ($MaxRounds -gt 0) {
+    $workerArgs += @("--max-rounds", "$MaxRounds")
   }
   Write-Host ("==> Enabling background dispatch worker (agents={0}, base={1}, allow_edits={2})" -f ($Agent -join ","), $WorkspaceBase, [bool]$AllowEdits)
   Invoke-Step $SiftBin $workerArgs

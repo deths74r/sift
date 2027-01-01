@@ -766,6 +766,7 @@ class GitSyncService:
             worker_enabled=cfg.worker.enabled,
             allow_edits="workspace_edit" in cfg.worker.allowed_job_types,
             worker_agents=list(cfg.worker.allowed_agents),
+            max_discussion_rounds=cfg.worker.max_discussion_rounds,
             install_watch_gui=has_watch_gui,
             install_dir=linux_install_dir,
         )
@@ -778,6 +779,7 @@ class GitSyncService:
             worker_enabled=cfg.worker.enabled,
             allow_edits="workspace_edit" in cfg.worker.allowed_job_types,
             worker_agents=list(cfg.worker.allowed_agents),
+            max_discussion_rounds=cfg.worker.max_discussion_rounds,
             install_watch_gui=has_watch_gui,
             install_dir=windows_install_dir,
         )
@@ -898,6 +900,7 @@ def render_private_bootstrap_sh(
     worker_enabled: bool,
     allow_edits: bool,
     worker_agents: list[str],
+    max_discussion_rounds: int = 3,
     install_watch_gui: bool = True,
     install_dir: str = "$HOME/repos/sift",
 ) -> str:
@@ -952,6 +955,8 @@ def render_private_bootstrap_sh(
             lines.append("  --allow-edits")
         for agent in worker_agents:
             lines.append(f"  --agent {_sh_single_quote(agent)}")
+        if max_discussion_rounds > 0:
+            lines.append(f"  --max-rounds {int(max_discussion_rounds)}")
         lines.append("  --workspace-base \"$SIFT_WORKSPACE_BASE\"")
     if install_watch_gui:
         lines.append("  --watch-gui")
@@ -976,6 +981,7 @@ def render_private_bootstrap_ps1(
     worker_enabled: bool,
     allow_edits: bool,
     worker_agents: list[str],
+    max_discussion_rounds: int = 3,
     install_watch_gui: bool = True,
     install_dir: str = "$HOME\\Documents\\repos\\sift",
 ) -> str:
@@ -1042,6 +1048,8 @@ def render_private_bootstrap_ps1(
         if worker_agents:
             agents_ps = ", ".join(_ps_single_quote(a) for a in worker_agents)
             lines.append(f"  Agent = @({agents_ps})")
+        if max_discussion_rounds > 0:
+            lines.append(f"  MaxRounds = {int(max_discussion_rounds)}")
         lines.append("  WorkspaceBase = $WorkspaceBase")
     if install_watch_gui:
         lines.append("  WatchGui = 'yes'")
