@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import sqlite3
 import time
 import uuid
@@ -47,7 +48,11 @@ from sift.workspace import (
     normalize_relative_path,
 )
 from sift.worktree import (
+    changed_files_for_commit,
+    detect_clean_git_head,
     detect_git_head_info,
+    detect_tests_touched,
+    is_commit_ancestor,
     merge_job_branch,
     parse_and_validate_verify_command,
     remove_job_worktree,
@@ -55,6 +60,8 @@ from sift.worktree import (
 )
 
 VALID_PRIORITIES = {"low", "normal", "high", "urgent"}
+VALID_UPDATE_TASK_STATUSES = {"open", "assigned", "in_progress", "cancelled"}
+VALID_USER_MESSAGE_KINDS = {"direct", "reply", "broadcast", "conclusion"}
 VALID_EPISTEMIC_TYPES = {"observation", "verified_fact", "assumption", "hypothesis"}
 VALID_VERDICTS = {
     "approve",
@@ -390,22 +397,25 @@ class SiftService:
                 "agent_sessions",
                 "file_leases",
                 "dispatch_jobs",
+                "handoffs",
+                "evidence_snippets",
             ):
                 conn.execute(
                     f"UPDATE {table} SET workspace_id = ? WHERE workspace_id = ?",
                     (ws.workspace_id, old_id),
                 )
-            # Handle project_context (workspace_id is PRIMARY KEY)
-            has_new_ctx = conn.execute(
-                "SELECT 1 FROM project_context WHERE workspace_id = ?", (ws.workspace_id,)
-            ).fetchone()
-            if has_new_ctx is None:
-                conn.execute(
-                    "UPDATE project_context SET workspace_id = ? WHERE workspace_id = ?",
-                    (ws.workspace_id, old_id),
-                )
-            else:
-                conn.execute("DELETE FROM project_context WHERE workspace_id = ?", (old_id,))
+            # Handle 1:1 tables where workspace_id is PRIMARY KEY
+            for pk_table in ("project_context", "workspace_settings"):
+                has_new = conn.execute(
+                    f"SELECT 1 FROM {pk_table} WHERE workspace_id = ?", (ws.workspace_id,)
+                ).fetchone()
+                if has_new is None:
+                    conn.execute(
+                        f"UPDATE {pk_table} SET workspace_id = ? WHERE workspace_id = ?",
+                        (ws.workspace_id, old_id),
+                    )
+                else:
+                    conn.execute(f"DELETE FROM {pk_table} WHERE workspace_id = ?", (old_id,))
 
             conn.execute("DELETE FROM workspaces WHERE workspace_id = ?", (old_id,))
             return
@@ -690,12 +700,18 @@ class SiftService:
         subject: str | None = None,
         thread_id: str | None = None,
         priority: str = "normal",
+        kind: str = "broadcast",
         include_human: bool = True,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         references: list[dict[str, Any]] | None = None,
         sender_session_id: str | None = None,
     ) -> dict[str, Any]:
+        if kind not in {"broadcast", "conclusion"}:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid broadcast message kind '{kind}'. Allowed: ['broadcast', 'conclusion'].",
+            )
         cfg = self.reload_config()
         recipients = [
             p.id
@@ -712,7 +728,7 @@ class SiftService:
             subject=subject,
             thread_id=thread_id,
             priority=priority,
-            kind="broadcast",
+            kind=kind,
             correlation_id=correlation_id,
             idempotency_key=idempotency_key,
             references=references,
@@ -727,11 +743,17 @@ class SiftService:
         body: str,
         recipients: list[str] | None = None,
         priority: str = "normal",
+        kind: str = "reply",
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         references: list[dict[str, Any]] | None = None,
         sender_session_id: str | None = None,
     ) -> dict[str, Any]:
+        if kind not in {"reply", "conclusion"}:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid reply message kind '{kind}'. Allowed: ['reply', 'conclusion'].",
+            )
         with self.db.read_connection() as conn:
             parent = conn.execute(
                 "SELECT * FROM messages WHERE id = ? AND workspace_id = ?",
@@ -765,7 +787,7 @@ class SiftService:
             thread_id=parent["thread_id"],
             parent_message_id=message_id,
             priority=priority,
-            kind="reply",
+            kind=kind,
             correlation_id=correlation_id or parent["correlation_id"],
             idempotency_key=idempotency_key,
             references=references,
@@ -1301,6 +1323,115 @@ class SiftService:
 
         return self._run_durable_write(_tx)
 
+    # ---- Workspace Settings (human-configured verify command & staleness threshold) ----
+
+    def resolve_workspace_verify_command(self, ws: ResolvedWorkspace) -> str | None:
+        """Resolve the human-configured verify command (local OS config override first, then synced DB setting)."""
+        cfg = self.reload_config()
+        overrides = cfg.worker.workspace_verify_commands or {}
+        for key in (str(ws.workspace_path), ws.workspace_id, ws.project_name):
+            val = overrides.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT verify_command FROM workspace_settings WHERE workspace_id = ?",
+                (ws.workspace_id,),
+            ).fetchone()
+            if row is not None and row["verify_command"] and str(row["verify_command"]).strip():
+                return str(row["verify_command"]).strip()
+        return None
+
+    def get_workspace_settings(self, ws: ResolvedWorkspace) -> dict[str, Any]:
+        cfg = self.reload_config()
+        overrides = cfg.worker.workspace_verify_commands or {}
+        local_override: str | None = None
+        for key in (str(ws.workspace_path), ws.workspace_id, ws.project_name):
+            val = overrides.get(key)
+            if isinstance(val, str) and val.strip():
+                local_override = val.strip()
+                break
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM workspace_settings WHERE workspace_id = ?",
+                (ws.workspace_id,),
+            ).fetchone()
+        db_cmd = str(row["verify_command"]).strip() if row is not None and row["verify_command"] else None
+        stale_hours = int(row["stale_after_hours"]) if row is not None and row["stale_after_hours"] is not None else 72
+        return {
+            "workspace_id": ws.workspace_id,
+            "project_name": ws.project_name,
+            "workspace_path": str(ws.workspace_path),
+            "verify_command": db_cmd,
+            "local_override_verify_command": local_override,
+            "effective_verify_command": local_override or db_cmd,
+            "stale_after_hours": stale_hours,
+            "updated_by": row["updated_by"] if row is not None else None,
+            "updated_at": row["updated_at"] if row is not None else None,
+        }
+
+    def set_workspace_settings(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        verify_command: str | None = None,
+        clear_verify_command: bool = False,
+        stale_after_hours: int | None = None,
+    ) -> dict[str, Any]:
+        if not self.reload_config().is_human_admin(actor):
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can configure trusted workspace verification settings.",
+                {"actor": actor},
+            )
+        if clear_verify_command and verify_command is not None:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                "Cannot both set and clear verify_command in the same call.",
+            )
+        norm_cmd: str | None = None
+        if verify_command is not None:
+            parse_and_validate_verify_command(verify_command)
+            norm_cmd = verify_command.strip()
+        if stale_after_hours is not None and (stale_after_hours < 1 or stale_after_hours > 8760):
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                "stale_after_hours must be between 1 and 8760.",
+            )
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            self.ensure_workspace(conn, ws)
+            existing = conn.execute(
+                "SELECT * FROM workspace_settings WHERE workspace_id = ?",
+                (ws.workspace_id,),
+            ).fetchone()
+            now = utc_now_iso()
+            next_cmd = (
+                None
+                if clear_verify_command
+                else (norm_cmd if verify_command is not None else (existing["verify_command"] if existing else None))
+            )
+            next_stale = (
+                int(stale_after_hours)
+                if stale_after_hours is not None
+                else (int(existing["stale_after_hours"]) if existing else 72)
+            )
+            conn.execute(
+                """
+                INSERT INTO workspace_settings (workspace_id, verify_command, stale_after_hours, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(workspace_id) DO UPDATE SET
+                    verify_command = excluded.verify_command,
+                    stale_after_hours = excluded.stale_after_hours,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (ws.workspace_id, next_cmd, next_stale, actor, now),
+            )
+
+        self._run_durable_write(_tx)
+        return self.get_workspace_settings(ws)
+
     def update_task(
         self,
         ws: ResolvedWorkspace,
@@ -1316,6 +1447,33 @@ class SiftService:
     ) -> TaskRecord:
         if priority is not None and priority not in VALID_PRIORITIES:
             raise SiftError(ErrorCode.VALIDATION_ERROR, f"Invalid priority '{priority}'.")
+        norm_status: str | None = None
+        if status is not None:
+            norm_status = status.strip().lower()
+            if norm_status == "completed":
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Cannot mark a task completed via update_task; use complete_task instead so completion gates and assurance levels are recorded.",
+                    {"task_id": task_id},
+                )
+            if norm_status == "blocked":
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Cannot mark a task blocked via update_task; use block_task(reason=...) instead.",
+                    {"task_id": task_id},
+                )
+            if norm_status == "reopened":
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Cannot reopen a task via update_task; use reopen_task instead.",
+                    {"task_id": task_id},
+                )
+            if norm_status not in VALID_UPDATE_TASK_STATUSES:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Invalid task status '{status}'. Allowed in update_task: {sorted(VALID_UPDATE_TASK_STATUSES)}.",
+                    {"task_id": task_id, "status": status},
+                )
 
         def _tx(conn: sqlite3.Connection) -> TaskRecord:
             row = conn.execute(
@@ -1324,20 +1482,64 @@ class SiftService:
             ).fetchone()
             if row is None:
                 raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            if norm_status is not None and row["status"] in {"completed", "cancelled"} and norm_status != row["status"]:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Cannot transition task '{task_id}' out of '{row['status']}' via update_task; use reopen_task instead.",
+                    {"task_id": task_id, "current_status": row["status"], "requested_status": norm_status},
+                )
             now = utc_now_iso()
             updates: dict[str, Any] = {}
+            changes: dict[str, dict[str, Any]] = {}
+            scope_changed = False
             if title is not None:
-                updates["title"] = title.strip()
-            if description is not None:
+                clean_title = title.strip()
+                if clean_title != row["title"]:
+                    updates["title"] = clean_title
+                    changes["title"] = {"old": row["title"], "new": clean_title}
+            if description is not None and description != row["description"]:
                 updates["description"] = description
-            if priority is not None:
+                changes["description"] = {"old": row["description"], "new": description}
+                scope_changed = True
+            if priority is not None and priority != row["priority"]:
                 updates["priority"] = priority
-            if status is not None:
-                updates["status"] = status
+                changes["priority"] = {"old": row["priority"], "new": priority}
+            if norm_status is not None and norm_status != row["status"]:
+                updates["status"] = norm_status
+                changes["status"] = {"old": row["status"], "new": norm_status}
             if dependencies is not None:
-                updates["dependencies_json"] = json.dumps(dependencies)
+                old_deps = json.loads(row["dependencies_json"] or "[]")
+                if dependencies != old_deps:
+                    updates["dependencies_json"] = json.dumps(dependencies)
+                    changes["dependencies"] = {"old": old_deps, "new": dependencies}
             if acceptance_criteria is not None:
-                updates["acceptance_criteria_json"] = json.dumps(acceptance_criteria)
+                old_ac = json.loads(row["acceptance_criteria_json"] or "[]")
+                if acceptance_criteria != old_ac:
+                    updates["acceptance_criteria_json"] = json.dumps(acceptance_criteria)
+                    changes["acceptance_criteria"] = {"old": old_ac, "new": acceptance_criteria}
+                    scope_changed = True
+
+            # Material scope change ALWAYS bumps proof_epoch and invalidates any existing/in-flight proof
+            if scope_changed:
+                next_epoch = int(row["proof_epoch"] or 1) + 1
+                updates["proof_epoch"] = next_epoch
+                if (
+                    row["assurance_level"] == "verified"
+                    or row["check_status"] is not None
+                    or row["verified_sha"] is not None
+                    or row["peer_verdict"] is not None
+                ):
+                    updates["assurance_level"] = "claimed" if row["status"] == "completed" else "none"
+                    updates["verified_sha"] = None
+                    updates["check_status"] = None
+                    updates["check_command"] = None
+                    updates["check_exit_code"] = None
+                    updates["check_evidence_id"] = None
+                    updates["check_tests_touched"] = 0
+                    updates["peer_verdict"] = None
+                    updates["peer_reviewer"] = None
+                    updates["peer_review_id"] = None
+                changes["proof_invalidated"] = {"reason": "material_scope_change", "new_proof_epoch": next_epoch}
 
             if updates:
                 set_clause = ", ".join(f"{k} = ?" for k in updates)
@@ -1345,17 +1547,19 @@ class SiftService:
                     f"UPDATE tasks SET {set_clause}, updated_at = ? WHERE id = ?",
                     [*updates.values(), now, task_id],
                 )
-            else:
+            elif note and note.strip():
                 conn.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now, task_id))
+            # Note: an empty no-op update_task does NOT bump updated_at (prevents stale-clock gaming)
 
-            self._record_task_event(
-                conn,
-                task_id,
-                ws.workspace_id,
-                actor,
-                "updated",
-                {"fields": list(updates.keys()), "note": note},
-            )
+            if updates or (note and note.strip()):
+                self._record_task_event(
+                    conn,
+                    task_id,
+                    ws.workspace_id,
+                    actor,
+                    "updated",
+                    {"fields": list(updates.keys()), "changes": changes, "note": note},
+                )
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             return self._row_to_task(updated)
 
@@ -1394,13 +1598,799 @@ class SiftService:
             ).fetchall()
         return {"tasks": [self._row_to_task(r) for r in rows], "limit": limit, "offset": offset}
 
+    @staticmethod
+    def parse_peer_review_verdict(text: str | None) -> str | None:
+        """Strictly extract an explicit peer review verdict token, skipping fenced blocks/quotes and rejecting conditional prose."""
+        if not text:
+            return None
+        # Require explicit verdict token to end the line or be followed immediately by punctuation (rejecting "Verdict: APPROVE only if...")
+        verdict_line_pat = re.compile(
+            r"^(?:overall\s+)?verdict\s*[:\-\u2013\u2014]\s*(APPROVE_WITH_COMMENTS|REQUEST_CHANGES|APPROVE|REJECT)(?:\s*(?:[:\-\u2013\u2014.!,(]|$))",
+            re.IGNORECASE,
+        )
+        standalone_pat = re.compile(
+            r"^(APPROVE_WITH_COMMENTS|REQUEST_CHANGES|APPROVE|REJECT)(?:\s*(?:[:\-\u2013\u2014.!,(]|$))",
+            re.IGNORECASE,
+        )
+        in_fence = False
+        for raw_line in text.splitlines()[:50]:
+            stripped = raw_line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if in_fence or not stripped or stripped.startswith(">"):
+                continue
+            # Strip headings, bullets, numbered list prefixes ("1. ", "2) "), bold, and backticks
+            cleaned = re.sub(r"^(?:[#*\-\s]+|\d+[.)]\s+)+", "", stripped)
+            cleaned = cleaned.replace("`", "").replace("**", "").replace("__", "").strip()
+            m = verdict_line_pat.match(cleaned)
+            if m:
+                return m.group(1).lower()
+            m2 = standalone_pat.match(cleaned)
+            if m2:
+                return m2.group(1).lower()
+        return None
+
+    def _collect_task_contradictions(
+        self,
+        conn: sqlite3.Connection,
+        ws: ResolvedWorkspace,
+        task_row: sqlite3.Row,
+        *,
+        ignore_stale_check_failure: bool = False,
+    ) -> list[dict[str, Any]]:
+        # Auto-reveal any expired blind reviews before evaluating contradictions
+        self._auto_reveal_expired_reviews(conn, ws.workspace_id)
+        task_id = str(task_row["id"])
+        task_epoch = int(task_row["proof_epoch"] or 1)
+        contradictions: list[dict[str, Any]] = []
+
+        # 1. Open major/critical/blocker objections directly targeting this task (case-insensitive target_type)
+        obj_rows = conn.execute(
+            """
+            SELECT id, raised_by, severity, summary
+            FROM objections
+            WHERE workspace_id = ? AND status = 'open'
+              AND LOWER(target_type) = 'task' AND target_id = ?
+              AND severity IN ('major', 'critical', 'blocker')
+            ORDER BY created_at DESC
+            """,
+            (ws.workspace_id, task_id),
+        ).fetchall()
+        for o in obj_rows:
+            contradictions.append(
+                {
+                    "kind": "open_objection",
+                    "objection_id": o["id"],
+                    "raised_by": o["raised_by"],
+                    "severity": o["severity"],
+                    "summary": o["summary"],
+                }
+            )
+
+        # 2. Active/unmerged edit jobs (keep ready_for_review visible across epochs!), active verify/peer jobs, and failed checks in this proof_epoch
+        job_rows = conn.execute(
+            """
+            SELECT id, job_type, status, worktree_status, verify_status, verify_exit_code,
+                   verify_command_trusted, worktree_branch, reviewed_edit_job_id,
+                   task_proof_epoch,
+                   COALESCE(finished_at, updated_at) AS completed_ts
+            FROM dispatch_jobs
+            WHERE workspace_id = ? AND task_id = ?
+              AND (
+                  COALESCE(task_proof_epoch, ?) = ?
+                  OR (job_type = 'workspace_edit' AND worktree_status = 'ready_for_review')
+              )
+            ORDER BY COALESCE(finished_at, updated_at) DESC
+            """,
+            (ws.workspace_id, task_id, task_epoch, task_epoch),
+        ).fetchall()
+        latest_any_pass_ts: str | None = None
+        latest_trusted_pass_ts: str | None = None
+        for j in job_rows:
+            if (
+                j["status"] == "completed"
+                and j["verify_status"] == "passed"
+                and str(j["worktree_status"] or "") not in {"discarded", "cleaned"}
+            ):
+                ts = str(j["completed_ts"])
+                if latest_any_pass_ts is None or ts > latest_any_pass_ts:
+                    latest_any_pass_ts = ts
+                if int(j["verify_command_trusted"] or 0) == 1:
+                    if latest_trusted_pass_ts is None or ts > latest_trusted_pass_ts:
+                        latest_trusted_pass_ts = ts
+
+        for j in job_rows:
+            jtype = str(j["job_type"])
+            jstat = str(j["status"])
+            wt_stat = str(j["worktree_status"] or "")
+            if jtype == "workspace_edit":
+                if jstat in {"queued", "running", "ambiguous_review_required"}:
+                    contradictions.append(
+                        {
+                            "kind": "active_edit_job",
+                            "job_id": j["id"],
+                            "status": jstat,
+                            "branch": j["worktree_branch"],
+                        }
+                    )
+                elif wt_stat == "ready_for_review":
+                    contradictions.append(
+                        {
+                            "kind": "unmerged_edit_job",
+                            "job_id": j["id"],
+                            "branch": j["worktree_branch"],
+                            "worktree_status": wt_stat,
+                        }
+                    )
+            elif jtype == "workspace_verify" and jstat in {"queued", "running", "ambiguous_review_required"}:
+                contradictions.append(
+                    {
+                        "kind": "active_verify_job",
+                        "job_id": j["id"],
+                        "status": jstat,
+                    }
+                )
+            elif j["reviewed_edit_job_id"] and jstat in {"queued", "running"}:
+                contradictions.append(
+                    {
+                        "kind": "active_peer_review",
+                        "job_id": j["id"],
+                        "reviewed_edit_job_id": j["reviewed_edit_job_id"],
+                        "status": jstat,
+                    }
+                )
+
+            if (
+                not ignore_stale_check_failure
+                and jstat == "completed"
+                and j["verify_status"] in {"failed", "timeout", "error"}
+                and wt_stat not in {"discarded", "cleaned"}
+            ):
+                is_trusted_fail = int(j["verify_command_trusted"] or 0) == 1
+                superseding_ts = latest_trusted_pass_ts if is_trusted_fail else latest_any_pass_ts
+                if superseding_ts is None or str(j["completed_ts"]) >= superseding_ts:
+                    contradictions.append(
+                        {
+                            "kind": "failed_verification_job",
+                            "job_id": j["id"],
+                            "verify_status": j["verify_status"],
+                            "verify_exit_code": j["verify_exit_code"],
+                            "trusted": is_trusted_fail,
+                        }
+                    )
+
+        # 3. Task-level failed check or rejecting peer verdict
+        if not ignore_stale_check_failure and task_row["check_status"] in {"failed", "timeout", "error"}:
+            if not any(c["kind"] == "failed_verification_job" for c in contradictions):
+                contradictions.append(
+                    {
+                        "kind": "failed_task_check",
+                        "check_status": task_row["check_status"],
+                        "check_exit_code": task_row["check_exit_code"],
+                        "check_command": task_row["check_command"],
+                    }
+                )
+
+        if task_row["peer_verdict"] in CHANGE_VERDICTS:
+            contradictions.append(
+                {
+                    "kind": "peer_rejected",
+                    "peer_verdict": task_row["peer_verdict"],
+                    "peer_reviewer": task_row["peer_reviewer"],
+                    "peer_review_id": task_row["peer_review_id"],
+                }
+            )
+
+        # 4. Linked formal review_requests (via typed task_id + proof_epoch): block on pending sealed reviews OR visible request_changes/reject
+        rev_rows = conn.execute(
+            """
+            SELECT id, title, visibility_state
+            FROM review_requests
+            WHERE workspace_id = ? AND task_id = ?
+              AND COALESCE(task_proof_epoch, ?) = ?
+            ORDER BY updated_at DESC
+            """,
+            (ws.workspace_id, task_id, task_epoch, task_epoch),
+        ).fetchall()
+        for rev in rev_rows:
+            if rev["visibility_state"] == "sealed":
+                contradictions.append(
+                    {
+                        "kind": "review_pending",
+                        "review_request_id": rev["id"],
+                        "title": rev["title"],
+                    }
+                )
+                continue
+            subs = conn.execute(
+                """
+                SELECT reviewer, verdict, severity, summary, updated_at
+                FROM review_submissions
+                WHERE review_request_id = ? AND visibility_state = 'visible'
+                ORDER BY updated_at DESC
+                """,
+                (rev["id"],),
+            ).fetchall()
+            for sub in subs:
+                if sub["verdict"] in CHANGE_VERDICTS:
+                    contradictions.append(
+                        {
+                            "kind": "review_request_changes",
+                            "review_request_id": rev["id"],
+                            "reviewer": sub["reviewer"],
+                            "verdict": sub["verdict"],
+                            "severity": sub["severity"],
+                            "summary": str(sub["summary"])[:200],
+                        }
+                    )
+
+        return contradictions
+
+    def _collect_task_proof(
+        self,
+        conn: sqlite3.Connection,
+        ws: ResolvedWorkspace,
+        task_row: sqlite3.Row,
+        actor: str,
+    ) -> dict[str, Any]:
+        task_id = str(task_row["id"])
+        task_epoch = int(task_row["proof_epoch"] or 1)
+        check_status = task_row["check_status"]
+        check_command = task_row["check_command"]
+        check_exit_code = task_row["check_exit_code"]
+        check_evidence_id = task_row["check_evidence_id"]
+        check_tests_touched = bool(task_row["check_tests_touched"])
+        verified_sha = task_row["verified_sha"]
+        check_trusted = False
+
+        # Verify whether existing task-level check_status came from a trusted job in the current proof_epoch
+        if check_status == "passed" and verified_sha:
+            trusted_row = conn.execute(
+                """
+                SELECT 1 FROM dispatch_jobs
+                WHERE workspace_id = ? AND task_id = ?
+                  AND COALESCE(task_proof_epoch, ?) = ?
+                  AND status = 'completed'
+                  AND verify_status = 'passed'
+                  AND verify_command_trusted = 1
+                  AND COALESCE(worktree_status, '') NOT IN ('discarded', 'cleaned')
+                  AND (verify_sha = ? OR worktree_commit_sha = ?)
+                LIMIT 1
+                """,
+                (ws.workspace_id, task_id, task_epoch, task_epoch, verified_sha, verified_sha),
+            ).fetchone()
+            check_trusted = trusted_row is not None
+
+        # Recover trusted worker verification ONLY from current proof_epoch jobs (never across reopen/scope changes!)
+        if not check_trusted:
+            vjob = conn.execute(
+                """
+                SELECT id, job_type, worktree_commit_sha, verify_sha, verify_status,
+                       verify_command, verify_exit_code, tests_touched, worktree_status
+                FROM dispatch_jobs
+                WHERE workspace_id = ? AND task_id = ?
+                  AND COALESCE(task_proof_epoch, ?) = ?
+                  AND status = 'completed'
+                  AND verify_status = 'passed'
+                  AND verify_command_trusted = 1
+                  AND (
+                      job_type = 'workspace_verify'
+                      OR (job_type = 'workspace_edit' AND worktree_status IN ('merged', 'merged_kept'))
+                  )
+                ORDER BY COALESCE(finished_at, updated_at) DESC
+                LIMIT 1
+                """,
+                (ws.workspace_id, task_id, task_epoch, task_epoch),
+            ).fetchone()
+            if vjob is not None:
+                sha = vjob["verify_sha"] or vjob["worktree_commit_sha"]
+                if sha:
+                    check_status = "passed"
+                    check_command = vjob["verify_command"]
+                    check_exit_code = vjob["verify_exit_code"]
+                    check_tests_touched = bool(vjob["tests_touched"])
+                    verified_sha = sha
+                    check_trusted = True
+
+        # Orthogonal independent peer review proof: exclude ALL implementers/owners/completers (prevent self-approval!)
+        excluded_authors: set[str] = {actor}
+        if task_row["owner"]:
+            excluded_authors.add(str(task_row["owner"]))
+        if task_row["created_by"]:
+            excluded_authors.add(str(task_row["created_by"]))
+        for erow in conn.execute(
+            """
+            SELECT DISTINCT target_agent FROM dispatch_jobs
+            WHERE workspace_id = ? AND task_id = ? AND job_type = 'workspace_edit'
+              AND COALESCE(task_proof_epoch, ?) = ?
+            """,
+            (ws.workspace_id, task_id, task_epoch, task_epoch),
+        ).fetchall():
+            if erow["target_agent"]:
+                excluded_authors.add(str(erow["target_agent"]))
+
+        peer_verdict = task_row["peer_verdict"]
+        peer_reviewer = task_row["peer_reviewer"]
+        peer_review_id = task_row["peer_review_id"]
+        if peer_reviewer and peer_reviewer in excluded_authors and peer_verdict in APPROVE_VERDICTS:
+            peer_verdict = None
+            peer_reviewer = None
+            peer_review_id = None
+
+        if not peer_verdict:
+            rev_rows = conn.execute(
+                """
+                SELECT id
+                FROM review_requests
+                WHERE workspace_id = ? AND task_id = ?
+                  AND COALESCE(task_proof_epoch, ?) = ?
+                  AND visibility_state = 'visible'
+                ORDER BY updated_at DESC
+                """,
+                (ws.workspace_id, task_id, task_epoch, task_epoch),
+            ).fetchall()
+            for rev in rev_rows:
+                subs = conn.execute(
+                    """
+                    SELECT reviewer, verdict
+                    FROM review_submissions
+                    WHERE review_request_id = ? AND visibility_state = 'visible'
+                    ORDER BY updated_at DESC
+                    """,
+                    (rev["id"],),
+                ).fetchall()
+                if any(s["verdict"] in CHANGE_VERDICTS for s in subs):
+                    continue
+                for sub in subs:
+                    if sub["reviewer"] not in excluded_authors and sub["verdict"] in APPROVE_VERDICTS:
+                        peer_verdict = sub["verdict"]
+                        peer_reviewer = sub["reviewer"]
+                        peer_review_id = rev["id"]
+                        break
+                if peer_verdict:
+                    break
+
+        return {
+            "verified_sha": verified_sha,
+            "check_status": check_status,
+            "check_command": check_command,
+            "check_exit_code": check_exit_code,
+            "check_evidence_id": check_evidence_id,
+            "check_tests_touched": check_tests_touched,
+            "check_trusted": check_trusted,
+            "peer_verdict": peer_verdict,
+            "peer_reviewer": peer_reviewer,
+            "peer_review_id": peer_review_id,
+        }
+
+    def finalize_workspace_verify_atomic(
+        self,
+        ws: ResolvedWorkspace,
+        job_id: str,
+        task_id: str | None,
+        requested_by: str,
+        verify_sha: str | None,
+        verify_command: str,
+        verify_status: str,
+        verify_exit_code: int | None,
+        verify_output: str,
+        result_summary: str,
+        check_evidence_id: str | None,
+        tests_touched: bool,
+        touched_files: list[str],
+        resolution_summary: str = "",
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically commit workspace_verify job outcome + task proof/completion in ONE SQLite transaction."""
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = utc_now_iso()
+            jrow = conn.execute(
+                "SELECT * FROM dispatch_jobs WHERE id = ? AND workspace_id = ?",
+                (job_id, ws.workspace_id),
+            ).fetchone()
+            if jrow is None or jrow["job_type"] != "workspace_verify":
+                raise SiftError(ErrorCode.NOT_FOUND, f"workspace_verify job '{job_id}' not found.")
+
+            # Guard against cancellation/race: only finalize if the job is still 'running'
+            if jrow["status"] != "running":
+                if task_id:
+                    job_ep = jrow["task_proof_epoch"]
+                    other_active = conn.execute(
+                        """
+                        SELECT 1 FROM dispatch_jobs
+                        WHERE task_id = ? AND job_type = 'workspace_verify'
+                          AND id != ? AND status IN ('queued', 'running')
+                        LIMIT 1
+                        """,
+                        (task_id, job_id),
+                    ).fetchone()
+                    if other_active is None:
+                        conn.execute(
+                            """
+                            UPDATE tasks SET check_status = 'cancelled', updated_at = ?
+                            WHERE id = ? AND check_status = 'pending'
+                              AND (? IS NULL OR proof_epoch = ?)
+                            """,
+                            (now, task_id, job_ep, job_ep),
+                        )
+                return {"finalized": False, "reason": f"job_status_{jrow['status']}"}
+
+            final_job_status = "cancelled" if verify_status == "cancelled" else "completed"
+            cur = conn.execute(
+                """
+                UPDATE dispatch_jobs
+                SET status = ?,
+                    result_summary = ?,
+                    verify_status = ?,
+                    verify_exit_code = ?,
+                    verify_output = ?,
+                    tests_touched = ?,
+                    verify_sha = COALESCE(?, verify_sha),
+                    changed_files_json = ?,
+                    error_code = ?,
+                    error_message = ?,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'running'
+                """,
+                (
+                    final_job_status,
+                    result_summary,
+                    verify_status,
+                    verify_exit_code,
+                    verify_output,
+                    1 if tests_touched else 0,
+                    verify_sha,
+                    json.dumps(touched_files[:100]),
+                    error_code,
+                    error_message,
+                    now,
+                    now,
+                    job_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                return {"finalized": False, "reason": "concurrent_status_change"}
+
+            if not task_id or jrow["task_id"] != task_id:
+                return {"finalized": True, "task_completed": False}
+
+            trow = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (task_id, ws.workspace_id),
+            ).fetchone()
+            if trow is None:
+                return {"finalized": True, "task_completed": False}
+
+            # Reject stale verification if task was reopened/edited or already closed/cancelled/blocked
+            job_epoch = jrow["task_proof_epoch"]
+            task_epoch = int(trow["proof_epoch"] or 1)
+            if job_epoch is not None and int(job_epoch) != task_epoch:
+                # Never overwrite a newer epoch's pending check!
+                return {"finalized": True, "task_completed": False, "reason": "stale_proof_epoch"}
+
+            if trow["status"] in {"completed", "cancelled", "blocked"}:
+                other_active = conn.execute(
+                    """
+                    SELECT 1 FROM dispatch_jobs
+                    WHERE task_id = ? AND job_type = 'workspace_verify'
+                      AND id != ? AND status IN ('queued', 'running')
+                    LIMIT 1
+                    """,
+                    (task_id, job_id),
+                ).fetchone()
+                if other_active is None:
+                    conn.execute(
+                        "UPDATE tasks SET check_status = NULL, updated_at = ? WHERE id = ? AND check_status = 'pending'",
+                        (now, task_id),
+                    )
+                return {"finalized": True, "task_completed": False, "reason": f"task_status_{trow['status']}"}
+
+            if verify_status == "passed" and verify_sha:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET verified_sha = ?,
+                        check_status = 'passed',
+                        check_command = ?,
+                        check_exit_code = ?,
+                        check_evidence_id = ?,
+                        check_tests_touched = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        verify_sha,
+                        verify_command,
+                        verify_exit_code,
+                        check_evidence_id,
+                        1 if tests_touched else 0,
+                        now,
+                        task_id,
+                    ),
+                )
+                refreshed = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                contradictions = self._collect_task_contradictions(
+                    conn, ws, refreshed, ignore_stale_check_failure=True
+                )
+                if not contradictions:
+                    proof = self._collect_task_proof(conn, ws, refreshed, requested_by)
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'completed',
+                            resolution_summary = ?,
+                            blocked_reason = NULL,
+                            assurance_level = 'verified',
+                            peer_verdict = ?,
+                            peer_reviewer = ?,
+                            peer_review_id = ?,
+                            completed_at = ?,
+                            completed_by = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            resolution_summary or refreshed["resolution_summary"] or "",
+                            proof["peer_verdict"],
+                            proof["peer_reviewer"],
+                            proof["peer_review_id"],
+                            now,
+                            requested_by,
+                            now,
+                            task_id,
+                        ),
+                    )
+                    self._record_task_event(
+                        conn,
+                        task_id,
+                        ws.workspace_id,
+                        "worker",
+                        "completed",
+                        {
+                            "requested_by": requested_by,
+                            "assurance_level": "verified",
+                            "verified_sha": verify_sha,
+                            "check_status": verify_status,
+                            "check_command": verify_command,
+                            "check_exit_code": verify_exit_code,
+                            "check_evidence_id": check_evidence_id,
+                            "tests_touched": tests_touched,
+                            "job_id": job_id,
+                            "resolution_summary": resolution_summary,
+                        },
+                    )
+                    return {"finalized": True, "task_completed": True}
+                self._record_task_event(
+                    conn,
+                    task_id,
+                    ws.workspace_id,
+                    "worker",
+                    "verification_passed_but_blocked",
+                    {
+                        "job_id": job_id,
+                        "verified_sha": verify_sha,
+                        "contradictions": contradictions,
+                    },
+                )
+                return {"finalized": True, "task_completed": False, "contradictions": contradictions}
+
+            # Verification failed, cancelled, superseded, or errored: NEVER set verified_sha or complete!
+            conn.execute(
+                """
+                UPDATE tasks
+                SET check_status = ?,
+                    check_command = ?,
+                    check_exit_code = ?,
+                    check_evidence_id = ?,
+                    check_tests_touched = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    verify_status,
+                    verify_command,
+                    verify_exit_code,
+                    check_evidence_id,
+                    1 if tests_touched else 0,
+                    now,
+                    task_id,
+                ),
+            )
+            self._record_task_event(
+                conn,
+                task_id,
+                ws.workspace_id,
+                "worker",
+                "verification_failed",
+                {
+                    "job_id": job_id,
+                    "requested_sha": verify_sha,
+                    "check_status": verify_status,
+                    "check_command": verify_command,
+                    "check_exit_code": verify_exit_code,
+                    "check_evidence_id": check_evidence_id,
+                    "tests_touched": tests_touched,
+                    "error_message": error_message,
+                },
+            )
+            return {"finalized": True, "task_completed": False}
+
+        return self._run_durable_write(_tx)
+
     def complete_task(
         self,
         ws: ResolvedWorkspace,
         actor: str,
         task_id: str,
         resolution_summary: str = "",
+        verify: bool = False,
+        wait_seconds: float = 60.0,
+        force: bool = False,
     ) -> TaskRecord:
+        cfg = self.reload_config()
+        is_admin = cfg.is_human_admin(actor)
+        if force and not is_admin:
+            raise SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                "Only the human administrator can force-complete a task with active contradictions.",
+                {"actor": actor, "task_id": task_id},
+            )
+
+        if verify:
+            if os.environ.get("SIFT_AUTOMATED_DISPATCH") == "1" or os.environ.get("SIFT_NO_RECURSIVE_DELEGATION") == "1":
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    "Automated dispatch subprocesses cannot enqueue workspace_verify jobs.",
+                    {"task_id": task_id},
+                )
+            verify_cmd = self.resolve_workspace_verify_command(ws)
+            if not verify_cmd:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    (
+                        "No trusted workspace verify command is configured. Ask the human admin to run "
+                        "`sift workspace set-verify-command \"<cmd>\"` or call complete_task(verify=False) "
+                        "to close as claimed."
+                    ),
+                    {"task_id": task_id},
+                )
+            if not cfg.worker.enabled:
+                raise SiftError(
+                    ErrorCode.DISPATCH_DISABLED,
+                    "Background dispatch worker is disabled; enable it via `sift worker enable` or call complete_task(verify=False) to close as claimed.",
+                    {"task_id": task_id},
+                )
+            if not self._is_workspace_allowlisted_for_worker(ws.workspace_path, cfg):
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    f"Workspace '{ws.workspace_path}' is not in worker allowlists.",
+                    {"workspace": str(ws.workspace_path)},
+                )
+            _, head_sha = detect_clean_git_head(ws.workspace_path)
+
+            def _enqueue_verify(conn: sqlite3.Connection) -> str:
+                row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                    (task_id, ws.workspace_id),
+                ).fetchone()
+                if row is None:
+                    raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+                if row["status"] in {"completed", "cancelled"}:
+                    raise SiftError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Task '{task_id}' is already '{row['status']}'. Call reopen_task before re-verifying.",
+                        {"task_id": task_id, "status": row["status"]},
+                    )
+                # Enforce hourly rate limit consistently with dispatch_agent
+                hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+                recent_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM dispatch_jobs WHERE workspace_id = ? AND created_at >= ?",
+                        (ws.workspace_id, hour_ago),
+                    ).fetchone()[0]
+                )
+                if recent_count >= cfg.worker.max_invocations_per_project_per_hour:
+                    raise SiftError(
+                        ErrorCode.RATE_LIMIT_ERROR,
+                        f"Project dispatch rate limit exceeded ({cfg.worker.max_invocations_per_project_per_hour}/hour).",
+                        {"recent_count": recent_count},
+                    )
+                if not force:
+                    contradictions = self._collect_task_contradictions(
+                        conn, ws, row, ignore_stale_check_failure=True
+                    )
+                    if contradictions:
+                        raise SiftError(
+                            ErrorCode.CONFLICT,
+                            f"Cannot verify/complete task '{task_id}' while {len(contradictions)} contradiction(s) remain unresolved.",
+                            {"task_id": task_id, "contradictions": contradictions},
+                        )
+                now = utc_now_iso()
+                jid = _new_id("job")
+                prompt_text = (resolution_summary or f"Verify task {task_id} at {head_sha}").strip()
+                task_epoch = int(row["proof_epoch"] or 1)
+                conn.execute(
+                    """
+                    INSERT INTO dispatch_jobs (
+                        id, workspace_id, workspace_path, requested_by, target_agent,
+                        job_type, status, task_id, root_request_id, delegation_depth,
+                        discussion_round, prompt, base_ref, base_sha,
+                        verify_command, verify_sha, verify_command_trusted,
+                        task_proof_epoch, machine_label, created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, 'worker',
+                        'workspace_verify', 'queued', ?, ?, 0,
+                        1, ?, 'HEAD', ?,
+                        ?, ?, 1,
+                        ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        jid,
+                        ws.workspace_id,
+                        str(ws.workspace_path),
+                        actor,
+                        task_id,
+                        task_id,
+                        prompt_text,
+                        head_sha,
+                        verify_cmd,
+                        head_sha,
+                        task_epoch,
+                        cfg.sync.machine_label,
+                        now,
+                        now,
+                    ),
+                )
+                # Do NOT set tasks.verified_sha until verification actually passes!
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET check_status = 'pending',
+                        check_command = ?,
+                        resolution_summary = CASE WHEN ? != '' THEN ? ELSE resolution_summary END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (verify_cmd, resolution_summary, resolution_summary, now, task_id),
+                )
+                self._record_task_event(
+                    conn,
+                    task_id,
+                    ws.workspace_id,
+                    actor,
+                    "verification_requested",
+                    {"job_id": jid, "verify_command": verify_cmd, "requested_sha": head_sha, "proof_epoch": task_epoch},
+                )
+                return jid
+
+            job_id = self._run_durable_write(_enqueue_verify)
+            clamped_wait = max(0.0, min(float(wait_seconds or 0.0), 120.0))
+            if clamped_wait > 0:
+                job = self.get_dispatch_job(ws, job_id, wait_seconds=clamped_wait)
+                if job.status in TERMINAL_JOB_STATUSES and job.verify_status != "passed":
+                    raise SiftError(
+                        ErrorCode.CONFLICT,
+                        (
+                            f"Verification {job.verify_status or job.status} "
+                            f"(exit_code={job.verify_exit_code}); task '{task_id}' was NOT marked completed."
+                        ),
+                        {
+                            "task_id": task_id,
+                            "job_id": job.id,
+                            "verify_status": job.verify_status,
+                            "verify_exit_code": job.verify_exit_code,
+                            "verify_output": (job.verify_output or "")[:2000],
+                            "error_message": job.error_message,
+                        },
+                    )
+            with self.db.read_connection() as conn:
+                trow = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                return self._row_to_task(trow)
+
         def _tx(conn: sqlite3.Connection) -> TaskRecord:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
@@ -1408,14 +2398,70 @@ class SiftService:
             ).fetchone()
             if row is None:
                 raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            if row["status"] in {"completed", "cancelled"}:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Task '{task_id}' is already '{row['status']}'. Call reopen_task first before completing again.",
+                    {"task_id": task_id, "status": row["status"]},
+                )
+            contradictions = self._collect_task_contradictions(conn, ws, row)
+            if contradictions and not force:
+                raise SiftError(
+                    ErrorCode.CONFLICT,
+                    f"Cannot complete task '{task_id}' while {len(contradictions)} contradiction(s) remain unresolved.",
+                    {"task_id": task_id, "contradictions": contradictions},
+                )
+
+            proof = self._collect_task_proof(conn, ws, row, actor)
+            # Only grant 'verified' on verify=False if trusted proof matches the current clean Git HEAD!
+            verified_matches_head = False
+            if proof["check_status"] == "passed" and proof["check_trusted"] and proof["verified_sha"]:
+                try:
+                    _, clean_head = detect_clean_git_head(ws.workspace_path)
+                    verified_matches_head = clean_head == proof["verified_sha"]
+                except SiftError:
+                    verified_matches_head = False
+
+            assurance_level = "verified" if verified_matches_head else "claimed"
             now = utc_now_iso()
             conn.execute(
                 """
                 UPDATE tasks
-                SET status = 'completed', resolution_summary = ?, blocked_reason = NULL, updated_at = ?
+                SET status = 'completed',
+                    resolution_summary = ?,
+                    blocked_reason = NULL,
+                    assurance_level = ?,
+                    verified_sha = ?,
+                    check_status = ?,
+                    check_command = ?,
+                    check_exit_code = ?,
+                    check_evidence_id = ?,
+                    check_tests_touched = ?,
+                    peer_verdict = ?,
+                    peer_reviewer = ?,
+                    peer_review_id = ?,
+                    completed_at = ?,
+                    completed_by = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (resolution_summary, now, task_id),
+                (
+                    resolution_summary,
+                    assurance_level,
+                    proof["verified_sha"] if verified_matches_head else None,
+                    proof["check_status"] if verified_matches_head else None,
+                    proof["check_command"] if verified_matches_head else None,
+                    proof["check_exit_code"] if verified_matches_head else None,
+                    proof["check_evidence_id"] if verified_matches_head else None,
+                    1 if (verified_matches_head and proof["check_tests_touched"]) else 0,
+                    proof["peer_verdict"],
+                    proof["peer_reviewer"],
+                    proof["peer_review_id"],
+                    now,
+                    actor,
+                    now,
+                    task_id,
+                ),
             )
             self._record_task_event(
                 conn,
@@ -1423,7 +2469,15 @@ class SiftService:
                 ws.workspace_id,
                 actor,
                 "completed",
-                {"resolution_summary": resolution_summary},
+                {
+                    "resolution_summary": resolution_summary,
+                    "assurance_level": assurance_level,
+                    "verified_sha": proof["verified_sha"] if verified_matches_head else None,
+                    "check_status": proof["check_status"] if verified_matches_head else None,
+                    "peer_verdict": proof["peer_verdict"],
+                    "forced": force,
+                    "overridden_contradictions": contradictions if force else [],
+                },
             )
             return self._row_to_task(
                 conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -1448,6 +2502,12 @@ class SiftService:
             ).fetchone()
             if row is None:
                 raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
+            if row["status"] in {"completed", "cancelled"}:
+                raise SiftError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Cannot block task '{task_id}' while status is '{row['status']}'; call reopen_task first.",
+                    {"task_id": task_id, "status": row["status"]},
+                )
             now = utc_now_iso()
             conn.execute(
                 "UPDATE tasks SET status = 'blocked', blocked_reason = ?, updated_at = ? WHERE id = ?",
@@ -1479,13 +2539,30 @@ class SiftService:
                 raise SiftError(ErrorCode.NOT_FOUND, f"Task '{task_id}' not found.")
             now = utc_now_iso()
             new_owner = None if clear_owner else row["owner"]
+            next_epoch = int(row["proof_epoch"] or 1) + 1
             conn.execute(
                 """
                 UPDATE tasks
-                SET status = 'reopened', owner = ?, blocked_reason = NULL, updated_at = ?
+                SET status = 'reopened',
+                    owner = ?,
+                    blocked_reason = NULL,
+                    proof_epoch = ?,
+                    assurance_level = 'none',
+                    verified_sha = NULL,
+                    check_status = NULL,
+                    check_command = NULL,
+                    check_exit_code = NULL,
+                    check_evidence_id = NULL,
+                    check_tests_touched = 0,
+                    peer_verdict = NULL,
+                    peer_reviewer = NULL,
+                    peer_review_id = NULL,
+                    completed_at = NULL,
+                    completed_by = NULL,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (new_owner, now, task_id),
+                (new_owner, next_epoch, now, task_id),
             )
             self._record_task_event(
                 conn,
@@ -1539,6 +2616,7 @@ class SiftService:
 
     @staticmethod
     def _row_to_task(row: sqlite3.Row) -> TaskRecord:
+        keys = set(row.keys())
         return TaskRecord(
             id=row["id"],
             workspace_id=row["workspace_id"],
@@ -1552,6 +2630,19 @@ class SiftService:
             acceptance_criteria=json.loads(row["acceptance_criteria_json"] or "[]"),
             blocked_reason=row["blocked_reason"],
             resolution_summary=row["resolution_summary"],
+            proof_epoch=int(row["proof_epoch"] or 1) if "proof_epoch" in keys else 1,
+            assurance_level=row["assurance_level"] if "assurance_level" in keys else "none",
+            verified_sha=row["verified_sha"] if "verified_sha" in keys else None,
+            check_status=row["check_status"] if "check_status" in keys else None,
+            check_command=row["check_command"] if "check_command" in keys else None,
+            check_exit_code=row["check_exit_code"] if "check_exit_code" in keys else None,
+            check_evidence_id=row["check_evidence_id"] if "check_evidence_id" in keys else None,
+            check_tests_touched=bool(row["check_tests_touched"]) if "check_tests_touched" in keys else False,
+            peer_verdict=row["peer_verdict"] if "peer_verdict" in keys else None,
+            peer_reviewer=row["peer_reviewer"] if "peer_reviewer" in keys else None,
+            peer_review_id=row["peer_review_id"] if "peer_review_id" in keys else None,
+            completed_at=row["completed_at"] if "completed_at" in keys else None,
+            completed_by=row["completed_by"] if "completed_by" in keys else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -1573,10 +2664,21 @@ class SiftService:
         references: list[dict[str, Any]] | None = None,
         auto_dispatch: bool = False,
         model_selections: dict[str, dict[str, str]] | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         clean_reviewers = sorted({r.strip() for r in reviewers if r and r.strip()})
         if not clean_reviewers:
             raise SiftError(ErrorCode.VALIDATION_ERROR, "At least one reviewer is required.")
+
+        # Extract typed task_id either from explicit parameter or from references[{kind: 'task', value: 'tsk_...'}]
+        resolved_task_id = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+        if resolved_task_id is None and references:
+            for ref in references:
+                if isinstance(ref, dict) and str(ref.get("kind", "")).strip().lower() == "task":
+                    val = str(ref.get("value", "")).strip()
+                    if val:
+                        resolved_task_id = val
+                        break
 
         def _tx(conn: sqlite3.Connection) -> ReviewRequestRecord:
             self.ensure_workspace(conn, ws)
@@ -1584,13 +2686,21 @@ class SiftService:
             rid = _new_id("rev")
             now = utc_now_iso()
             vis = "sealed" if independent else "visible"
+            rev_task_epoch: int | None = None
+            if resolved_task_id:
+                t_ep = conn.execute(
+                    "SELECT proof_epoch FROM tasks WHERE id = ? AND workspace_id = ?",
+                    (resolved_task_id, ws.workspace_id),
+                ).fetchone()
+                if t_ep is not None:
+                    rev_task_epoch = int(t_ep["proof_epoch"] or 1)
             conn.execute(
                 """
                 INSERT INTO review_requests (
                     id, workspace_id, thread_id, requested_by, title, problem_statement,
                     reviewers_json, independent, visibility_state, reveal_deadline,
-                    status, references_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                    status, task_id, task_proof_epoch, references_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)
                 """,
                 (
                     rid,
@@ -1603,6 +2713,8 @@ class SiftService:
                     1 if independent else 0,
                     vis,
                     reveal_deadline,
+                    resolved_task_id,
+                    rev_task_epoch,
                     json.dumps(references or []),
                     now,
                     now,
@@ -2145,6 +3257,20 @@ class SiftService:
             ).fetchone()
             if row is None:
                 raise SiftError(ErrorCode.NOT_FOUND, f"Objection '{objection_id}' not found.")
+            is_admin = self.reload_config().is_human_admin(actor)
+            if not is_admin and actor != row["raised_by"]:
+                raise SiftError(
+                    ErrorCode.AUTHORIZATION_ERROR,
+                    (
+                        f"Only the objector ('{row['raised_by']}') or the human administrator can resolve "
+                        f"objection '{objection_id}'. Use respond_to_objection to submit counter-evidence."
+                    ),
+                    {
+                        "objection_id": objection_id,
+                        "raised_by": row["raised_by"],
+                        "actor": actor,
+                    },
+                )
             now = utc_now_iso()
             conn.execute(
                 """
@@ -3492,6 +4618,7 @@ class SiftService:
         review_request_id: str | None = None,
         task_id: str | None = None,
         deduplicate: bool = True,
+        verified_by_worker: bool = False,
     ) -> dict[str, Any]:
         norm_kind = (kind or "").strip().lower()
         if norm_kind not in VALID_EVIDENCE_KINDS:
@@ -3528,10 +4655,21 @@ class SiftService:
                     """
                     SELECT * FROM evidence_snippets
                     WHERE workspace_id = ? AND sha256 = ?
+                      AND verified_by_worker = ?
+                      AND COALESCE(task_id, '') = COALESCE(?, '')
+                      AND COALESCE(thread_id, '') = COALESCE(?, '')
+                      AND COALESCE(review_request_id, '') = COALESCE(?, '')
                     ORDER BY created_at ASC
                     LIMIT 1
                     """,
-                    (ws.workspace_id, digest_hex),
+                    (
+                        ws.workspace_id,
+                        digest_hex,
+                        1 if verified_by_worker else 0,
+                        task_id,
+                        thread_id,
+                        review_request_id,
+                    ),
                 ).fetchone()
                 if existing is not None:
                     return {
@@ -3547,12 +4685,12 @@ class SiftService:
                     id, workspace_id, author, kind, title, content, sha256,
                     byte_size, line_count, command, exit_code, file_refs_json,
                     tags_json, source_os, machine_label, thread_id,
-                    review_request_id, task_id, created_at
+                    review_request_id, task_id, verified_by_worker, created_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?
+                    ?, ?, ?, ?
                 )
                 """,
                 (
@@ -3574,6 +4712,7 @@ class SiftService:
                     thread_id,
                     review_request_id,
                     task_id,
+                    1 if verified_by_worker else 0,
                     now,
                 ),
             )
@@ -3710,6 +4849,7 @@ class SiftService:
             thread_id=row["thread_id"],
             review_request_id=row["review_request_id"],
             task_id=row["task_id"],
+            verified_by_worker=bool(row["verified_by_worker"]) if "verified_by_worker" in row.keys() else False,
             created_at=row["created_at"],
         )
 
@@ -4014,22 +5154,110 @@ class SiftService:
                 [*msg_params, max_messages],
             ).fetchall()
 
+            unack_total = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM messages m
+                    JOIN message_recipients mr ON mr.message_id = m.id
+                    WHERE {' AND '.join(msg_clauses)}
+                    """,
+                    msg_params,
+                ).fetchone()[0]
+            )
+
             my_task_rows = conn.execute(
                 """
-                SELECT id, title, status, priority, owner, updated_at
-                FROM tasks
+                SELECT id, title, status, priority, owner, temporal_bucket,
+                       has_contradiction, check_status, peer_verdict, updated_at
+                FROM v_task_temporal
                 WHERE workspace_id = ? AND owner = ? AND status NOT IN ('completed', 'cancelled')
-                ORDER BY updated_at DESC
+                ORDER BY CASE temporal_bucket WHEN 'needs' THEN 0 WHEN 'live' THEN 1 ELSE 2 END, updated_at DESC
                 LIMIT ?
                 """,
                 (ws.workspace_id, agent_id, max_tasks),
             ).fetchall()
+            my_tasks_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE workspace_id = ? AND owner = ? AND status NOT IN ('completed', 'cancelled')",
+                    (ws.workspace_id, agent_id),
+                ).fetchone()[0]
+            )
+
+            other_task_rows = conn.execute(
+                """
+                SELECT id, title, status, priority, owner, temporal_bucket,
+                       has_contradiction, check_status, peer_verdict, updated_at
+                FROM v_task_temporal
+                WHERE workspace_id = ? AND owner IS NOT NULL AND owner != '' AND owner != ?
+                  AND status NOT IN ('completed', 'cancelled')
+                ORDER BY CASE temporal_bucket WHEN 'needs' THEN 0 WHEN 'live' THEN 1 ELSE 2 END, updated_at DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, agent_id, max_tasks),
+            ).fetchall()
+            other_tasks_total = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM tasks
+                    WHERE workspace_id = ? AND owner IS NOT NULL AND owner != '' AND owner != ?
+                      AND status NOT IN ('completed', 'cancelled')
+                    """,
+                    (ws.workspace_id, agent_id),
+                ).fetchone()[0]
+            )
 
             open_task_rows = conn.execute(
                 """
-                SELECT id, title, status, priority, owner, updated_at
-                FROM tasks
-                WHERE workspace_id = ? AND (owner IS NULL OR owner = '') AND status = 'open'
+                SELECT id, title, status, priority, owner, temporal_bucket, updated_at
+                FROM v_task_temporal
+                WHERE workspace_id = ? AND (owner IS NULL OR owner = '') AND status IN ('open', 'reopened')
+                ORDER BY CASE status WHEN 'reopened' THEN 0 ELSE 1 END, updated_at DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, max_tasks),
+            ).fetchall()
+            open_tasks_total = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM tasks
+                    WHERE workspace_id = ? AND (owner IS NULL OR owner = '') AND status IN ('open', 'reopened')
+                    """,
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
+
+            recent_done_rows = conn.execute(
+                """
+                SELECT id, title, status, owner, assurance_level, verified_sha,
+                       check_status, check_command, check_exit_code, check_tests_touched,
+                       peer_verdict, peer_reviewer, has_contradiction, resolution_summary,
+                       completed_at, completed_by, updated_at
+                FROM v_task_temporal
+                WHERE workspace_id = ? AND status = 'completed'
+                ORDER BY COALESCE(completed_at, updated_at) DESC
+                LIMIT ?
+                """,
+                (ws.workspace_id, max_tasks),
+            ).fetchall()
+            completed_tasks_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE workspace_id = ? AND status = 'completed'",
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
+            contradicted_completed_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM v_task_temporal WHERE workspace_id = ? AND status = 'completed' AND has_contradiction = 1",
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
+
+            stale_task_rows = conn.execute(
+                """
+                SELECT id, title, status, priority, owner, hours_behind_workspace, updated_at
+                FROM v_task_temporal
+                WHERE workspace_id = ? AND temporal_bucket = 'stale'
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
@@ -4046,11 +5274,18 @@ class SiftService:
                 """,
                 (ws.workspace_id, max_decisions),
             ).fetchall()
+            dec_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE workspace_id = ? AND status = 'approved'",
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
 
             job_rows = conn.execute(
                 """
                 SELECT id, requested_by, target_agent, job_type, status, model, effort,
                        worktree_branch, worktree_status, verify_status, verify_exit_code,
+                       tests_touched, verify_sha, error_code,
                        peer_review_job_id, reviewed_edit_job_id, updated_at
                 FROM dispatch_jobs
                 WHERE workspace_id = ?
@@ -4063,6 +5298,12 @@ class SiftService:
                 """,
                 (ws.workspace_id, max_jobs),
             ).fetchall()
+            ready_edit_total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM dispatch_jobs WHERE workspace_id = ? AND worktree_status = 'ready_for_review'",
+                    (ws.workspace_id,),
+                ).fetchone()[0]
+            )
 
             open_objections = int(
                 conn.execute(
@@ -4076,6 +5317,19 @@ class SiftService:
                     (ws.workspace_id,),
                 ).fetchone()[0]
             )
+
+            wa_row = conn.execute(
+                "SELECT last_substantive_at, stale_after_hours, verify_command FROM v_workspace_activity WHERE workspace_id = ?",
+                (ws.workspace_id,),
+            ).fetchone()
+            task_bucket_rows = conn.execute(
+                "SELECT temporal_bucket, COUNT(*) AS c FROM v_task_temporal WHERE workspace_id = ? GROUP BY temporal_bucket",
+                (ws.workspace_id,),
+            ).fetchall()
+            thread_bucket_rows = conn.execute(
+                "SELECT temporal_bucket, COUNT(*) AS c FROM v_thread_temporal WHERE workspace_id = ? GROUP BY temporal_bucket",
+                (ws.workspace_id,),
+            ).fetchall()
 
         reviews = self.list_reviews(ws, actor=agent_id, status="open", limit=25)["reviews"]
         pending_reviews = [
@@ -4106,10 +5360,53 @@ class SiftService:
             for r in msg_rows
         ]
         my_tasks = [dict(r) for r in my_task_rows]
+        other_agents_tasks = [dict(r) for r in other_task_rows]
         open_tasks = [dict(r) for r in open_task_rows]
+        stale_tasks = [
+            {
+                **dict(r),
+                "hours_behind_workspace": round(float(r["hours_behind_workspace"] or 0.0), 1),
+            }
+            for r in stale_task_rows
+        ]
+
+        # Check HEAD ancestry for recently completed tasks with a verified_sha (cached per unique SHA)
+        _, current_head_sha = detect_git_head_info(ws.workspace_path)
+        ancestry_cache: dict[str, bool | None] = {}
+        recently_completed_tasks: list[dict[str, Any]] = []
+        for r in recent_done_rows:
+            item = dict(r)
+            item["check_tests_touched"] = bool(item.get("check_tests_touched"))
+            vsha = item.get("verified_sha")
+            if vsha:
+                if vsha not in ancestry_cache:
+                    ancestry_cache[vsha] = is_commit_ancestor(ws.workspace_path, vsha)
+                item["in_current_head"] = ancestry_cache[vsha]
+            else:
+                item["in_current_head"] = None
+            recently_completed_tasks.append(item)
+
         approved_decisions = [dict(r) for r in dec_rows]
         notable_jobs = [dict(r) for r in job_rows]
-        ready_edit_jobs = sum(1 for j in notable_jobs if j.get("worktree_status") == "ready_for_review")
+
+        task_buckets = {"live": 0, "needs": 0, "done": 0, "stale": 0}
+        for br in task_bucket_rows:
+            if br["temporal_bucket"] in task_buckets:
+                task_buckets[br["temporal_bucket"]] = int(br["c"])
+        thread_buckets = {"live": 0, "needs": 0, "done": 0, "stale": 0}
+        for br in thread_bucket_rows:
+            if br["temporal_bucket"] in thread_buckets:
+                thread_buckets[br["temporal_bucket"]] = int(br["c"])
+
+        effective_verify_cmd = self.resolve_workspace_verify_command(ws)
+        workspace_pulse = {
+            "last_substantive_at": wa_row["last_substantive_at"] if wa_row is not None else None,
+            "stale_after_hours": int(wa_row["stale_after_hours"]) if wa_row is not None else 72,
+            "verify_command": effective_verify_cmd,
+            "current_head_sha": current_head_sha,
+            "tasks": task_buckets,
+            "threads": thread_buckets,
+        }
 
         return {
             "agent_id": agent_id,
@@ -4126,10 +5423,14 @@ class SiftService:
                 "updated_by": ctx.updated_by,
                 "updated_at": ctx.updated_at,
             },
+            "workspace_pulse": workspace_pulse,
             "latest_handoff": latest_handoff,
             "unacknowledged_messages": unack_messages,
             "my_tasks": my_tasks,
+            "other_agents_tasks": other_agents_tasks,
             "open_unclaimed_tasks": open_tasks,
+            "recently_completed_tasks": recently_completed_tasks,
+            "stale_tasks": stale_tasks,
             "approved_decisions": approved_decisions,
             "pending_reviews": pending_reviews,
             "active_file_leases": [
@@ -4153,15 +5454,20 @@ class SiftService:
             "worker": self.worker_status_summary(),
             "peer_consultation": self.build_peer_consultation_info(agent_id),
             "counts": {
-                "unacknowledged_messages": len(unack_messages),
-                "my_tasks": len(my_tasks),
-                "open_unclaimed_tasks": len(open_tasks),
-                "approved_decisions": len(approved_decisions),
+                "unacknowledged_messages": unack_total,
+                "my_tasks": my_tasks_total,
+                "other_agents_tasks": other_tasks_total,
+                "open_unclaimed_tasks": open_tasks_total,
+                "recently_completed_tasks": completed_tasks_total,
+                "contradicted_completed_tasks": contradicted_completed_total,
+                "stale_tasks": task_buckets["stale"],
+                "stale_threads": thread_buckets["stale"],
+                "approved_decisions": dec_total,
                 "pending_reviews": len(pending_reviews),
                 "open_objections": open_objections,
                 "open_escalations": open_escalations,
                 "active_file_leases": len(leases),
-                "ready_edit_jobs": ready_edit_jobs,
+                "ready_edit_jobs": ready_edit_total,
                 "has_open_handoff": latest_handoff is not None,
             },
         }
@@ -4464,6 +5770,26 @@ class SiftService:
             prompt_file = self.paths.dispatch_prompts_dir / f"{jid}.txt"
             atomic_write_text(prompt_file, prompt)
 
+            # A verify_command on workspace_edit is trusted ONLY if it matches the human-configured workspace verify command or was requested by human_admin
+            trusted_verify = 0
+            if norm_verify_cmd:
+                configured_cmd = self.resolve_workspace_verify_command(ws)
+                if cfg.is_human_admin(actor) or (configured_cmd and norm_verify_cmd == configured_cmd):
+                    trusted_verify = 1
+
+            job_task_epoch: int | None = None
+            if reviewed_edit_job_id:
+                ej_ep = conn.execute(
+                    "SELECT task_proof_epoch FROM dispatch_jobs WHERE id = ?",
+                    (reviewed_edit_job_id,),
+                ).fetchone()
+                if ej_ep is not None and ej_ep["task_proof_epoch"] is not None:
+                    job_task_epoch = int(ej_ep["task_proof_epoch"])
+            if job_task_epoch is None and task_id:
+                t_ep_row = conn.execute("SELECT proof_epoch FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if t_ep_row is not None:
+                    job_task_epoch = int(t_ep_row["proof_epoch"] or 1)
+
             conn.execute(
                 """
                 INSERT INTO dispatch_jobs (
@@ -4472,7 +5798,8 @@ class SiftService:
                     root_request_id, parent_job_id, delegation_depth, discussion_round,
                     model, effort, selection_rationale, prompt, prompt_path,
                     base_ref, base_sha, target_files_json, acceptance_criteria_json,
-                    verify_command, review_by, review_model, review_effort, reviewed_edit_job_id,
+                    verify_command, verify_command_trusted, task_proof_epoch, machine_label,
+                    review_by, review_model, review_effort, reviewed_edit_job_id,
                     created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?,
@@ -4480,7 +5807,8 @@ class SiftService:
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
                     ?, ?
                 )
                 """,
@@ -4508,6 +5836,9 @@ class SiftService:
                     json.dumps(norm_target_files),
                     json.dumps(acceptance_criteria or []),
                     norm_verify_cmd,
+                    trusted_verify,
+                    job_task_epoch,
+                    cfg.sync.machine_label,
                     norm_review_by,
                     resolved_review_model,
                     resolved_review_effort,
@@ -4947,11 +6278,33 @@ class SiftService:
             allow_internal_peer_review=True,
         )
 
+    def _redact_sealed_job_for_viewer(
+        self,
+        conn: sqlite3.Connection,
+        job: DispatchJobRecord,
+        viewer: str | None,
+    ) -> DispatchJobRecord:
+        """Redact result_summary when a non-admin viewer reads a dispatch job belonging to a sealed blind review."""
+        if viewer is None or not job.review_request_id:
+            return job
+        if self.reload_config().is_human_admin(viewer) or viewer == job.target_agent:
+            return job
+        rrow = conn.execute(
+            "SELECT visibility_state FROM review_requests WHERE id = ?",
+            (job.review_request_id,),
+        ).fetchone()
+        if rrow is not None and rrow["visibility_state"] == "sealed":
+            return job.model_copy(
+                update={"result_summary": "[sealed blind-review submission — hidden until reveal]"}
+            )
+        return job
+
     def get_dispatch_job(
         self,
         ws: ResolvedWorkspace | None,
         job_id: str,
         wait_seconds: float | None = None,
+        viewer: str | None = None,
     ) -> DispatchJobRecord:
         bounded = max(0.0, min(float(wait_seconds or 0.0), 120.0))
         deadline = time.monotonic() + bounded
@@ -4967,9 +6320,9 @@ class SiftService:
                     row = conn.execute(
                         "SELECT * FROM dispatch_jobs WHERE id = ?", (job_id,)
                     ).fetchone()
-            if row is None:
-                raise SiftError(ErrorCode.NOT_FOUND, f"Dispatch job '{job_id}' not found.")
-            job = self._row_to_job(row)
+                if row is None:
+                    raise SiftError(ErrorCode.NOT_FOUND, f"Dispatch job '{job_id}' not found.")
+                job = self._redact_sealed_job_for_viewer(conn, self._row_to_job(row), viewer)
             if job.status in TERMINAL_JOB_STATUSES or bounded <= 0 or time.monotonic() >= deadline:
                 return job
             time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
@@ -5014,6 +6367,7 @@ class SiftService:
         job_type: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        viewer: str | None = None,
     ) -> dict[str, Any]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -5035,8 +6389,9 @@ class SiftService:
                 f"SELECT * FROM dispatch_jobs {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
+            jobs = [self._redact_sealed_job_for_viewer(conn, self._row_to_job(r), viewer) for r in rows]
         return {
-            "jobs": [self._row_to_job(r) for r in rows],
+            "jobs": jobs,
             "limit": limit,
             "offset": offset,
         }
@@ -5057,6 +6412,27 @@ class SiftService:
                 """,
                 (now, now, job_id),
             )
+            if row["job_type"] == "workspace_verify" and row["task_id"]:
+                job_ep = row["task_proof_epoch"]
+                other_active = conn.execute(
+                    """
+                    SELECT 1 FROM dispatch_jobs
+                    WHERE task_id = ? AND job_type = 'workspace_verify'
+                      AND id != ? AND status IN ('queued', 'running')
+                    LIMIT 1
+                    """,
+                    (row["task_id"], job_id),
+                ).fetchone()
+                if other_active is None:
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET check_status = 'cancelled', updated_at = ?
+                        WHERE id = ? AND check_status = 'pending'
+                          AND (? IS NULL OR proof_epoch = ?)
+                        """,
+                        (now, row["task_id"], job_ep, job_ep),
+                    )
             updated = conn.execute("SELECT * FROM dispatch_jobs WHERE id = ?", (job_id,)).fetchone()
             return self._row_to_job(updated)
 
@@ -5075,28 +6451,218 @@ class SiftService:
                 ErrorCode.VALIDATION_ERROR,
                 f"Job '{job_id}' is not a workspace_edit job.",
             )
+        if job.worktree_status != "ready_for_review":
+            raise SiftError(
+                ErrorCode.CONFLICT,
+                f"Job '{job_id}' is not ready_for_review (current worktree_status='{job.worktree_status}').",
+                {"job_id": job_id, "worktree_status": job.worktree_status},
+            )
         if not job.worktree_branch or not job.worktree_commit_sha:
             raise SiftError(
                 ErrorCode.WORKTREE_ERROR,
                 f"Job '{job_id}' has no committed worktree branch to merge.",
             )
         repo_root, _ = validate_git_workspace(Path(job.workspace_path), "HEAD")
+        # Defer worktree/branch deletion until AFTER the database commit succeeds (crash-safe!)
         res = merge_job_branch(
             repo_root=repo_root,
             branch_name=job.worktree_branch,
             worktree_path=Path(job.worktree_path) if job.worktree_path else None,
             ff_only=ff_only,
             no_ff=no_ff,
-            keep_worktree=keep_worktree,
+            keep_worktree=True,
+            expected_commit_sha=job.worktree_commit_sha,
         )
         new_wt_status = "merged" if not keep_worktree else "merged_kept"
-        self._run_durable_write(
-            lambda conn: conn.execute(
-                "UPDATE dispatch_jobs SET worktree_status = ?, updated_at = ? WHERE id = ?",
-                (new_wt_status, utc_now_iso(), job_id),
-            )
+        merged_head_sha = str(res.get("head_sha") or job.worktree_commit_sha)
+        is_ff = bool(res.get("fast_forward"))
+        # Only a fast-forward merge of the exact verified commit with a TRUSTED verify command earns 'verified'!
+        can_credit_verified = bool(
+            is_ff
+            and job.verify_status == "passed"
+            and job.verify_command_trusted
+            and job.verify_sha == job.worktree_commit_sha
+            and merged_head_sha == job.verify_sha
         )
-        return {"job_id": job_id, "worktree_status": new_wt_status, **res}
+        admin_id = self.reload_config().human_admin_id
+        task_ws = ResolvedWorkspace(
+            workspace_id=job.workspace_id,
+            workspace_path=Path(job.workspace_path),
+            project_name=Path(job.workspace_path).name or job.workspace_id,
+        )
+
+        def _post_merge(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE dispatch_jobs SET worktree_status = ?, updated_at = ? WHERE id = ?",
+                (new_wt_status, now, job_id),
+            )
+            info: dict[str, Any] = {
+                "task_id": job.task_id,
+                "task_auto_completed": False,
+                "task_assurance_level": None,
+                "task_contradictions": [],
+            }
+            if not job.task_id:
+                return info
+
+            trow = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND workspace_id = ?",
+                (job.task_id, job.workspace_id),
+            ).fetchone()
+            if trow is None:
+                return info
+
+            # Guard against stale-epoch or terminal-task merges: record audit event ONLY, never overwrite proof or auto-complete!
+            task_epoch = int(trow["proof_epoch"] or 1)
+            epoch_matches = job.task_proof_epoch is None or int(job.task_proof_epoch) == task_epoch
+            tests_touched = bool(job.tests_touched) or detect_tests_touched(job.changed_files)
+            if not epoch_matches or trow["status"] in {"completed", "cancelled"}:
+                self._record_task_event(
+                    conn,
+                    job.task_id,
+                    job.workspace_id,
+                    admin_id,
+                    "edit_merged",
+                    {
+                        "job_id": job_id,
+                        "branch": job.worktree_branch,
+                        "head_sha": merged_head_sha,
+                        "fast_forward": is_ff,
+                        "verify_status": job.verify_status,
+                        "verify_command_trusted": job.verify_command_trusted,
+                        "tests_touched": tests_touched,
+                        "epoch_matched": epoch_matches,
+                        "task_status": trow["status"],
+                        "proof_applied": False,
+                    },
+                )
+                return info
+
+            # Apply strict independence exclusion list before crediting peer approval
+            excluded_reviewers: set[str] = {job.target_agent}
+            if trow["owner"]:
+                excluded_reviewers.add(str(trow["owner"]))
+            if trow["created_by"]:
+                excluded_reviewers.add(str(trow["created_by"]))
+
+            peer_verdict: str | None = None
+            peer_reviewer: str | None = None
+            peer_review_id: str | None = None
+            if job.peer_review_job_id:
+                pr = conn.execute(
+                    "SELECT id, target_agent, status, result_summary FROM dispatch_jobs WHERE id = ?",
+                    (job.peer_review_job_id,),
+                ).fetchone()
+                if pr is not None and pr["status"] == "completed":
+                    parsed = self.parse_peer_review_verdict(pr["result_summary"])
+                    if parsed:
+                        if parsed in CHANGE_VERDICTS or pr["target_agent"] not in excluded_reviewers:
+                            peer_verdict = parsed
+                            peer_reviewer = pr["target_agent"]
+                            peer_review_id = pr["id"]
+
+            # Overwrite check, evidence, & peer fields cleanly (NEVER leave stale check_evidence_id or COALESCE old proof!)
+            conn.execute(
+                """
+                UPDATE tasks
+                SET verified_sha = ?,
+                    check_status = ?,
+                    check_command = ?,
+                    check_exit_code = ?,
+                    check_evidence_id = NULL,
+                    check_tests_touched = ?,
+                    peer_verdict = ?,
+                    peer_reviewer = ?,
+                    peer_review_id = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    merged_head_sha if can_credit_verified else None,
+                    job.verify_status if is_ff else None,
+                    job.verify_command if is_ff else None,
+                    job.verify_exit_code if is_ff else None,
+                    1 if tests_touched else 0,
+                    peer_verdict,
+                    peer_reviewer,
+                    peer_review_id,
+                    now,
+                    job.task_id,
+                ),
+            )
+            self._record_task_event(
+                conn,
+                job.task_id,
+                job.workspace_id,
+                admin_id,
+                "edit_merged",
+                {
+                    "job_id": job_id,
+                    "branch": job.worktree_branch,
+                    "head_sha": merged_head_sha,
+                    "fast_forward": is_ff,
+                    "verify_status": job.verify_status,
+                    "verify_command_trusted": job.verify_command_trusted,
+                    "tests_touched": tests_touched,
+                    "peer_verdict": peer_verdict,
+                },
+            )
+            refreshed = conn.execute("SELECT * FROM tasks WHERE id = ?", (job.task_id,)).fetchone()
+            contradictions = self._collect_task_contradictions(conn, task_ws, refreshed)
+            info["task_contradictions"] = contradictions
+            if not contradictions and refreshed["status"] not in {"completed", "cancelled", "blocked"}:
+                assurance = "verified" if can_credit_verified else "claimed"
+                summary_text = (
+                    refreshed["resolution_summary"]
+                    or f"Merged worktree branch {job.worktree_branch} ({merged_head_sha[:12]})."
+                )
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'completed',
+                        resolution_summary = ?,
+                        blocked_reason = NULL,
+                        assurance_level = ?,
+                        completed_at = ?,
+                        completed_by = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (summary_text, assurance, now, admin_id, now, job.task_id),
+                )
+                self._record_task_event(
+                    conn,
+                    job.task_id,
+                    job.workspace_id,
+                    admin_id,
+                    "completed",
+                    {
+                        "source": "merge_edit_job",
+                        "job_id": job_id,
+                        "assurance_level": assurance,
+                        "verified_sha": merged_head_sha if can_credit_verified else None,
+                        "fast_forward": is_ff,
+                        "verify_status": job.verify_status,
+                        "verify_command_trusted": job.verify_command_trusted,
+                        "peer_verdict": peer_verdict,
+                    },
+                )
+                info["task_auto_completed"] = True
+                info["task_assurance_level"] = assurance
+            return info
+
+        merge_task_info = self._run_durable_write(_post_merge)
+        # Perform worktree & branch cleanup ONLY AFTER the DB commit succeeded!
+        if not keep_worktree:
+            remove_job_worktree(
+                repo_root=repo_root,
+                worktree_path=Path(job.worktree_path) if job.worktree_path else None,
+                branch_name=job.worktree_branch,
+                delete_branch=True,
+            )
+            res["worktree_cleaned"] = True
+        return {"job_id": job_id, "worktree_status": new_wt_status, **res, **merge_task_info}
 
     def discard_edit_job(self, job_id: str) -> dict[str, Any]:
         job = self.get_dispatch_job(None, job_id)
@@ -5112,12 +6678,25 @@ class SiftService:
             branch_name=job.worktree_branch,
             delete_branch=True,
         )
-        self._run_durable_write(
-            lambda conn: conn.execute(
+
+        def _discard_tx(conn: sqlite3.Connection) -> None:
+            now = utc_now_iso()
+            conn.execute(
                 "UPDATE dispatch_jobs SET worktree_status = 'discarded', updated_at = ? WHERE id = ?",
-                (utc_now_iso(), job_id),
+                (now, job_id),
             )
-        )
+            # Clear stale peer verdict on linked task if it came from this discarded edit's peer review
+            if job.task_id and job.peer_review_job_id:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET peer_verdict = NULL, peer_reviewer = NULL, peer_review_id = NULL, updated_at = ?
+                    WHERE id = ? AND peer_review_id = ?
+                    """,
+                    (now, job.task_id, job.peer_review_job_id),
+                )
+
+        self._run_durable_write(_discard_tx)
         return {
             "job_id": job_id,
             "discarded": True,
@@ -5172,6 +6751,11 @@ class SiftService:
             review_effort=row["review_effort"] if "review_effort" in row.keys() else None,
             peer_review_job_id=row["peer_review_job_id"] if "peer_review_job_id" in row.keys() else None,
             reviewed_edit_job_id=row["reviewed_edit_job_id"] if "reviewed_edit_job_id" in row.keys() else None,
+            tests_touched=bool(row["tests_touched"]) if "tests_touched" in row.keys() else False,
+            verify_sha=row["verify_sha"] if "verify_sha" in row.keys() else None,
+            verify_command_trusted=bool(row["verify_command_trusted"]) if "verify_command_trusted" in row.keys() else False,
+            task_proof_epoch=row["task_proof_epoch"] if "task_proof_epoch" in row.keys() else None,
+            machine_label=row["machine_label"] if "machine_label" in row.keys() else None,
             created_at=row["created_at"],
             started_at=row["started_at"],
             finished_at=row["finished_at"],

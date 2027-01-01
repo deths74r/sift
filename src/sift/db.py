@@ -32,6 +32,7 @@ MIGRATION_FILES: tuple[tuple[int, str], ...] = (
     (4, "004_worktree_edit_jobs.sql"),
     (5, "005_handoffs_and_edit_verification.sql"),
     (6, "006_evidence_snippets.sql"),
+    (7, "007_verification_and_temporal_views.sql"),
 )
 
 

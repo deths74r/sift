@@ -1,11 +1,61 @@
 //! Workspace-confined Markdown link resolution and Obsidian-grade CommonMark/GFM parser.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+/// Discover linked Git worktrees for `workspace_root` (cached for 15s, silent on Windows).
+fn discover_linked_worktrees(workspace_root: &Path) -> Vec<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<PathBuf>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, roots)) = guard.get(&key) {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return roots.clone();
+            }
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if workspace_root.is_dir() {
+        let mut cmd = Command::new("git");
+        cmd.args(["worktree", "list", "--porcelain"])
+            .current_dir(workspace_root);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(raw) = line.strip_prefix("worktree ") {
+                        let p = PathBuf::from(raw.trim());
+                        if p.is_dir() {
+                            let canon = fs::canonicalize(&p).unwrap_or(p);
+                            if canon != key && !roots.contains(&canon) {
+                                roots.push(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (Instant::now(), roots.clone()));
+    }
+    roots
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocLink {
@@ -40,12 +90,79 @@ impl DocLink {
                     return rel.to_string_lossy().replace('\\', "/");
                 }
             }
+            for wt in discover_linked_worktrees(&self.workspace_root) {
+                if let Ok(rel) = p.strip_prefix(&wt) {
+                    let wt_name = wt
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("worktree");
+                    return format!("[{}] {}", wt_name, rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
         }
         self.raw_ref.replace('\\', "/")
     }
 }
 
-/// Sanitize a candidate relative path or Obsidian wikilink and resolve it strictly inside `workspace_root`.
+fn resolve_md_in_single_root(root: &Path, rel_str: &str, candidate_path: &Path) -> Option<PathBuf> {
+    let canon_root = fs::canonicalize(root).ok()?;
+
+    // 1. Direct path check (with or without .md extension)
+    let mut direct_candidates = Vec::new();
+    if candidate_path.is_absolute() {
+        direct_candidates.push(candidate_path.to_path_buf());
+    } else if !has_parent_escape(candidate_path) {
+        direct_candidates.push(root.join(candidate_path));
+        if !rel_str.to_ascii_lowercase().ends_with(".md") {
+            direct_candidates.push(root.join(format!("{}.md", rel_str)));
+        }
+    }
+
+    for cand in direct_candidates {
+        if cand.is_file() {
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if canon.starts_with(&canon_root) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+
+    // 2. Obsidian wikilink / bare filename search inside root (preferring planning/ and docs/)
+    let target_stem = Path::new(rel_str)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_str);
+    let target_lower = if target_stem.to_ascii_lowercase().ends_with(".md") {
+        target_stem.to_ascii_lowercase()
+    } else {
+        format!("{}.md", target_stem.to_ascii_lowercase())
+    };
+
+    let search_roots = [
+        root.join("planning"),
+        root.join("docs"),
+        root.to_path_buf(),
+    ];
+
+    for sr in &search_roots {
+        if !sr.is_dir() {
+            continue;
+        }
+        if let Some(found) = find_md_by_name(sr, &target_lower, 0, 5) {
+            if let Ok(canon) = fs::canonicalize(&found) {
+                if canon.starts_with(&canon_root) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Sanitize a candidate relative path or Obsidian wikilink and resolve it strictly inside
+/// `workspace_root` or any of its registered linked Git worktrees.
 pub fn resolve_md_path(workspace_root: &Path, raw_ref: &str) -> Option<PathBuf> {
     let trimmed = raw_ref
         .trim()
@@ -63,56 +180,16 @@ pub fn resolve_md_path(workspace_root: &Path, raw_ref: &str) -> Option<PathBuf> 
     let norm = without_line.replace('\\', "/");
     let rel_str = norm.trim_start_matches("./");
     let candidate_path = Path::new(rel_str);
-    let canon_ws = fs::canonicalize(workspace_root).ok()?;
 
-    // 1. Direct path check (with or without .md extension)
-    let mut direct_candidates = Vec::new();
-    if candidate_path.is_absolute() {
-        direct_candidates.push(candidate_path.to_path_buf());
-    } else if !has_parent_escape(candidate_path) {
-        direct_candidates.push(workspace_root.join(candidate_path));
-        if !rel_str.to_ascii_lowercase().ends_with(".md") {
-            direct_candidates.push(workspace_root.join(format!("{}.md", rel_str)));
-        }
+    // Primary check: active workspace checkout
+    if let Some(found) = resolve_md_in_single_root(workspace_root, rel_str, candidate_path) {
+        return Some(found);
     }
 
-    for cand in direct_candidates {
-        if cand.is_file() {
-            if let Ok(canon) = fs::canonicalize(&cand) {
-                if canon.starts_with(&canon_ws) {
-                    return Some(canon);
-                }
-            }
-        }
-    }
-
-    // 2. Obsidian wikilink / bare filename search inside workspace (preferring planning/ and docs/)
-    let target_stem = Path::new(rel_str)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_str);
-    let target_lower = if target_stem.to_ascii_lowercase().ends_with(".md") {
-        target_stem.to_ascii_lowercase()
-    } else {
-        format!("{}.md", target_stem.to_ascii_lowercase())
-    };
-
-    let search_roots = [
-        workspace_root.join("planning"),
-        workspace_root.join("docs"),
-        workspace_root.to_path_buf(),
-    ];
-
-    for root in &search_roots {
-        if !root.is_dir() {
-            continue;
-        }
-        if let Some(found) = find_md_by_name(root, &target_lower, 0, 5) {
-            if let Ok(canon) = fs::canonicalize(&found) {
-                if canon.starts_with(&canon_ws) {
-                    return Some(canon);
-                }
-            }
+    // Secondary check: linked Git worktrees belonging to the same repository
+    for wt in discover_linked_worktrees(workspace_root) {
+        if let Some(found) = resolve_md_in_single_root(&wt, rel_str, candidate_path) {
+            return Some(found);
         }
     }
 
@@ -515,10 +592,18 @@ pub struct LoadedMarkdownDoc {
 const MAX_DOC_BYTES: usize = 512 * 1024;
 
 pub fn load_markdown_doc(link: &DocLink) -> LoadedMarkdownDoc {
-    let rel = link.display_relative();
-    let title = link.display_short();
+    let resolved = link
+        .resolved_path
+        .clone()
+        .or_else(|| resolve_md_path(&link.workspace_root, &link.raw_ref));
+    let effective_link = DocLink {
+        resolved_path: resolved.clone(),
+        ..link.clone()
+    };
+    let rel = effective_link.display_relative();
+    let title = effective_link.display_short();
 
-    let Some(ref path) = link.resolved_path else {
+    let Some(ref path) = resolved else {
         return LoadedMarkdownDoc {
             title,
             relative_path: rel,
@@ -529,7 +614,7 @@ pub fn load_markdown_doc(link: &DocLink) -> LoadedMarkdownDoc {
             blocks: vec![],
             outgoing_links: vec![],
             error: Some(format!(
-                "Could not locate '{}' inside workspace '{}'.",
+                "Could not locate '{}' inside workspace '{}' or its linked Git worktrees.",
                 link.raw_ref,
                 link.workspace_root.display()
             )),
@@ -1121,5 +1206,55 @@ mod tests {
         }).expect("math paragraph");
         assert!(mp.runs.iter().any(|r| r.style.inline_math));
         assert!(mblocks.iter().any(|b| matches!(b, MdBlock::MathBlock { expr } if expr.contains(r"\frac{Y}{F}"))));
+    }
+
+    #[test]
+    fn resolves_planning_docs_inside_linked_git_worktrees() {
+        let base = std::env::temp_dir().join("sift_watch_wt_docs_test");
+        let _ = fs::remove_dir_all(&base);
+        let main_repo = base.join("repo-main");
+        let wt_repo = base.join("repo-wt-feature");
+        fs::create_dir_all(&main_repo).unwrap();
+
+        let git_ok = |args: &[&str], dir: &Path| {
+            Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        assert!(git_ok(&["init", "-b", "main"], &main_repo));
+        assert!(git_ok(&["config", "user.name", "Test"], &main_repo));
+        assert!(git_ok(&["config", "user.email", "test@local"], &main_repo));
+        assert!(git_ok(&["config", "commit.gpgsign", "false"], &main_repo));
+        fs::write(main_repo.join("README.md"), "# Main\n").unwrap();
+        assert!(git_ok(&["add", "README.md"], &main_repo));
+        assert!(git_ok(&["commit", "-m", "init"], &main_repo));
+        assert!(git_ok(
+            &["worktree", "add", "-b", "feat/research", &wt_repo.to_string_lossy()],
+            &main_repo
+        ));
+
+        let wt_doc = wt_repo.join("planning").join("04-Research").join("stage-2-components.md");
+        fs::create_dir_all(wt_doc.parent().unwrap()).unwrap();
+        fs::write(&wt_doc, "# Stage 2 Components\nWorktree-only plan.\n").unwrap();
+
+        let resolved = resolve_md_path(&main_repo, "planning/04-Research/stage-2-components.md")
+            .expect("should resolve doc inside linked worktree");
+        assert_eq!(resolved, fs::canonicalize(&wt_doc).unwrap());
+
+        let link = DocLink {
+            label: "stage-2-components.md".into(),
+            raw_ref: "planning/04-Research/stage-2-components.md".into(),
+            workspace_root: main_repo.clone(),
+            resolved_path: Some(resolved),
+        };
+        let loaded = load_markdown_doc(&link);
+        assert!(loaded.error.is_none());
+        assert!(loaded.relative_path.starts_with("[repo-wt-feature] "));
+
+        let _ = git_ok(&["worktree", "remove", "--force", &wt_repo.to_string_lossy()], &main_repo);
+        let _ = fs::remove_dir_all(&base);
     }
 }

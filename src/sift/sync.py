@@ -445,13 +445,15 @@ class GitSyncService:
 
         local_sha = _compute_local_db_snapshot_sha(self.db)
         last_sha = local_state.get("last_synced_sha256")
+        last_remote_sha = local_state.get("last_remote_sha256") or last_sha
         local_gen = int(local_state.get("last_synced_generation") or 0)
         remote_gen = int((remote_manifest or {}).get("sync_generation") or 0)
         remote_sha = (remote_manifest or {}).get("sha256")
 
         local_changed = last_sha is None or local_sha != last_sha
         remote_ahead = remote_manifest is not None and (
-            remote_gen > local_gen or (remote_sha is not None and remote_sha != last_sha and remote_gen >= local_gen)
+            remote_gen > local_gen
+            or (remote_sha is not None and remote_sha != last_remote_sha and remote_gen >= local_gen)
         )
 
         if remote_manifest is None:
@@ -698,13 +700,80 @@ class GitSyncService:
 
         # Atomically restore into local sift.db
         restore_info = self.db.restore(snap_path, verify_manifest=True)
-        # Ensure local schema is up-to-date and mark sessions from the previous OS boot inactive
+        # Ensure local schema is up-to-date, deactivate stale sessions, and reconcile foreign-machine running/queued jobs
         self.db.initialize()
-        self.db.run_write(
-            lambda conn: conn.execute(
+        reconcile_now = utc_now_iso()
+        local_machine = self.config.sync.machine_label
+
+        def _post_pull_reconcile(conn: Any) -> None:
+            conn.execute(
                 "UPDATE agent_sessions SET status = 'inactive' WHERE status = 'active'"
             )
-        )
+            # Reconcile jobs that were running on another machine/OS (or legacy rows without machine_label)
+            interrupted_rows = conn.execute(
+                """
+                SELECT id, task_id, job_type
+                FROM dispatch_jobs
+                WHERE status = 'running'
+                  AND (machine_label IS NULL OR machine_label != ?)
+                """,
+                (local_machine,),
+            ).fetchall()
+            conn.execute(
+                """
+                UPDATE dispatch_jobs
+                SET status = 'failed',
+                    error_code = 'CROSS_OS_INTERRUPTED',
+                    error_message = 'Job was still running on another OS/machine when state was synced.',
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE status = 'running'
+                  AND (machine_label IS NULL OR machine_label != ?)
+                """,
+                (reconcile_now, reconcile_now, local_machine),
+            )
+            # Also mark foreign-machine queued workspace_verify jobs interrupted so this OS doesn't run them against foreign paths
+            foreign_verify_rows = conn.execute(
+                """
+                SELECT id, task_id
+                FROM dispatch_jobs
+                WHERE status = 'queued'
+                  AND job_type = 'workspace_verify'
+                  AND machine_label IS NOT NULL AND machine_label != ?
+                """,
+                (local_machine,),
+            ).fetchall()
+            conn.execute(
+                """
+                UPDATE dispatch_jobs
+                SET status = 'failed',
+                    error_code = 'CROSS_OS_INTERRUPTED',
+                    error_message = 'Verification job was queued on another OS/machine before sync.',
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE status = 'queued'
+                  AND job_type = 'workspace_verify'
+                  AND machine_label IS NOT NULL AND machine_label != ?
+                """,
+                (reconcile_now, reconcile_now, local_machine),
+            )
+            # Clear stale 'pending' check_status on tasks whose verify job was just interrupted
+            affected_task_ids = {
+                r["task_id"]
+                for r in [*interrupted_rows, *foreign_verify_rows]
+                if r["task_id"] is not None
+            }
+            for tid in affected_task_ids:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET check_status = 'interrupted', updated_at = ?
+                    WHERE id = ? AND check_status = 'pending'
+                    """,
+                    (reconcile_now, tid),
+                )
+
+        self.db.run_write(_post_pull_reconcile)
 
         # Record post-restore deterministic snapshot SHA so `sift sync status` immediately reads `in_sync`
         post_pull_sha = _compute_local_db_snapshot_sha(self.db)

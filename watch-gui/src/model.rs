@@ -152,6 +152,35 @@ pub struct TreeNode {
     pub is_unread: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProofSummary {
+    pub temporal_bucket: String, // live | needs | done | stale
+    pub hours_behind: f64,
+    pub assurance_level: String, // verified | claimed | none
+    pub claimed_by: Option<String>,
+    pub completed_at: Option<String>,
+    pub check_status: Option<String>,
+    pub check_command: Option<String>,
+    pub check_exit_code: Option<i64>,
+    pub verified_sha: Option<String>,
+    pub in_current_head: Option<bool>,
+    pub tests_touched: bool,
+    pub peer_verdict: Option<String>,
+    pub peer_reviewer: Option<String>,
+    pub contradictions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspacePulse {
+    pub last_substantive_at: Option<String>,
+    pub stale_after_hours: i64,
+    pub verify_command: Option<String>,
+    pub live_count: usize,
+    pub needs_count: usize,
+    pub done_count: usize,
+    pub stale_count: usize,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ThreadStrip {
@@ -173,7 +202,11 @@ pub struct ThreadStrip {
     pub needs_you: bool,
     pub has_dispute: bool,
     pub is_active: bool,
+    pub is_done: bool,
+    pub is_stale: bool,
     pub is_handoff: bool,
+    pub temporal_bucket: String,
+    pub proof: Option<ProofSummary>,
     pub sort_rank: u8,
     pub sort_ts: String,
     pub nodes: Vec<TreeNode>,
@@ -210,38 +243,45 @@ pub struct WatchSnapshot {
     pub total_leases: usize,
     pub total_tasks: usize,
     pub total_evidence: usize,
+    pub pulse: WorkspacePulse,
     pub db_error: Option<String>,
     pub is_demo: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
-    All,
+    Live,
     NeedsYou,
     Disputed,
-    Active,
+    Done,
+    Stale,
     Handoffs,
+    All,
 }
 
 impl FilterKind {
     #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::NeedsYou => "Needs You",
+            Self::Live => "Live",
+            Self::NeedsYou => "Needs",
             Self::Disputed => "Disputed",
-            Self::Active => "Active",
+            Self::Done => "Done",
+            Self::Stale => "Stale",
             Self::Handoffs => "Handoffs",
+            Self::All => "All",
         }
     }
 
     pub fn matches(&self, strip: &ThreadStrip) -> bool {
         match self {
-            Self::All => true,
+            Self::Live => strip.is_active && !strip.is_done && !strip.is_stale,
             Self::NeedsYou => strip.needs_you,
             Self::Disputed => strip.has_dispute,
-            Self::Active => strip.is_active,
+            Self::Done => strip.is_done,
+            Self::Stale => strip.is_stale,
             Self::Handoffs => strip.is_handoff,
+            Self::All => true,
         }
     }
 }
@@ -382,7 +422,26 @@ pub fn demo_snapshot() -> WatchSnapshot {
         needs_you: true,
         has_dispute: false,
         is_active: true,
+        is_done: false,
+        is_stale: false,
         is_handoff: false,
+        temporal_bucket: "needs".into(),
+        proof: Some(ProofSummary {
+            temporal_bucket: "needs".into(),
+            hours_behind: 0.0,
+            assurance_level: "none".into(),
+            claimed_by: None,
+            completed_at: None,
+            check_status: Some("passed".into()),
+            check_command: Some("cargo test -p audio-core".into()),
+            check_exit_code: Some(0),
+            verified_sha: Some("4ee06ad9c2b1".into()),
+            in_current_head: Some(true),
+            tests_touched: false,
+            peer_verdict: Some("approve".into()),
+            peer_reviewer: Some("codex".into()),
+            contradictions: vec!["1 unmerged worktree edit branch (sift/job_d385d261)".into()],
+        }),
         sort_rank: 0,
         sort_ts: "2026-12-31T19:50:00Z".into(),
         nodes: vec![
@@ -498,7 +557,11 @@ pub fn demo_snapshot() -> WatchSnapshot {
         needs_you: true,
         has_dispute: true,
         is_active: true,
+        is_done: false,
+        is_stale: false,
         is_handoff: true,
+        temporal_bucket: "needs".into(),
+        proof: None,
         sort_rank: 0,
         sort_ts: "2026-12-31T19:45:00Z".into(),
         nodes: vec![
@@ -610,7 +673,7 @@ pub fn demo_snapshot() -> WatchSnapshot {
     let strip3 = ThreadStrip {
         id: "thr_oversample".into(),
         workspace_id: ws.workspace_id.clone(),
-        workspace_path: cwd_root,
+        workspace_path: cwd_root.clone(),
         project_name: "audio-engine".into(),
         title: "Oversampling policy: 2x vs 4x DSP lock".into(),
         plain_status: "Escalated for human decision".into(),
@@ -632,7 +695,26 @@ pub fn demo_snapshot() -> WatchSnapshot {
         needs_you: true,
         has_dispute: true,
         is_active: true,
+        is_done: false,
+        is_stale: false,
         is_handoff: true,
+        temporal_bucket: "needs".into(),
+        proof: Some(ProofSummary {
+            temporal_bucket: "needs".into(),
+            hours_behind: 0.3,
+            assurance_level: "none".into(),
+            claimed_by: None,
+            completed_at: None,
+            check_status: None,
+            check_command: None,
+            check_exit_code: None,
+            verified_sha: None,
+            in_current_head: None,
+            tests_touched: false,
+            peer_verdict: None,
+            peer_reviewer: None,
+            contradictions: vec!["Open MAJOR objection by claude: 4x exceeds 1.5ms PipeWire budget".into()],
+        }),
         sort_rank: 0,
         sort_ts: "2026-12-31T19:33:00Z".into(),
         nodes: vec![
@@ -682,6 +764,73 @@ pub fn demo_snapshot() -> WatchSnapshot {
         ],
     };
 
+    let strip4 = ThreadStrip {
+        id: "tsk_verified_demo".into(),
+        workspace_id: ws.workspace_id.clone(),
+        workspace_path: cwd_root.clone(),
+        project_name: "audio-engine".into(),
+        title: "DC blocker coefficient stabilization".into(),
+        plain_status: "Verified @a81f932 · cargo test -p audio-core (exit 0)".into(),
+        status_badge: "VERIFIED @a81f932".into(),
+        status_tone: Tone::Ok,
+        branch: Some("main".into()),
+        cli_hint: "sift tasks history tsk_verified_demo".into(),
+        stages: [
+            Stage::new("ASK", StageState::Done, "Cx"),
+            Stage::new("EDIT", StageState::Done, "main"),
+            Stage::new("CHECKS", StageState::Ok, "✓ PASS"),
+            Stage::new("REVIEW", StageState::Ok, "Cl · Approve"),
+            Stage::new("YOU", StageState::Done, "Done"),
+        ],
+        lease_count: 0,
+        lease_files: vec![],
+        handoff_badge: None,
+        doc_links: vec![],
+        needs_you: false,
+        has_dispute: false,
+        is_active: false,
+        is_done: true,
+        is_stale: false,
+        is_handoff: false,
+        temporal_bucket: "done".into(),
+        proof: Some(ProofSummary {
+            temporal_bucket: "done".into(),
+            hours_behind: 0.4,
+            assurance_level: "verified".into(),
+            claimed_by: Some("codex".into()),
+            completed_at: Some("19:22".into()),
+            check_status: Some("passed".into()),
+            check_command: Some("cargo test -p audio-core".into()),
+            check_exit_code: Some(0),
+            verified_sha: Some("a81f932e6e22".into()),
+            in_current_head: Some(true),
+            tests_touched: false,
+            peer_verdict: Some("approve".into()),
+            peer_reviewer: Some("claude".into()),
+            contradictions: vec![],
+        }),
+        sort_rank: 3,
+        sort_ts: "2026-12-31T19:22:00Z".into(),
+        nodes: vec![TreeNode {
+            id: "v1".into(),
+            depth: 0,
+            ts: "19:22".into(),
+            actor: "codex".into(),
+            actor_key: ActorKey::Codex,
+            kind: "VERIFIED".into(),
+            tone: Tone::Ok,
+            headline: "Stabilized DC blocker pole at r=0.995 with full worker test verification".into(),
+            body: "Completed via `complete_task(verify=True)` on clean commit `a81f932e6e22`. Worker ran `cargo test -p audio-core` (exit 0) and Claude independently approved.".into(),
+            cli_hint: "sift tasks history tsk_verified_demo".into(),
+            diff_header: None,
+            diff_lines: vec![],
+            digest: None,
+            evidence: None,
+            doc_links: vec![],
+            is_unread: false,
+        }],
+    };
+
     WatchSnapshot {
         captured_at: "DEMO".into(),
         workspaces: vec![ws],
@@ -710,10 +859,19 @@ pub fn demo_snapshot() -> WatchSnapshot {
                 last_heartbeat: "19:50".into(),
             },
         ],
-        strips: vec![strip1, strip2, strip3],
+        strips: vec![strip1, strip2, strip3, strip4],
         total_leases: 2,
-        total_tasks: 3,
+        total_tasks: 4,
         total_evidence: 3,
+        pulse: WorkspacePulse {
+            last_substantive_at: Some("19:50".into()),
+            stale_after_hours: 72,
+            verify_command: Some("cargo test -p audio-core".into()),
+            live_count: 3,
+            needs_count: 3,
+            done_count: 1,
+            stale_count: 0,
+        },
         db_error: None,
         is_demo: true,
     }

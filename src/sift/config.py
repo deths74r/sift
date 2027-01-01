@@ -26,7 +26,12 @@ EFFORT_RANK: dict[str, int] = {
 }
 
 ALLOWED_PROVIDERS: tuple[str, ...] = ("antigravity", "claude", "codex")
-ALL_JOB_TYPES: tuple[str, ...] = ("read_only_review", "independent_review", "workspace_edit")
+ALL_JOB_TYPES: tuple[str, ...] = (
+    "read_only_review",
+    "independent_review",
+    "workspace_edit",
+    "workspace_verify",
+)
 
 
 def detect_human_admin_id() -> str:
@@ -67,6 +72,7 @@ class WorkerConfig(BaseModel):
     poll_interval_seconds: float = Field(default=1.5, ge=0.1, le=60.0)
     max_diff_patch_bytes: int = Field(default=65536, ge=1024, le=1048576)
     desktop_notifications: bool = True
+    workspace_verify_commands: dict[str, str] = Field(default_factory=dict)
 
 
 def default_machine_label() -> str:

@@ -97,6 +97,19 @@ class TaskRecord(BaseModel):
     acceptance_criteria: list[str] = Field(default_factory=list)
     blocked_reason: str | None = None
     resolution_summary: str | None = None
+    proof_epoch: int = 1
+    assurance_level: str = "none"
+    verified_sha: str | None = None
+    check_status: str | None = None
+    check_command: str | None = None
+    check_exit_code: int | None = None
+    check_evidence_id: str | None = None
+    check_tests_touched: bool = False
+    peer_verdict: str | None = None
+    peer_reviewer: str | None = None
+    peer_review_id: str | None = None
+    completed_at: str | None = None
+    completed_by: str | None = None
     created_at: str
     updated_at: str
 
@@ -144,6 +157,7 @@ class ReviewRequestRecord(BaseModel):
     revealed_at: str | None = None
     revealed_by: str | None = None
     status: str = "open"
+    task_id: str | None = None
     references: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str
     updated_at: str
@@ -353,6 +367,12 @@ class DispatchJobRecord(BaseModel):
     review_effort: str | None = None
     peer_review_job_id: str | None = None
     reviewed_edit_job_id: str | None = None
+    # Verification & proof fields (migration 007)
+    tests_touched: bool = False
+    verify_sha: str | None = None
+    verify_command_trusted: bool = False
+    task_proof_epoch: int | None = None
+    machine_label: str | None = None
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None
@@ -402,4 +422,5 @@ class EvidenceSnippetRecord(BaseModel):
     thread_id: str | None = None
     review_request_id: str | None = None
     task_id: str | None = None
+    verified_by_worker: bool = False
     created_at: str

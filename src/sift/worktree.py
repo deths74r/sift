@@ -52,6 +52,74 @@ def detect_git_head_info(workspace_path: Path) -> tuple[str | None, str | None]:
         return None, None
 
 
+def is_commit_ancestor(workspace_path: Path, commit_sha: str | None) -> bool | None:
+    """Return True if commit_sha is an ancestor of HEAD, False if not, None if unavailable."""
+    sha = (commit_sha or "").strip()
+    if not sha or sha.startswith("-"):
+        return None
+    try:
+        res = _run_git(["merge-base", "--is-ancestor", sha, "HEAD"], cwd=workspace_path, timeout=5)
+        if res.returncode == 0:
+            return True
+        if res.returncode == 1:
+            return False
+        # Exit 128 happens when commit_sha does not exist in local object DB (e.g. unpulled commit from other OS)
+        if res.returncode == 128:
+            # Verify workspace is actually a git repo before returning False
+            top = _run_git(["rev-parse", "--show-toplevel"], cwd=workspace_path, timeout=5)
+            return False if top.returncode == 0 else None
+        return None
+    except Exception:
+        return None
+
+
+def detect_clean_git_head(workspace_path: Path) -> tuple[Path, str]:
+    """Validate that workspace is a clean Git repository and return (repo_root, head_sha)."""
+    repo_root, head_sha = validate_git_workspace(workspace_path, "HEAD")
+    st = _run_git(["status", "--porcelain"], cwd=repo_root, check=True, timeout=15)
+    if st.stdout.strip():
+        raise SiftError(
+            ErrorCode.WORKTREE_ERROR,
+            "Working tree has uncommitted changes; commit or stash them before requesting verification.",
+            {"dirty_files": st.stdout.strip().splitlines()[:30]},
+        )
+    return repo_root, head_sha
+
+
+def changed_files_for_commit(workspace_path: Path, commit_sha: str) -> list[str]:
+    """Return the list of file paths modified in commit_sha (best-effort)."""
+    sha = (commit_sha or "").strip()
+    if not sha or sha.startswith("-"):
+        return []
+    try:
+        res = _run_git(["show", "--name-only", "--pretty=format:", sha], cwd=workspace_path, timeout=10)
+        if res.returncode != 0:
+            return []
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def detect_tests_touched(changed_files: list[str]) -> bool:
+    """Return True if any changed file is a test suite or CI workflow file."""
+    for raw in changed_files:
+        norm = raw.replace("\\", "/").strip().lower()
+        if not norm:
+            continue
+        if norm.startswith(".github/workflows/"):
+            return True
+        parts = [p for p in norm.split("/") if p]
+        if any(seg in {"test", "tests", "__tests__", "spec", "specs"} for seg in parts[:-1]):
+            return True
+        name = parts[-1]
+        if name == "conftest.py" or name.startswith("test_") or ".test." in name or ".spec." in name:
+            return True
+        stem = name.rsplit(".", 1)[0] if "." in name else name
+        if stem.endswith("_test") or stem.endswith("_tests") or stem.endswith("_spec"):
+            return True
+    return False
+
+
 def parse_and_validate_verify_command(command: str) -> list[str]:
     """Parse verify_command into argv strictly for shell=False execution, blocking shell chaining/sudo/git push."""
     raw = (command or "").strip()
@@ -410,6 +478,7 @@ def merge_job_branch(
     ff_only: bool = False,
     no_ff: bool = False,
     keep_worktree: bool = False,
+    expected_commit_sha: str | None = None,
 ) -> dict[str, object]:
     """Safely merge a completed worktree branch into the repo's active checkout."""
     if ff_only and no_ff:
@@ -427,12 +496,26 @@ def merge_job_branch(
             {"dirty_files": status.stdout.strip().splitlines()},
         )
 
-    branch_check = _run_git(["rev-parse", "--verify", branch_name], cwd=repo_root)
+    branch_check = _run_git(["rev-parse", "--verify", f"{branch_name}^{{commit}}"], cwd=repo_root)
     if branch_check.returncode != 0:
         raise SiftError(
             ErrorCode.NOT_FOUND,
             f"Worktree branch '{branch_name}' does not exist in '{repo_root}'.",
             {"branch": branch_name},
+        )
+    actual_tip_sha = branch_check.stdout.strip()
+    if expected_commit_sha and actual_tip_sha != expected_commit_sha.strip():
+        raise SiftError(
+            ErrorCode.WORKTREE_ERROR,
+            (
+                f"Refusing to merge '{branch_name}': branch tip {actual_tip_sha[:12]} "
+                f"does not match recorded job commit {expected_commit_sha[:12]}."
+            ),
+            {
+                "branch": branch_name,
+                "expected_commit_sha": expected_commit_sha,
+                "actual_tip_sha": actual_tip_sha,
+            },
         )
 
     merge_args = ["merge"]
@@ -467,6 +550,7 @@ def merge_job_branch(
         "merged": True,
         "branch": branch_name,
         "head_sha": merged_head,
+        "fast_forward": bool(expected_commit_sha and merged_head == expected_commit_sha.strip()),
         "worktree_cleaned": cleaned,
         "merge_output": proc.stdout.strip(),
     }

@@ -63,6 +63,7 @@ worker_app = typer.Typer(help="Manage the background dispatch worker and isolate
 sync_app = typer.Typer(help="Sync Sift SQLite state across OS boots or machines via a private Git repo.")
 handoffs_app = typer.Typer(help="Create, inspect, and pick up structured cross-agent / cross-OS handoffs.")
 evidence_app = typer.Typer(help="Attach, list, and inspect reusable text evidence snippets (logs, diffs, benchmarks).")
+workspace_app = typer.Typer(help="Configure trusted per-workspace verification and staleness settings (human-admin only).")
 
 app.add_typer(tasks_app, name="tasks")
 app.add_typer(reviews_app, name="reviews")
@@ -74,6 +75,7 @@ app.add_typer(worker_app, name="worker")
 app.add_typer(sync_app, name="sync")
 app.add_typer(handoffs_app, name="handoffs")
 app.add_typer(evidence_app, name="evidence")
+app.add_typer(workspace_app, name="workspace")
 
 
 @dataclass
@@ -806,11 +808,20 @@ def cmd_tasks_list(
         table = Table(title="Tasks")
         table.add_column("ID")
         table.add_column("Status")
+        table.add_column("Assurance")
         table.add_column("Priority")
         table.add_column("Owner")
         table.add_column("Title")
         for t in d["tasks"]:
-            table.add_row(t.id, t.status, t.priority, t.owner or "-", t.title)
+            if t.assurance_level == "verified" and t.verified_sha:
+                assure = f"verified@{t.verified_sha[:7]}" + (" *" if t.check_tests_touched else "")
+            elif t.assurance_level and t.assurance_level != "none":
+                assure = t.assurance_level
+            elif t.check_status:
+                assure = f"check:{t.check_status}"
+            else:
+                assure = "-"
+            table.add_row(t.id, t.status, assure, t.priority, t.owner or "-", t.title)
         console.print(table)
 
     _emit(cli, data, _render)
@@ -882,16 +893,147 @@ def cmd_tasks_update(
     _emit(cli, data, lambda t: console.print(f"Updated {t.id} ({t.status})"))
 
 
+def _reject_automated_dispatch_admin_cli(cli: CLIContext, action: str) -> None:
+    if os.environ.get("SIFT_AUTOMATED_DISPATCH") == "1":
+        _handle_error(
+            cli,
+            SiftError(
+                ErrorCode.AUTHORIZATION_ERROR,
+                f"Automated dispatch subprocesses cannot run privileged admin CLI command '{action}'.",
+                {"action": action},
+            ),
+        )
+
+
 @tasks_app.command("complete")
-def cmd_tasks_complete(ctx: typer.Context, task_id: str, summary: str = typer.Option("", "--summary")) -> None:
+def cmd_tasks_complete(
+    ctx: typer.Context,
+    task_id: str,
+    summary: str = typer.Option("", "--summary"),
+    verify: bool = typer.Option(False, "--verify", help="Run the configured workspace verify command via the worker on clean HEAD."),
+    wait: float = typer.Option(60.0, "--wait", help="Seconds to wait for verification when --verify is set."),
+    force: bool = typer.Option(False, "--force", help="Human-admin override to close despite active contradictions."),
+) -> None:
     cli = _get_cli_ctx(ctx)
+    if force:
+        _reject_automated_dispatch_admin_cli(cli, "tasks complete --force")
     try:
         svc = cli.make_service()
-        data = svc.complete_task(cli.resolved_workspace(), svc.config.human_admin_id, task_id, resolution_summary=summary)
+        data = svc.complete_task(
+            cli.resolved_workspace(),
+            svc.config.human_admin_id,
+            task_id,
+            resolution_summary=summary,
+            verify=verify,
+            wait_seconds=wait,
+            force=force,
+        )
     except SiftError as exc:
         _handle_error(cli, exc)
         return
-    _emit(cli, data, lambda t: console.print(f"[green]Completed[/green] {t.id}"))
+
+    def _render(t: Any) -> None:
+        if t.status == "completed":
+            badge = (
+                f"verified@{t.verified_sha[:7]}"
+                if t.assurance_level == "verified" and t.verified_sha
+                else t.assurance_level
+            )
+            console.print(f"[green]Completed[/green] {t.id} ([bold]{badge}[/bold])")
+        else:
+            console.print(f"[yellow]Verification pending[/yellow] for {t.id} (status={t.status}, check={t.check_status})")
+
+    _emit(cli, data, _render)
+
+
+# =============================================================================
+# Workspace Trusted Verification & Staleness Settings (Human Admin Only)
+# =============================================================================
+
+
+@workspace_app.command("settings")
+def cmd_workspace_settings(ctx: typer.Context) -> None:
+    """Show trusted verification command and staleness settings for this workspace."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_workspace_settings(cli.resolved_workspace())
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        body = (
+            f"Workspace: [bold]{d['project_name']}[/bold] ({d['workspace_id']})\n"
+            f"Path: {d['workspace_path']}\n"
+            f"Synced verify command: {d['verify_command'] or '(not configured)'}\n"
+            f"Local OS override: {d['local_override_verify_command'] or '(none)'}\n"
+            f"Effective verify command: [bold]{d['effective_verify_command'] or '(not configured)'}[/bold]\n"
+            f"Stale threshold: {d['stale_after_hours']}h (workspace-relative substantive clock)"
+        )
+        console.print(Panel(body, title="Workspace Settings"))
+
+    _emit(cli, data, _render)
+
+
+@workspace_app.command("set-verify-command")
+def cmd_workspace_set_verify_command(
+    ctx: typer.Context,
+    command: str = typer.Argument(..., help="Direct shell=False verification command (e.g. 'cargo test' or 'pytest -q')."),
+) -> None:
+    """Set the trusted verification command used by complete_task(verify=True)."""
+    cli = _get_cli_ctx(ctx)
+    _reject_automated_dispatch_admin_cli(cli, "workspace set-verify-command")
+    try:
+        svc = cli.make_service()
+        data = svc.set_workspace_settings(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            verify_command=command,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Configured verify command[/green] for {d['project_name']}: {d['effective_verify_command']}"))
+
+
+@workspace_app.command("clear-verify-command")
+def cmd_workspace_clear_verify_command(ctx: typer.Context) -> None:
+    """Clear the synced workspace verification command."""
+    cli = _get_cli_ctx(ctx)
+    _reject_automated_dispatch_admin_cli(cli, "workspace clear-verify-command")
+    try:
+        svc = cli.make_service()
+        data = svc.set_workspace_settings(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            clear_verify_command=True,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[yellow]Cleared verify command[/yellow] for {d['project_name']}"))
+
+
+@workspace_app.command("set-stale-hours")
+def cmd_workspace_set_stale_hours(
+    ctx: typer.Context,
+    hours: int = typer.Argument(..., help="Workspace-relative hours of substantive activity before open items fade to stale."),
+) -> None:
+    """Set the workspace-relative staleness window in hours (default 72)."""
+    cli = _get_cli_ctx(ctx)
+    _reject_automated_dispatch_admin_cli(cli, "workspace set-stale-hours")
+    try:
+        svc = cli.make_service()
+        data = svc.set_workspace_settings(
+            cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            stale_after_hours=hours,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(cli, data, lambda d: console.print(f"[green]Set stale threshold[/green] for {d['project_name']} to {d['stale_after_hours']}h"))
 
 
 @tasks_app.command("block")

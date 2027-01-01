@@ -248,13 +248,19 @@ def create_mcp_server(
         thread_id: str | None = None,
         parent_message_id: str | None = None,
         priority: str = "normal",
+        kind: str = "direct",
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         references: list[dict[str, Any]] | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Send a direct or group message to one or more participants in a workspace."""
+        """Send a direct or group message to one or more participants in a workspace. Set kind='conclusion' to cleanly settle a discussion thread."""
+        if kind not in {"direct", "conclusion"}:
+            return error_envelope(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid message kind '{kind}'. Allowed: ['direct', 'conclusion'].",
+            )
         return await _run_tool(
             workspace,
             ctx,
@@ -267,6 +273,7 @@ def create_mcp_server(
                 thread_id=thread_id,
                 parent_message_id=parent_message_id,
                 priority=priority,
+                kind=kind,
                 correlation_id=correlation_id,
                 idempotency_key=idempotency_key,
                 references=references,
@@ -322,13 +329,14 @@ def create_mcp_server(
         body: str,
         recipients: list[str] | None = None,
         priority: str = "normal",
+        kind: str = "reply",
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         references: list[dict[str, Any]] | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Reply to an existing message within its thread."""
+        """Reply to an existing message within its thread. Set kind='conclusion' to settle the thread cleanly."""
         return await _run_tool(
             workspace,
             ctx,
@@ -339,6 +347,7 @@ def create_mcp_server(
                 body=body,
                 recipients=recipients,
                 priority=priority,
+                kind=kind,
                 correlation_id=correlation_id,
                 idempotency_key=idempotency_key,
                 references=references,
@@ -365,6 +374,7 @@ def create_mcp_server(
         subject: str | None = None,
         thread_id: str | None = None,
         priority: str = "normal",
+        kind: str = "broadcast",
         include_human: bool = True,
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
@@ -372,7 +382,7 @@ def create_mcp_server(
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Broadcast a message to all other participants in the workspace."""
+        """Broadcast a message to all other participants in the workspace. Set kind='conclusion' to settle a thread."""
         return await _run_tool(
             workspace,
             ctx,
@@ -383,6 +393,7 @@ def create_mcp_server(
                 subject=subject,
                 thread_id=thread_id,
                 priority=priority,
+                kind=kind,
                 include_human=include_human,
                 correlation_id=correlation_id,
                 idempotency_key=idempotency_key,
@@ -554,15 +565,22 @@ def create_mcp_server(
     async def complete_task(
         task_id: str,
         resolution_summary: str = "",
+        verify: bool = False,
+        wait_seconds: float = 60.0,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Mark a task completed with a resolution summary."""
+        """Mark a task completed. Blocks on active contradictions (open major+ objections, failed checks, request_changes reviews, unmerged edits). Pass verify=True to run the human-configured workspace verify command on a clean Git HEAD for verified@<sha> assurance; otherwise closes as 'claimed' (unless worker proof already exists)."""
         return await _run_tool(
             workspace,
             ctx,
             lambda ws: service.complete_task(
-                ws=ws, actor=agent_id, task_id=task_id, resolution_summary=resolution_summary
+                ws=ws,
+                actor=agent_id,
+                task_id=task_id,
+                resolution_summary=resolution_summary,
+                verify=verify,
+                wait_seconds=wait_seconds,
             ),
         )
 
@@ -1631,7 +1649,9 @@ def create_mcp_server(
         return await _run_tool(
             workspace,
             ctx,
-            lambda ws: service.get_dispatch_job(ws=ws, job_id=job_id, wait_seconds=wait_seconds),
+            lambda ws: service.get_dispatch_job(
+                ws=ws, job_id=job_id, wait_seconds=wait_seconds, viewer=agent_id
+            ),
         )
 
     @_sift_tool()
@@ -1655,6 +1675,7 @@ def create_mcp_server(
                 job_type=job_type,
                 limit=limit,
                 offset=offset,
+                viewer=agent_id,
             ),
         )
 

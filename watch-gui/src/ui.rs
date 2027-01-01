@@ -196,6 +196,12 @@ impl ThreadDeskView {
     }
 
     fn seed_initial_selection(&mut self) {
+        self.folded_strips.clear();
+        for st in &self.snapshot.strips {
+            if st.is_done || st.is_stale {
+                self.folded_strips.insert(st.id.clone());
+            }
+        }
         if self.demo_mode {
             self.selected_node_id = Some("w4".into());
             return;
@@ -255,6 +261,12 @@ impl ThreadDeskView {
     }
 
     fn ensure_valid_selection(&mut self) {
+        // Automatically unfold any strip that transitioned into needs_you so urgent items are never hidden!
+        for st in &self.snapshot.strips {
+            if st.needs_you {
+                self.folded_strips.remove(&st.id);
+            }
+        }
         let valid: HashSet<&str> = self
             .snapshot
             .strips
@@ -761,7 +773,7 @@ impl ThreadDeskView {
             "r" => self.refresh_now(cx),
             "d" => self.toggle_demo(cx),
             "1" => {
-                self.filter = FilterKind::All;
+                self.filter = FilterKind::Live;
                 cx.notify();
             }
             "2" => {
@@ -773,11 +785,19 @@ impl ThreadDeskView {
                 cx.notify();
             }
             "4" => {
-                self.filter = FilterKind::Active;
+                self.filter = FilterKind::Done;
                 cx.notify();
             }
             "5" => {
+                self.filter = FilterKind::Stale;
+                cx.notify();
+            }
+            "6" => {
                 self.filter = FilterKind::Handoffs;
+                cx.notify();
+            }
+            "7" => {
+                self.filter = FilterKind::All;
                 cx.notify();
             }
             _ => {}
@@ -878,13 +898,15 @@ impl ThreadDeskView {
             );
         }
 
-        // Segmented filter control
+        // Segmented filter control (true temporal buckets from shared SQL views)
         let filters = [
-            (FilterKind::All, "All"),
+            (FilterKind::Live, "Live"),
             (FilterKind::NeedsYou, "Needs"),
             (FilterKind::Disputed, "Disputed"),
-            (FilterKind::Active, "Active"),
+            (FilterKind::Done, "Done"),
+            (FilterKind::Stale, "Stale"),
             (FilterKind::Handoffs, "Handoffs"),
+            (FilterKind::All, "All"),
         ];
         let mut flt_seg = div()
             .flex()
@@ -2671,6 +2693,180 @@ impl ThreadDeskView {
 
         let body_blocks = parse_markdown(&node.body);
 
+        // Read-only Proof & Timeline card (assurance, worker check, peer review, contradictions)
+        let proof_el = strip.proof.as_ref().map(|p| {
+            let has_contra = !p.contradictions.is_empty();
+            let border_col = if has_contra {
+                pal.alert
+            } else if p.assurance_level == "verified" && p.in_current_head != Some(false) {
+                pal.green
+            } else if p.assurance_level == "claimed" || p.in_current_head == Some(false) {
+                pal.amber
+            } else {
+                pal.border
+            };
+
+            let (assure_lbl, assure_tone) = if p.assurance_level == "verified" {
+                let sha_short = p
+                    .verified_sha
+                    .as_deref()
+                    .map(|sh| sh.chars().take(7).collect::<String>())
+                    .unwrap_or_else(|| "sha".into());
+                if p.in_current_head == Some(false) {
+                    (format!("VERIFIED @{} (off-HEAD)", sha_short), Tone::Warn)
+                } else if p.in_current_head.is_none() {
+                    (format!("VERIFIED @{} · HEAD?", sha_short), Tone::Info)
+                } else {
+                    (format!("VERIFIED @{}", sha_short), Tone::Ok)
+                }
+            } else if p.assurance_level == "claimed" {
+                ("CLAIMED (unverified)".into(), Tone::Warn)
+            } else if has_contra {
+                ("BLOCKED BY CONTRADICTION".into(), Tone::Err)
+            } else {
+                (p.temporal_bucket.to_ascii_uppercase(), Tone::Muted)
+            };
+
+            let mut pbox = div()
+                .w_full()
+                .min_w_0()
+                .p(self.u(10.0))
+                .rounded(self.u(6.0))
+                .bg(hex(pal.drawer))
+                .border_1()
+                .border_color(hex(border_col))
+                .flex()
+                .flex_col()
+                .gap(self.u(6.0))
+                .text_size(self.u(11.0));
+
+            let mut top_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(self.u(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(self.u(6.0))
+                        .child(
+                            div()
+                                .text_size(self.u(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(hex(pal.dim))
+                                .child("PROOF & TIMELINE"),
+                        )
+                        .child(render_pill(&assure_lbl, assure_tone, pal, s)),
+                );
+
+            let meta_right = if let Some(ref who) = p.claimed_by {
+                if let Some(ref when) = p.completed_at {
+                    format!("{} · {}", who, when)
+                } else {
+                    format!("owner: {}", who)
+                }
+            } else if p.hours_behind >= 1.0 {
+                format!("{:.0}h behind workspace", p.hours_behind)
+            } else {
+                format!("bucket: {}", p.temporal_bucket)
+            };
+            top_row = top_row.child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(self.u(10.0))
+                    .text_color(hex(pal.dim))
+                    .child(meta_right),
+            );
+            pbox = pbox.child(top_row);
+
+            // Automated check row
+            let check_text = match p.check_status.as_deref() {
+                Some(st) => {
+                    let cmd = p.check_command.as_deref().unwrap_or("worker check");
+                    let ec = p.check_exit_code.map(|c| format!(" · exit {}", c)).unwrap_or_default();
+                    let head_tag = match p.in_current_head {
+                        Some(true) => " · in HEAD",
+                        Some(false) => " · NOT in current HEAD",
+                        None => " · HEAD unknown",
+                    };
+                    let tests_tag = if p.tests_touched { " · ⚠ tests modified in diff" } else { "" };
+                    format!("{}{} · `{}`{}{}", st.to_ascii_uppercase(), ec, cmd, head_tag, tests_tag)
+                }
+                None => "None (no worker verification run)".into(),
+            };
+            let check_col = match p.check_status.as_deref() {
+                Some("passed") if p.in_current_head != Some(false) && !p.tests_touched => pal.ink(pal.green),
+                Some("passed") => pal.ink(pal.amber),
+                Some("failed") | Some("timeout") | Some("error") => pal.ink(pal.alert),
+                _ => pal.dim,
+            };
+            pbox = pbox.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.u(5.0))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(hex(pal.dim)).child("Check:"))
+                    .child(div().font_family(FONT_MONO).text_size(self.u(10.5)).text_color(hex(check_col)).child(check_text)),
+            );
+
+            // Orthogonal independent peer review row
+            let peer_text = match p.peer_verdict.as_deref() {
+                Some(v) => format!(
+                    "{} by {}",
+                    v.to_ascii_uppercase(),
+                    p.peer_reviewer.as_deref().unwrap_or("peer")
+                ),
+                None => "None".into(),
+            };
+            let peer_col = match p.peer_verdict.as_deref() {
+                Some("approve") | Some("approve_with_comments") => pal.ink(pal.green),
+                Some("request_changes") | Some("reject") => pal.ink(pal.alert),
+                _ => pal.dim,
+            };
+            pbox = pbox.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.u(5.0))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(hex(pal.dim)).child("Peer review:"))
+                    .child(div().font_family(FONT_MONO).text_size(self.u(10.5)).text_color(hex(peer_col)).child(peer_text)),
+            );
+
+            if has_contra {
+                let mut cbox = div()
+                    .p(self.u(7.0))
+                    .rounded(self.u(4.0))
+                    .bg(pal.tinted(pal.alert, 0x20))
+                    .border_1()
+                    .border_color(tint(pal.alert, 0x88))
+                    .flex()
+                    .flex_col()
+                    .gap(self.u(3.0))
+                    .child(
+                        div()
+                            .text_size(self.u(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(hex(pal.ink(pal.alert)))
+                            .child("ACTIVE CONTRADICTIONS (BLOCKS CLOSURE)"),
+                    );
+                for c in &p.contradictions {
+                    cbox = cbox.child(
+                        div()
+                            .text_size(self.u(10.5))
+                            .text_color(hex(pal.fg))
+                            .child(format!("• {}", c)),
+                    );
+                }
+                pbox = pbox.child(cbox);
+            }
+
+            pbox
+        });
+
         div()
             .flex_1()
             .min_w_0()
@@ -2794,6 +2990,7 @@ impl ThreadDeskView {
                                     .text_color(hex(pal.fg))
                                     .child(node.headline.clone()),
                             )
+                            .children(proof_el)
                             .child(self.render_markdown_blocks(
                                 &body_blocks,
                                 &strip.workspace_path,
@@ -3334,6 +3531,89 @@ impl ThreadDeskView {
             }))
             .child("Reset Dock Layout");
 
+        let pulse = &self.snapshot.pulse;
+        let pulse_box = div()
+            .flex()
+            .flex_col()
+            .gap(self.u(6.0))
+            .child(section_hdr("WORKSPACE PULSE"))
+            .child(
+                div()
+                    .p(self.u(8.0))
+                    .rounded(self.u(5.0))
+                    .bg(hex(pal.drawer))
+                    .border_1()
+                    .border_color(hex(pal.border_dim))
+                    .flex()
+                    .flex_col()
+                    .gap(self.u(5.0))
+                    .text_size(self.u(10.5))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_color(hex(pal.dim)).child("Last activity"))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(hex(pal.fg))
+                                    .child(pulse.last_substantive_at.clone().unwrap_or_else(|| "—".into())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(self.u(6.0))
+                            .child(div().flex_shrink_0().text_color(hex(pal.dim)).child("Verify cmd"))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(hex(if pulse.verify_command.is_some() {
+                                        pal.ink(pal.green)
+                                    } else {
+                                        pal.dim
+                                    }))
+                                    .truncate()
+                                    .child(pulse.verify_command.clone().unwrap_or_else(|| "not configured".into())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_color(hex(pal.dim)).child("Stale window"))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_color(hex(pal.dim))
+                                    .child(format!("{}h (workspace clock)", pulse.stale_after_hours)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(self.u(5.0))
+                            .pt(self.u(2.0))
+                            .border_t_1()
+                            .border_color(hex(pal.border_dim))
+                            .font_family(FONT_MONO)
+                            .text_size(self.u(10.0))
+                            .child(div().text_color(hex(pal.ink(pal.cyan))).child(format!("Live {}", pulse.live_count)))
+                            .child(div().text_color(hex(pal.dim)).child("·"))
+                            .child(div().text_color(hex(pal.ink(pal.amber))).child(format!("Needs {}", pulse.needs_count)))
+                            .child(div().text_color(hex(pal.dim)).child("·"))
+                            .child(div().text_color(hex(pal.ink(pal.green))).child(format!("Done {}", pulse.done_count)))
+                            .child(div().text_color(hex(pal.dim)).child("·"))
+                            .child(div().text_color(hex(pal.dim)).child(format!("Stale {}", pulse.stale_count))),
+                    ),
+            );
+
         div()
             .id("facts-scroll")
             .flex_1()
@@ -3344,6 +3624,7 @@ impl ThreadDeskView {
             .flex()
             .flex_col()
             .gap(self.u(14.0))
+            .child(pulse_box)
             .child(agents_box)
             .child(docs_box)
             .child(reset_btn)
@@ -4784,15 +5065,16 @@ mod tests {
 
         let mut by_time_asc: Vec<&ThreadStrip> = snap.strips.iter().collect();
         sort_strips(&mut by_time_asc, SortKey::Time, false);
-        assert_eq!(by_time_asc[0].id, "thr_oversample"); // oldest first
+        assert_eq!(by_time_asc[0].id, "tsk_verified_demo"); // oldest first (19:22)
 
         let mut by_title: Vec<&ThreadStrip> = snap.strips.iter().collect();
         sort_strips(&mut by_title, SortKey::Title, false);
         assert_eq!(by_title[0].id, "thr_audio"); // "Audio..."
-        assert_eq!(by_title[2].id, "thr_waveguide"); // "Waveguide..."
+        assert_eq!(by_title[1].id, "tsk_verified_demo"); // "DC blocker..."
+        assert_eq!(by_title[3].id, "thr_waveguide"); // "Waveguide..."
 
         let mut by_activity: Vec<&ThreadStrip> = snap.strips.iter().collect();
         sort_strips(&mut by_activity, SortKey::Activity, false);
-        assert_eq!(by_activity[0].id, "thr_oversample"); // 2 nodes vs 4
+        assert_eq!(by_activity[0].id, "tsk_verified_demo"); // 1 node vs 2 vs 4
     }
 }

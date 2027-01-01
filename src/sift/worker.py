@@ -22,7 +22,10 @@ from sift.providers import ExecutionMode, get_provider_adapter
 from sift.service import SiftService
 from sift.workspace import ResolvedWorkspace, compute_workspace_id
 from sift.worktree import (
+    changed_files_for_commit,
     create_job_worktree,
+    detect_clean_git_head,
+    detect_tests_touched,
     finalize_job_worktree,
     remove_job_worktree,
     run_worktree_verify_command,
@@ -106,6 +109,11 @@ class DispatchWorker:
                         """,
                         (now, now, job_id),
                     )
+                    if row["job_type"] == "workspace_verify" and row["task_id"]:
+                        conn.execute(
+                            "UPDATE tasks SET check_status = 'interrupted', updated_at = ? WHERE id = ? AND check_status = 'pending'",
+                            (now, row["task_id"]),
+                        )
                     ambiguous.append(job_id)
                 else:
                     conn.execute(
@@ -136,15 +144,22 @@ class DispatchWorker:
         if max_count <= 0:
             return []
 
+        local_machine = self.service.reload_config().sync.machine_label
+
         def _tx(conn: sqlite3.Connection) -> list[DispatchJobRecord]:
             rows = conn.execute(
                 """
                 SELECT * FROM dispatch_jobs
                 WHERE status = 'queued'
+                  AND (
+                      job_type != 'workspace_verify'
+                      OR machine_label IS NULL
+                      OR machine_label = ?
+                  )
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,
-                (max_count,),
+                (local_machine, max_count),
             ).fetchall()
             claimed: list[DispatchJobRecord] = []
             now = utc_now_iso()
@@ -152,10 +167,13 @@ class DispatchWorker:
                 cur = conn.execute(
                     """
                     UPDATE dispatch_jobs
-                    SET status = 'running', started_at = ?, updated_at = ?
+                    SET status = 'running',
+                        machine_label = COALESCE(machine_label, ?),
+                        started_at = ?,
+                        updated_at = ?
                     WHERE id = ? AND status = 'queued'
                     """,
-                    (now, now, r["id"]),
+                    (local_machine, now, now, r["id"]),
                 )
                 if cur.rowcount == 1:
                     updated = conn.execute(
@@ -211,6 +229,24 @@ class DispatchWorker:
                 notify_dispatch_job_finished(final_job, enabled=cfg.worker.desktop_notifications)
                 return final_job
 
+            if job.job_type == "workspace_verify":
+                watcher_stop = threading.Event()
+
+                def _verify_cancel_poller() -> None:
+                    while not watcher_stop.is_set() and not cancel_ev.is_set():
+                        if self._stop_event.is_set() or self._check_cancelled_in_db(job.id):
+                            cancel_ev.set()
+                            return
+                        watcher_stop.wait(0.25)
+
+                v_watcher = threading.Thread(target=_verify_cancel_poller, daemon=True)
+                v_watcher.start()
+                try:
+                    return self._execute_workspace_verify_job(job, ws, ws_path, cfg, cancel_ev)
+                finally:
+                    watcher_stop.set()
+                    v_watcher.join(timeout=1.0)
+
             # Setup isolated Git worktree for workspace_edit jobs
             if execution_mode == "workspace_edit":
                 repo_root, resolved_sha = validate_git_workspace(ws_path, job.base_ref or "HEAD")
@@ -261,139 +297,174 @@ class DispatchWorker:
                     cancel_event=cancel_ev,
                     on_subprocess_started=lambda _pid: self._mark_subprocess_started(job.id),
                 )
+
+                if not run_res.ok or cancel_ev.is_set() or self._check_cancelled_in_db(job.id):
+                    # Auto-clean empty failed/cancelled worktree
+                    wt_status = None
+                    if execution_mode == "workspace_edit" and repo_root and wt_path:
+                        wt_status = self._cleanup_if_empty_worktree(
+                            repo_root, wt_path, wt_branch, base_sha
+                        )
+                    final_status = (
+                        "cancelled"
+                        if (run_res.error_code == "CANCELLED" or cancel_ev.is_set() or self._check_cancelled_in_db(job.id))
+                        else "failed"
+                    )
+                    now = utc_now_iso()
+                    self.service.db.run_write(
+                        lambda conn: conn.execute(
+                            """
+                            UPDATE dispatch_jobs
+                            SET status = ?, error_code = ?, error_message = ?,
+                                worktree_status = COALESCE(?, worktree_status),
+                                finished_at = ?, updated_at = ?
+                            WHERE id = ? AND status = 'running'
+                            """,
+                            (
+                                final_status,
+                                run_res.error_code or ("CANCELLED" if final_status == "cancelled" else "PROVIDER_ERROR"),
+                                run_res.error_message or ("Dispatch cancelled." if final_status == "cancelled" else "Dispatch failed."),
+                                wt_status,
+                                now,
+                                now,
+                                job.id,
+                            ),
+                        )
+                    )
+                    final_job = self.service.get_dispatch_job(None, job.id)
+                    notify_dispatch_job_finished(final_job, enabled=cfg.worker.desktop_notifications)
+                    return final_job
+
+                # Finalize worktree if workspace_edit (watcher stays active through verification!)
+                wt_commit_sha = None
+                changed_files: list[str] = []
+                diff_summary = None
+                diff_patch = None
+                wt_status = None
+                verify_status = None
+                verify_exit_code = None
+                verify_output = None
+                peer_review_job_id = None
+                tests_touched = False
+                verify_sha = None
+
+                if execution_mode == "workspace_edit" and repo_root and wt_path and base_sha:
+                    commit_res = finalize_job_worktree(
+                        worktree_path=wt_path,
+                        base_sha=base_sha,
+                        agent_id=job.target_agent,
+                        job_id=job.id,
+                        max_diff_patch_bytes=cfg.worker.max_diff_patch_bytes,
+                    )
+                    if commit_res.has_changes:
+                        wt_commit_sha = commit_res.commit_sha
+                        changed_files = commit_res.changed_files
+                        diff_summary = commit_res.diff_summary
+                        diff_patch = commit_res.diff_patch
+                        wt_status = "ready_for_review"
+                        tests_touched = detect_tests_touched(changed_files)
+                        verify_sha = wt_commit_sha
+
+                        # Optional post-edit verification command inside the isolated worktree
+                        if job.verify_command:
+                            vres = run_worktree_verify_command(
+                                worktree_path=wt_path,
+                                command=job.verify_command,
+                                timeout_seconds=min(cfg.worker.job_timeout_seconds, 300),
+                                cancel_event=cancel_ev,
+                            )
+                            verify_status = vres.status
+                            verify_exit_code = vres.exit_code
+                            verify_output = vres.output
+                            # Re-verify worktree stayed clean & at exact wt_commit_sha after running verify_command!
+                            if verify_status == "passed" and wt_commit_sha:
+                                try:
+                                    _, post_wt_sha = detect_clean_git_head(wt_path)
+                                    if post_wt_sha != wt_commit_sha:
+                                        verify_status = "error"
+                                        verify_exit_code = None
+                                        verify_output = (
+                                            f"{verify_output}\n\n[sift] Worktree HEAD changed during verification "
+                                            f"({wt_commit_sha[:12]} -> {post_wt_sha[:12]})."
+                                        ).strip()
+                                except SiftError as wt_exc:
+                                    verify_status = "error"
+                                    verify_exit_code = None
+                                    verify_output = (
+                                        f"{verify_output}\n\n[sift] Worktree became dirty during verification: {wt_exc.message}"
+                                    ).strip()
+
+                        if cancel_ev.is_set() or self._check_cancelled_in_db(job.id):
+                            final_job = self.service.get_dispatch_job(None, job.id)
+                            notify_dispatch_job_finished(final_job, enabled=cfg.worker.desktop_notifications)
+                            return final_job
+
+                        # Optional pre-authorized 1-hop read-only peer review of the committed diff
+                        if job.review_by:
+                            try:
+                                enriched_job = job.model_copy(
+                                    update={
+                                        "worktree_branch": wt_branch,
+                                        "worktree_commit_sha": wt_commit_sha,
+                                        "worktree_status": wt_status,
+                                        "changed_files": changed_files,
+                                        "diff_summary": diff_summary,
+                                        "diff_patch": diff_patch,
+                                    }
+                                )
+                                pr_job = self.service.enqueue_peer_review_for_edit_job(
+                                    ws=ws,
+                                    edit_job=enriched_job,
+                                    diff_summary=diff_summary,
+                                    diff_patch=diff_patch,
+                                    changed_files=changed_files,
+                                    verify_status=verify_status,
+                                    verify_exit_code=verify_exit_code,
+                                    verify_output=verify_output,
+                                )
+                                if pr_job is not None:
+                                    peer_review_job_id = pr_job.id
+                            except SiftError as pr_exc:
+                                log_event(
+                                    logger,
+                                    logging.WARNING,
+                                    "Auto peer review enqueue failed",
+                                    job_id=job.id,
+                                    review_by=job.review_by,
+                                    error=str(pr_exc),
+                                )
+                    else:
+                        # Clean up empty no-op worktree automatically
+                        remove_job_worktree(repo_root, wt_path, wt_branch, delete_branch=True)
+                        diff_summary = commit_res.diff_summary
+                        diff_patch = ""
+                        wt_status = "cleaned"
+                        if job.verify_command:
+                            verify_status = "skipped"
+
+                    # Append note to linked task history
+                    if job.task_id:
+                        self._append_task_edit_event(
+                            ws=ws,
+                            task_id=job.task_id,
+                            actor=job.target_agent,
+                            job_id=job.id,
+                            branch=wt_branch,
+                            commit_sha=wt_commit_sha,
+                            changed_files=changed_files,
+                            worktree_status=wt_status,
+                            verify_status=verify_status,
+                            verify_exit_code=verify_exit_code,
+                            peer_review_job_id=peer_review_job_id,
+                        )
             finally:
                 watcher_stop.set()
                 watcher.join(timeout=1.0)
 
-            if not run_res.ok:
-                # Auto-clean empty failed worktree
-                wt_status = None
-                if execution_mode == "workspace_edit" and repo_root and wt_path:
-                    wt_status = self._cleanup_if_empty_worktree(
-                        repo_root, wt_path, wt_branch, base_sha
-                    )
-                final_status = "cancelled" if run_res.error_code == "CANCELLED" else "failed"
-                now = utc_now_iso()
-                self.service.db.run_write(
-                    lambda conn: conn.execute(
-                        """
-                        UPDATE dispatch_jobs
-                        SET status = ?, error_code = ?, error_message = ?,
-                            worktree_status = COALESCE(?, worktree_status),
-                            finished_at = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            final_status,
-                            run_res.error_code or "PROVIDER_ERROR",
-                            run_res.error_message or "Dispatch failed.",
-                            wt_status,
-                            now,
-                            now,
-                            job.id,
-                        ),
-                    )
-                )
+            if cancel_ev.is_set() or self._check_cancelled_in_db(job.id):
                 final_job = self.service.get_dispatch_job(None, job.id)
                 notify_dispatch_job_finished(final_job, enabled=cfg.worker.desktop_notifications)
                 return final_job
-
-            # Finalize worktree if workspace_edit
-            wt_commit_sha = None
-            changed_files: list[str] = []
-            diff_summary = None
-            diff_patch = None
-            wt_status = None
-            verify_status = None
-            verify_exit_code = None
-            verify_output = None
-            peer_review_job_id = None
-
-            if execution_mode == "workspace_edit" and repo_root and wt_path and base_sha:
-                commit_res = finalize_job_worktree(
-                    worktree_path=wt_path,
-                    base_sha=base_sha,
-                    agent_id=job.target_agent,
-                    job_id=job.id,
-                    max_diff_patch_bytes=cfg.worker.max_diff_patch_bytes,
-                )
-                if commit_res.has_changes:
-                    wt_commit_sha = commit_res.commit_sha
-                    changed_files = commit_res.changed_files
-                    diff_summary = commit_res.diff_summary
-                    diff_patch = commit_res.diff_patch
-                    wt_status = "ready_for_review"
-
-                    # Optional post-edit verification command inside the isolated worktree
-                    if job.verify_command:
-                        vres = run_worktree_verify_command(
-                            worktree_path=wt_path,
-                            command=job.verify_command,
-                            timeout_seconds=min(cfg.worker.job_timeout_seconds, 300),
-                            cancel_event=cancel_ev,
-                        )
-                        verify_status = vres.status
-                        verify_exit_code = vres.exit_code
-                        verify_output = vres.output
-
-                    # Optional pre-authorized 1-hop read-only peer review of the committed diff
-                    if job.review_by:
-                        try:
-                            enriched_job = job.model_copy(
-                                update={
-                                    "worktree_branch": wt_branch,
-                                    "worktree_commit_sha": wt_commit_sha,
-                                    "worktree_status": wt_status,
-                                    "changed_files": changed_files,
-                                    "diff_summary": diff_summary,
-                                    "diff_patch": diff_patch,
-                                }
-                            )
-                            pr_job = self.service.enqueue_peer_review_for_edit_job(
-                                ws=ws,
-                                edit_job=enriched_job,
-                                diff_summary=diff_summary,
-                                diff_patch=diff_patch,
-                                changed_files=changed_files,
-                                verify_status=verify_status,
-                                verify_exit_code=verify_exit_code,
-                                verify_output=verify_output,
-                            )
-                            if pr_job is not None:
-                                peer_review_job_id = pr_job.id
-                        except SiftError as pr_exc:
-                            log_event(
-                                logger,
-                                logging.WARNING,
-                                "Auto peer review enqueue failed",
-                                job_id=job.id,
-                                review_by=job.review_by,
-                                error=str(pr_exc),
-                            )
-                else:
-                    # Clean up empty no-op worktree automatically
-                    remove_job_worktree(repo_root, wt_path, wt_branch, delete_branch=True)
-                    diff_summary = commit_res.diff_summary
-                    diff_patch = ""
-                    wt_status = "cleaned"
-                    if job.verify_command:
-                        verify_status = "skipped"
-
-                # Append note to linked task history
-                if job.task_id:
-                    self._append_task_edit_event(
-                        ws=ws,
-                        task_id=job.task_id,
-                        actor=job.target_agent,
-                        job_id=job.id,
-                        branch=wt_branch,
-                        commit_sha=wt_commit_sha,
-                        changed_files=changed_files,
-                        worktree_status=wt_status,
-                        verify_status=verify_status,
-                        verify_exit_code=verify_exit_code,
-                        peer_review_job_id=peer_review_job_id,
-                    )
 
             # Post result back to Sift with idempotency key `dispatch:<job.id>`
             result_msg_id = self._record_job_result(
@@ -412,8 +483,9 @@ class DispatchWorker:
             )
 
             now = utc_now_iso()
-            self.service.db.run_write(
-                lambda conn: conn.execute(
+
+            def _complete_job_tx(conn: sqlite3.Connection) -> None:
+                cur = conn.execute(
                     """
                     UPDATE dispatch_jobs
                     SET status = 'completed',
@@ -428,9 +500,11 @@ class DispatchWorker:
                         verify_exit_code = ?,
                         verify_output = ?,
                         peer_review_job_id = ?,
+                        tests_touched = ?,
+                        verify_sha = ?,
                         finished_at = ?,
                         updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status = 'running'
                     """,
                     (
                         result_msg_id,
@@ -444,12 +518,42 @@ class DispatchWorker:
                         verify_exit_code,
                         verify_output,
                         peer_review_job_id,
+                        1 if tests_touched else 0,
+                        verify_sha,
                         now,
                         now,
                         job.id,
                     ),
                 )
-            )
+                # Guarded peer verdict propagation: check job transitioned cleanly, edit not discarded, epoch matches, & reviewer independent!
+                if cur.rowcount == 1 and job.reviewed_edit_job_id and job.task_id:
+                    parsed_verdict = self.service.parse_peer_review_verdict(run_res.response_text)
+                    if parsed_verdict:
+                        ej = conn.execute(
+                            "SELECT target_agent, worktree_status, task_proof_epoch FROM dispatch_jobs WHERE id = ?",
+                            (job.reviewed_edit_job_id,),
+                        ).fetchone()
+                        tr = conn.execute(
+                            "SELECT status, owner, created_by, proof_epoch FROM tasks WHERE id = ? AND workspace_id = ?",
+                            (job.task_id, ws.workspace_id),
+                        ).fetchone()
+                        if ej is not None and tr is not None:
+                            wt_ok = str(ej["worktree_status"] or "") not in {"discarded", "cleaned"}
+                            ej_epoch = ej["task_proof_epoch"] if ej["task_proof_epoch"] is not None else job.task_proof_epoch
+                            epoch_ok = ej_epoch is None or int(ej_epoch) == int(tr["proof_epoch"] or 1)
+                            excluded = {x for x in (tr["owner"], tr["created_by"], ej["target_agent"]) if x}
+                            independent_ok = parsed_verdict in {"request_changes", "reject"} or job.target_agent not in excluded
+                            if wt_ok and epoch_ok and independent_ok and tr["status"] != "cancelled":
+                                conn.execute(
+                                    """
+                                    UPDATE tasks
+                                    SET peer_verdict = ?, peer_reviewer = ?, peer_review_id = ?, updated_at = ?
+                                    WHERE id = ? AND workspace_id = ?
+                                    """,
+                                    (parsed_verdict, job.target_agent, job.id, now, job.task_id, ws.workspace_id),
+                                )
+
+            self.service.db.run_write(_complete_job_tx)
             completed_job = self.service.get_dispatch_job(None, job.id)
             notify_dispatch_job_finished(completed_job, enabled=cfg.worker.desktop_notifications)
             return completed_job
@@ -463,21 +567,227 @@ class DispatchWorker:
             err_code = exc.code if isinstance(exc, SiftError) else "WORKER_EXCEPTION"
             err_msg = exc.message if isinstance(exc, SiftError) else str(exc)
             self.service.db.run_write(
-                lambda conn: conn.execute(
-                    """
-                    UPDATE dispatch_jobs
-                    SET status = 'failed', error_code = ?, error_message = ?,
-                        worktree_status = COALESCE(?, worktree_status),
-                        finished_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (err_code, err_msg, wt_status, now, now, job.id),
+                lambda conn: (
+                    conn.execute(
+                        """
+                        UPDATE dispatch_jobs
+                        SET status = 'failed', error_code = ?, error_message = ?,
+                            worktree_status = COALESCE(?, worktree_status),
+                            finished_at = ?, updated_at = ?
+                        WHERE id = ? AND status = 'running'
+                        """,
+                        (err_code, err_msg, wt_status, now, now, job.id),
+                    ),
+                    conn.execute(
+                        """
+                        UPDATE tasks SET check_status = 'error', updated_at = ?
+                        WHERE id = ? AND check_status = 'pending'
+                          AND (? IS NULL OR proof_epoch = ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM dispatch_jobs
+                              WHERE task_id = ? AND job_type = 'workspace_verify'
+                                AND id != ? AND status IN ('queued', 'running')
+                          )
+                        """,
+                        (now, job.task_id, job.task_proof_epoch, job.task_proof_epoch, job.task_id, job.id),
+                    )
+                    if job.job_type == "workspace_verify" and job.task_id
+                    else None,
                 )
             )
             return self.service.get_dispatch_job(None, job.id)
         finally:
             with self._active_lock:
                 self._active_cancels.pop(job.id, None)
+
+    def _execute_workspace_verify_job(
+        self,
+        job: DispatchJobRecord,
+        ws: ResolvedWorkspace,
+        ws_path: Path,
+        cfg: Any,
+        cancel_ev: threading.Event,
+    ) -> DispatchJobRecord:
+        """Execute a trusted, human-configured verification command on a clean Git commit SHA atomically."""
+        expected_sha = (job.verify_sha or job.base_sha or "").strip()
+        verify_cmd = (job.verify_command or "").strip()
+        if not verify_cmd:
+            raise SiftError("VALIDATION_ERROR", "workspace_verify job has no verify_command.")
+
+        # Re-validate live workspace authorization and configured trusted command at execution time!
+        if not cfg.worker.enabled or not self.service._is_workspace_allowlisted_for_worker(ws_path, cfg):
+            msg = f"Workspace '{ws_path}' is no longer authorized for worker verification."
+            self.service.finalize_workspace_verify_atomic(
+                ws=ws,
+                job_id=job.id,
+                task_id=job.task_id,
+                requested_by=job.requested_by,
+                verify_sha=None,
+                verify_command=verify_cmd,
+                verify_status="error",
+                verify_exit_code=None,
+                verify_output=msg,
+                result_summary=msg,
+                check_evidence_id=None,
+                tests_touched=False,
+                touched_files=[],
+                resolution_summary=job.prompt,
+                error_code="DISPATCH_POLICY_ERROR",
+                error_message=msg,
+            )
+            return self.service.get_dispatch_job(None, job.id)
+
+        current_trusted_cmd = self.service.resolve_workspace_verify_command(ws)
+        if not current_trusted_cmd or current_trusted_cmd != verify_cmd:
+            msg = "Configured workspace verify command changed or was cleared before verification ran."
+            self.service.finalize_workspace_verify_atomic(
+                ws=ws,
+                job_id=job.id,
+                task_id=job.task_id,
+                requested_by=job.requested_by,
+                verify_sha=None,
+                verify_command=verify_cmd,
+                verify_status="superseded",
+                verify_exit_code=None,
+                verify_output=msg,
+                result_summary=msg,
+                check_evidence_id=None,
+                tests_touched=False,
+                touched_files=[],
+                resolution_summary=job.prompt,
+                error_code="VERIFY_COMMAND_CHANGED",
+                error_message=msg,
+            )
+            return self.service.get_dispatch_job(None, job.id)
+
+        # Confirm working tree is still clean and HEAD still matches the exact SHA requested
+        try:
+            _, actual_head_sha = detect_clean_git_head(ws_path)
+            if expected_sha and actual_head_sha != expected_sha:
+                msg = f"HEAD moved from {expected_sha[:12]} to {actual_head_sha[:12]} before verification ran."
+                self.service.finalize_workspace_verify_atomic(
+                    ws=ws,
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    requested_by=job.requested_by,
+                    verify_sha=None,
+                    verify_command=verify_cmd,
+                    verify_status="superseded",
+                    verify_exit_code=None,
+                    verify_output=msg,
+                    result_summary=msg,
+                    check_evidence_id=None,
+                    tests_touched=False,
+                    touched_files=[],
+                    resolution_summary=job.prompt,
+                    error_code="HEAD_MOVED",
+                    error_message=msg,
+                )
+                return self.service.get_dispatch_job(None, job.id)
+            verify_sha = actual_head_sha
+        except SiftError as exc:
+            self.service.finalize_workspace_verify_atomic(
+                ws=ws,
+                job_id=job.id,
+                task_id=job.task_id,
+                requested_by=job.requested_by,
+                verify_sha=None,
+                verify_command=verify_cmd,
+                verify_status="error",
+                verify_exit_code=None,
+                verify_output=exc.message,
+                result_summary=exc.message,
+                check_evidence_id=None,
+                tests_touched=False,
+                touched_files=[],
+                resolution_summary=job.prompt,
+                error_code=exc.code,
+                error_message=exc.message,
+            )
+            return self.service.get_dispatch_job(None, job.id)
+
+        touched_files = changed_files_for_commit(ws_path, verify_sha)
+        tests_touched = detect_tests_touched(touched_files)
+
+        self._mark_subprocess_started(job.id)
+        vres = run_worktree_verify_command(
+            worktree_path=ws_path,
+            command=verify_cmd,
+            timeout_seconds=min(cfg.worker.job_timeout_seconds, 300),
+            cancel_event=cancel_ev,
+        )
+
+        # Re-verify checkout cleanliness and HEAD SHA AFTER command execution so mid-run mutations never earn verified@sha!
+        final_status = vres.status
+        final_exit_code = vres.exit_code
+        final_output = vres.output
+        final_err_code: str | None = None
+        final_err_msg: str | None = None
+        if final_status == "passed":
+            try:
+                _, post_head_sha = detect_clean_git_head(ws_path)
+                if post_head_sha != verify_sha:
+                    final_status = "error"
+                    final_exit_code = None
+                    final_err_code = "CHECKOUT_MUTATED_DURING_VERIFY"
+                    final_err_msg = f"HEAD changed during verification ({verify_sha[:12]} -> {post_head_sha[:12]})."
+                    final_output = f"{final_output}\n\n[sift] {final_err_msg}".strip()
+            except SiftError as post_exc:
+                final_status = "error"
+                final_exit_code = None
+                final_err_code = "CHECKOUT_MUTATED_DURING_VERIFY"
+                final_err_msg = f"Working tree became dirty during verification: {post_exc.message}"
+                final_output = f"{final_output}\n\n[sift] {final_err_msg}".strip()
+
+        # Attach immutable worker-verified evidence snippet
+        ev_id: str | None = None
+        ev_content = final_output.strip() or f"(no output; exit_code={final_exit_code}, status={final_status})"
+        try:
+            att = self.service.attach_evidence(
+                ws=ws,
+                actor="worker",
+                kind="test_output",
+                title=f"Worker verify ({final_status}) @{verify_sha[:7]}: {verify_cmd[:60]}",
+                content=ev_content,
+                command=verify_cmd,
+                exit_code=final_exit_code,
+                tags=["worker-verify", final_status, f"sha:{verify_sha[:12]}"],
+                task_id=job.task_id,
+                thread_id=job.thread_id,
+                deduplicate=False,
+                verified_by_worker=True,
+            )
+            ev_id = att["evidence"].id
+        except Exception as ev_exc:
+            log_event(logger, logging.WARNING, "Failed to attach worker verify evidence", job_id=job.id, error=str(ev_exc))
+
+        summary = (
+            f"Worker verification {final_status.upper()} (exit={final_exit_code}, {vres.duration_seconds}s) "
+            f"at {verify_sha[:12]} via `{verify_cmd}`"
+            + (" [tests touched]" if tests_touched else "")
+        )
+        self.service.finalize_workspace_verify_atomic(
+            ws=ws,
+            job_id=job.id,
+            task_id=job.task_id,
+            requested_by=job.requested_by,
+            verify_sha=verify_sha if final_status == "passed" else None,
+            verify_command=verify_cmd,
+            verify_status=final_status,
+            verify_exit_code=final_exit_code,
+            verify_output=final_output,
+            result_summary=summary,
+            check_evidence_id=ev_id,
+            tests_touched=tests_touched,
+            touched_files=touched_files,
+            resolution_summary=job.prompt,
+            error_code=final_err_code,
+            error_message=final_err_msg,
+        )
+
+        completed_job = self.service.get_dispatch_job(None, job.id)
+        notify_dispatch_job_finished(completed_job, enabled=cfg.worker.desktop_notifications)
+        return completed_job
 
     def _cleanup_if_empty_worktree(
         self,
@@ -564,13 +874,15 @@ class DispatchWorker:
             # Record formal review submission for independent_review jobs when applicable
             if job.job_type == "independent_review":
                 try:
+                    parsed_verdict = self.service.parse_peer_review_verdict(response_text) or "needs_discussion"
+                    parsed_sev = "major" if parsed_verdict in {"request_changes", "reject"} else "info"
                     self.service.submit_review(
                         ws=ws,
                         reviewer=job.target_agent,
                         review_request_id=job.review_request_id,
-                        verdict="needs_discussion",
+                        verdict=parsed_verdict,
                         summary=response_text,
-                        severity="info",
+                        severity=parsed_sev,
                         confidence=0.7,
                     )
                     # Re-check visibility in case submitting revealed the review

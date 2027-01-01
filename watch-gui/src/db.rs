@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use chrono::{Local, Utc};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::docs::{DocLink, extract_md_links};
 use crate::model::{
-    ActorKey, AgentPresence, DigestRow, EvidencePreview, ReviewDigest, Stage, StageState,
-    ThreadStrip, Tone, TreeNode, WatchSnapshot, WorkspaceInfo, full_local_ts, parse_unified_diff,
-    short_ts,
+    ActorKey, AgentPresence, DigestRow, EvidencePreview, ProofSummary, ReviewDigest, Stage,
+    StageState, ThreadStrip, Tone, TreeNode, WatchSnapshot, WorkspaceInfo, WorkspacePulse,
+    full_local_ts, parse_unified_diff, short_ts,
 };
 use crate::paths::{SiftPaths, read_sync_state, read_worker_status};
 
@@ -19,6 +22,10 @@ struct RawThread {
     title: String,
     created_by: String,
     updated_at: String,
+    temporal_bucket: String,
+    hours_behind: f64,
+    has_conclusion: bool,
+    is_settled_consult: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +52,24 @@ struct RawTask {
     created_by: String,
     owner: Option<String>,
     blocked_reason: Option<String>,
+    resolution_summary: Option<String>,
     updated_at: String,
+    assurance_level: String,
+    verified_sha: Option<String>,
+    check_status: Option<String>,
+    check_command: Option<String>,
+    check_exit_code: Option<i64>,
+    check_tests_touched: bool,
+    peer_verdict: Option<String>,
+    peer_reviewer: Option<String>,
+    completed_at: Option<String>,
+    completed_by: Option<String>,
+    open_major_objections: i64,
+    active_edit_jobs: i64,
+    failed_verify_jobs: i64,
+    has_contradiction: bool,
+    hours_behind: f64,
+    temporal_bucket: String,
 }
 
 #[derive(Debug, Clone)]
@@ -57,11 +81,13 @@ struct RawJob {
     job_type: String,
     status: String,
     thread_id: Option<String>,
+    review_request_id: Option<String>,
     task_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     prompt: String,
     result_summary: Option<String>,
+    error_code: Option<String>,
     error_message: Option<String>,
     worktree_branch: Option<String>,
     worktree_status: Option<String>,
@@ -73,6 +99,10 @@ struct RawJob {
     verify_status: Option<String>,
     verify_output: Option<String>,
     reviewed_edit_job_id: Option<String>,
+    tests_touched: bool,
+    verify_command_trusted: bool,
+    #[allow(dead_code)]
+    verify_sha: Option<String>,
     updated_at: String,
 }
 
@@ -350,6 +380,38 @@ fn compute_digest(subs: &[RawSubmission]) -> Option<ReviewDigest> {
     })
 }
 
+fn is_commit_ancestor(workspace_path: &Path, sha: &str) -> Option<bool> {
+    let trimmed = sha.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || !workspace_path.exists() {
+        return None;
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["merge-base", "--is-ancestor", trimmed, "HEAD"])
+        .current_dir(workspace_path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = cmd.output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        Some(128) => {
+            let mut top_cmd = Command::new("git");
+            top_cmd
+                .args(["rev-parse", "--show-toplevel"])
+                .current_dir(workspace_path);
+            #[cfg(windows)]
+            top_cmd.creation_flags(0x0800_0000);
+            let is_repo = top_cmd
+                .output()
+                .ok()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if is_repo { Some(false) } else { None }
+        }
+        _ => None,
+    }
+}
+
 fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Tone, Stage, Stage, Stage, bool) {
     let edit_stage = if job.job_type == "workspace_edit" {
         match job.status.as_str() {
@@ -358,7 +420,19 @@ fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Ton
                 StageState::Warn,
                 format!("{} · {}", ActorKey::from_actor(&job.target_agent).short_label(&job.target_agent), job.status),
             ),
-            "failed" => Stage::new("EDIT", StageState::Err, "Failed"),
+            "failed" => Stage::new(
+                "EDIT",
+                if job.error_code.as_deref() == Some("CROSS_OS_INTERRUPTED") {
+                    StageState::Warn
+                } else {
+                    StageState::Err
+                },
+                if job.error_code.as_deref() == Some("CROSS_OS_INTERRUPTED") {
+                    "Interrupted"
+                } else {
+                    "Failed"
+                },
+            ),
             _ => {
                 let n = job.changed_files.len();
                 let lbl = if n > 0 {
@@ -382,9 +456,16 @@ fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Ton
     };
 
     let checks_stage = match job.verify_status.as_deref() {
-        Some("passed") => Stage::new("CHECKS", StageState::Ok, "✓ passed"),
-        Some("failed") => Stage::new("CHECKS", StageState::Err, "✗ failed"),
-        Some("running") => Stage::new("CHECKS", StageState::Warn, "Running"),
+        Some("passed") => Stage::new(
+            "CHECKS",
+            if job.tests_touched { StageState::Warn } else { StageState::Ok },
+            if job.tests_touched { "✓ PASS · tests" } else { "✓ passed" },
+        ),
+        Some("failed") | Some("timeout") | Some("error") => Stage::new("CHECKS", StageState::Err, "✗ failed"),
+        Some("running") | Some("pending") => Stage::new("CHECKS", StageState::Warn, "Running"),
+        Some("cancelled") | Some("skipped") | Some("superseded") | Some("interrupted") => {
+            Stage::new("CHECKS", StageState::Skip, job.verify_status.as_deref().unwrap_or("skipped"))
+        }
         _ if job.verify_command.is_some() => Stage::new("CHECKS", StageState::Warn, "Pending"),
         _ => Stage::new("CHECKS", StageState::Skip, "—"),
     };
@@ -394,9 +475,11 @@ fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Ton
         let summary_up = pr.result_summary.as_deref().unwrap_or("").to_ascii_uppercase();
         if pr.status == "running" || pr.status == "queued" {
             Stage::new("REVIEW", StageState::Warn, format!("{} · {}", short, pr.status))
-        } else if pr.status == "failed" || summary_up.contains("REQUEST_CHANGES") || summary_up.contains("REJECT") {
+        } else if pr.status == "failed" {
+            Stage::new("REVIEW", StageState::Err, format!("{} · Failed", short))
+        } else if summary_up.contains("REQUEST_CHANGES") || summary_up.contains("VERDICT: REJECT") {
             Stage::new("REVIEW", StageState::Err, format!("{} · Changes", short))
-        } else if summary_up.contains("APPROVE") {
+        } else if summary_up.contains("VERDICT: APPROVE") || summary_up.starts_with("APPROVE") {
             Stage::new("REVIEW", StageState::Ok, format!("{} · Approve", short))
         } else {
             Stage::new("REVIEW", StageState::Done, format!("{} · Done", short))
@@ -405,12 +488,32 @@ fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Ton
         Stage::new("REVIEW", StageState::Skip, "—")
     };
 
-    // Crucial Opus nuance: worktree_status == "ready_for_review" is set even if verify failed!
+    // Crucial nuance: worktree_status == "ready_for_review" is set even if verify failed!
     let wt = job.worktree_status.as_deref().unwrap_or("");
-    let verify_failed = job.verify_status.as_deref() == Some("failed");
+    let verify_failed = matches!(job.verify_status.as_deref(), Some("failed" | "timeout" | "error"));
     let verify_passed = job.verify_status.as_deref() == Some("passed");
 
-    if job.status == "failed" {
+    if job.status == "ambiguous_review_required" {
+        (
+            "Worker crashed mid-run — human review required".into(),
+            "AMBIGUOUS".into(),
+            Tone::Err,
+            edit_stage,
+            checks_stage,
+            review_stage,
+            true,
+        )
+    } else if job.status == "failed" && job.error_code.as_deref() == Some("CROSS_OS_INTERRUPTED") {
+        (
+            "Interrupted on other OS before sync".into(),
+            "INTERRUPTED".into(),
+            Tone::Warn,
+            edit_stage,
+            checks_stage,
+            review_stage,
+            false,
+        )
+    } else if job.status == "failed" {
         (
             "Job failed — inspect error".into(),
             "FAILED".into(),
@@ -430,11 +533,25 @@ fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Ton
             review_stage,
             true,
         )
+    } else if wt == "ready_for_review" && verify_passed && job.verify_command_trusted {
+        (
+            if job.tests_touched {
+                "Ready for your decision · tests touched".into()
+            } else {
+                "Ready for your decision".into()
+            },
+            if job.tests_touched { "MERGE? ⚠".into() } else { "MERGE ✓".into() },
+            if job.tests_touched { Tone::Warn } else { Tone::Ok },
+            edit_stage,
+            checks_stage,
+            review_stage,
+            true,
+        )
     } else if wt == "ready_for_review" && verify_passed {
         (
-            "Ready for your decision".into(),
-            "MERGE?".into(),
-            Tone::Ok,
+            "Ready for review (agent-chosen check — not trusted workspace command)".into(),
+            "MERGE? (agent check)".into(),
+            Tone::Warn,
             edit_stage,
             checks_stage,
             review_stage,
@@ -443,14 +560,14 @@ fn plain_job_status(job: &RawJob, peer: Option<&RawJob>) -> (String, String, Ton
     } else if wt == "ready_for_review" {
         (
             "Ready for review (unverified)".into(),
-            "MERGE?".into(),
+            "MERGE? (unverified)".into(),
             Tone::Warn,
             edit_stage,
             checks_stage,
             review_stage,
             true,
         )
-    } else if wt == "merged" {
+    } else if wt == "merged" || wt == "merged_kept" {
         (
             "Merged to workspace".into(),
             "MERGED".into(),
@@ -711,6 +828,10 @@ struct RawDatabaseDump {
     leases: Vec<RawLease>,
     decisions: Vec<RawDecision>,
     evidence: Vec<RawEvidence>,
+    all_sealed_review_ids: HashSet<String>,
+    pulse_last_substantive_at: Option<String>,
+    pulse_stale_after_hours: i64,
+    pulse_verify_command: Option<String>,
 }
 
 fn resolve_workspace_id_from_list(workspaces: &[WorkspaceInfo], filter: Option<&str>) -> Option<String> {
@@ -746,7 +867,7 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
     )
     .map_err(|e| format!("Failed to open {} read-only: {}", db_path.display(), e))?;
 
-    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000;");
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000; BEGIN DEFERRED;");
 
     let mut workspaces = Vec::new();
     {
@@ -809,14 +930,47 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
         }
     }
 
-    // Threads
-    let mut threads = Vec::new();
+    // Workspace Pulse from v_workspace_activity (v7 view, graceful fallback if pre-v7)
+    let mut pulse_last_substantive_at: Option<String> = None;
+    let mut pulse_stale_after_hours: i64 = 72;
+    let mut pulse_verify_command: Option<String> = None;
     {
         let sql = format!(
-            "SELECT id, workspace_id, title, created_by, updated_at FROM threads {} ORDER BY updated_at DESC LIMIT 40",
+            "SELECT last_substantive_at, stale_after_hours, verify_command FROM v_workspace_activity {} ORDER BY last_substantive_at DESC LIMIT 1",
             ws_clause("workspace_id")
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(Option<String>, i64, Option<String>)> {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            };
+            let iter = if let Some(ref wid) = selected_workspace_id {
+                stmt.query_map([wid], map_row)
+            } else {
+                stmt.query_map([], map_row)
+            };
+            if let Ok(mut rows) = iter {
+                if let Some(Ok((ts, stale_h, vcmd))) = rows.next() {
+                    pulse_last_substantive_at = ts;
+                    pulse_stale_after_hours = stale_h;
+                    pulse_verify_command = vcmd;
+                }
+            }
+        }
+    }
+
+    // Threads — classify via shared v_thread_temporal BEFORE limiting so live/needs items never drop off
+    let mut threads = Vec::new();
+    {
+        let view_sql = format!(
+            "SELECT id, workspace_id, title, created_by, last_substantive_at, temporal_bucket, \
+             hours_behind_workspace, has_conclusion, is_settled_consult \
+             FROM v_thread_temporal {} \
+             ORDER BY CASE temporal_bucket WHEN 'needs' THEN 0 WHEN 'live' THEN 1 WHEN 'done' THEN 2 ELSE 3 END, \
+             last_substantive_at DESC LIMIT 80",
+            ws_clause("workspace_id")
+        );
+        let mut loaded_from_view = false;
+        if let Ok(mut stmt) = conn.prepare(&view_sql) {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawThread> {
                 Ok(RawThread {
                     id: r.get(0)?,
@@ -824,6 +978,10 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
                     title: r.get(2)?,
                     created_by: r.get(3)?,
                     updated_at: r.get(4)?,
+                    temporal_bucket: r.get(5)?,
+                    hours_behind: r.get::<_, Option<f64>>(6)?.unwrap_or(0.0),
+                    has_conclusion: r.get::<_, i64>(7)? != 0,
+                    is_settled_consult: r.get::<_, i64>(8)? != 0,
                 })
             };
             let iter = if let Some(ref wid) = selected_workspace_id {
@@ -833,19 +991,49 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
             };
             if let Ok(rows) = iter {
                 threads.extend(rows.flatten());
+                loaded_from_view = true;
+            }
+        }
+        if !loaded_from_view {
+            let fallback_sql = format!(
+                "SELECT id, workspace_id, title, created_by, updated_at FROM threads {} ORDER BY updated_at DESC LIMIT 80",
+                ws_clause("workspace_id")
+            );
+            if let Ok(mut stmt) = conn.prepare(&fallback_sql) {
+                let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawThread> {
+                    Ok(RawThread {
+                        id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        title: r.get(2)?,
+                        created_by: r.get(3)?,
+                        updated_at: r.get(4)?,
+                        temporal_bucket: "live".into(),
+                        hours_behind: 0.0,
+                        has_conclusion: false,
+                        is_settled_consult: false,
+                    })
+                };
+                let iter = if let Some(ref wid) = selected_workspace_id {
+                    stmt.query_map([wid], map_row)
+                } else {
+                    stmt.query_map([], map_row)
+                };
+                if let Ok(rows) = iter {
+                    threads.extend(rows.flatten());
+                }
             }
         }
     }
 
-    // Messages (only visible messages; never leak sealed blind-review submission messages!)
+    // Messages (newest 400 visible messages, reversed to chronological order; never leak sealed blind reviews!)
     let mut messages = Vec::new();
     {
         let sql = if selected_workspace_id.is_some() {
             "SELECT id, thread_id, parent_message_id, sender, subject, body, priority, kind, created_at \
-             FROM messages WHERE workspace_id = ?1 AND visibility_state = 'visible' ORDER BY created_at ASC LIMIT 250"
+             FROM messages WHERE workspace_id = ?1 AND visibility_state = 'visible' ORDER BY created_at DESC LIMIT 400"
         } else {
             "SELECT id, thread_id, parent_message_id, sender, subject, body, priority, kind, created_at \
-             FROM messages WHERE visibility_state = 'visible' ORDER BY created_at ASC LIMIT 250"
+             FROM messages WHERE visibility_state = 'visible' ORDER BY created_at DESC LIMIT 400"
         };
         if let Ok(mut stmt) = conn.prepare(sql) {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawMessage> {
@@ -870,19 +1058,25 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
                 messages.extend(rows.flatten());
             }
         }
+        messages.reverse();
     }
 
-    // Open / active tasks
+    // Tasks — classify via shared v_task_temporal (includes live, blocked, stale, AND recently completed tasks!)
     let mut tasks = Vec::new();
     {
-        let sql = if selected_workspace_id.is_some() {
-            "SELECT id, workspace_id, title, description, status, priority, created_by, owner, blocked_reason, updated_at \
-             FROM tasks WHERE workspace_id = ?1 AND status NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC LIMIT 40"
-        } else {
-            "SELECT id, workspace_id, title, description, status, priority, created_by, owner, blocked_reason, updated_at \
-             FROM tasks WHERE status NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC LIMIT 40"
-        };
-        if let Ok(mut stmt) = conn.prepare(sql) {
+        let view_sql = format!(
+            "SELECT id, workspace_id, title, description, status, priority, created_by, owner, \
+             blocked_reason, resolution_summary, updated_at, assurance_level, verified_sha, \
+             check_status, check_command, check_exit_code, check_tests_touched, peer_verdict, \
+             peer_reviewer, completed_at, completed_by, open_major_objections, active_edit_jobs, \
+             failed_verify_jobs, has_contradiction, hours_behind_workspace, temporal_bucket \
+             FROM v_task_temporal {} \
+             ORDER BY CASE temporal_bucket WHEN 'needs' THEN 0 WHEN 'live' THEN 1 WHEN 'done' THEN 2 ELSE 3 END, \
+             updated_at DESC LIMIT 80",
+            ws_clause("workspace_id")
+        );
+        let mut loaded_from_view = false;
+        if let Ok(mut stmt) = conn.prepare(&view_sql) {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawTask> {
                 Ok(RawTask {
                     id: r.get(0)?,
@@ -894,7 +1088,24 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
                     created_by: r.get(6)?,
                     owner: r.get(7)?,
                     blocked_reason: r.get(8)?,
-                    updated_at: r.get(9)?,
+                    resolution_summary: r.get(9)?,
+                    updated_at: r.get(10)?,
+                    assurance_level: r.get::<_, Option<String>>(11)?.unwrap_or_else(|| "none".into()),
+                    verified_sha: r.get(12)?,
+                    check_status: r.get(13)?,
+                    check_command: r.get(14)?,
+                    check_exit_code: r.get(15)?,
+                    check_tests_touched: r.get::<_, i64>(16).unwrap_or(0) != 0,
+                    peer_verdict: r.get(17)?,
+                    peer_reviewer: r.get(18)?,
+                    completed_at: r.get(19)?,
+                    completed_by: r.get(20)?,
+                    open_major_objections: r.get::<_, i64>(21).unwrap_or(0),
+                    active_edit_jobs: r.get::<_, i64>(22).unwrap_or(0),
+                    failed_verify_jobs: r.get::<_, i64>(23).unwrap_or(0),
+                    has_contradiction: r.get::<_, i64>(24).unwrap_or(0) != 0,
+                    hours_behind: r.get::<_, Option<f64>>(25)?.unwrap_or(0.0),
+                    temporal_bucket: r.get(26)?,
                 })
             };
             let iter = if let Some(ref wid) = selected_workspace_id {
@@ -904,24 +1115,84 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
             };
             if let Ok(rows) = iter {
                 tasks.extend(rows.flatten());
+                loaded_from_view = true;
+            }
+        }
+        if !loaded_from_view {
+            let fallback_sql = if selected_workspace_id.is_some() {
+                "SELECT id, workspace_id, title, description, status, priority, created_by, owner, blocked_reason, resolution_summary, updated_at \
+                 FROM tasks WHERE workspace_id = ?1 ORDER BY updated_at DESC LIMIT 60"
+            } else {
+                "SELECT id, workspace_id, title, description, status, priority, created_by, owner, blocked_reason, resolution_summary, updated_at \
+                 FROM tasks ORDER BY updated_at DESC LIMIT 60"
+            };
+            if let Ok(mut stmt) = conn.prepare(fallback_sql) {
+                let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawTask> {
+                    let st: String = r.get(4)?;
+                    let bucket = if st == "completed" || st == "cancelled" {
+                        "done"
+                    } else if st == "blocked" {
+                        "needs"
+                    } else {
+                        "live"
+                    };
+                    Ok(RawTask {
+                        id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        title: r.get(2)?,
+                        description: r.get(3)?,
+                        status: st.clone(),
+                        priority: r.get(5)?,
+                        created_by: r.get(6)?,
+                        owner: r.get(7)?,
+                        blocked_reason: r.get(8)?,
+                        resolution_summary: r.get(9)?,
+                        updated_at: r.get(10)?,
+                        assurance_level: if st == "completed" { "claimed".into() } else { "none".into() },
+                        verified_sha: None,
+                        check_status: None,
+                        check_command: None,
+                        check_exit_code: None,
+                        check_tests_touched: false,
+                        peer_verdict: None,
+                        peer_reviewer: None,
+                        completed_at: None,
+                        completed_by: None,
+                        open_major_objections: 0,
+                        active_edit_jobs: 0,
+                        failed_verify_jobs: 0,
+                        has_contradiction: false,
+                        hours_behind: 0.0,
+                        temporal_bucket: bucket.into(),
+                    })
+                };
+                let iter = if let Some(ref wid) = selected_workspace_id {
+                    stmt.query_map([wid], map_row)
+                } else {
+                    stmt.query_map([], map_row)
+                };
+                if let Ok(rows) = iter {
+                    tasks.extend(rows.flatten());
+                }
             }
         }
     }
 
-    // Dispatch jobs (tolerant if older DB lacks v5 columns)
+    // Dispatch jobs (v7 columns with fallback if older DB)
     let mut jobs = Vec::new();
     {
-        let sql = format!(
-            "SELECT id, workspace_id, requested_by, target_agent, job_type, status, thread_id, task_id, \
-             model, effort, prompt, result_summary, error_message, worktree_branch, worktree_status, \
+        let sql_v7 = format!(
+            "SELECT id, workspace_id, requested_by, target_agent, job_type, status, thread_id, review_request_id, task_id, \
+             model, effort, prompt, result_summary, error_code, error_message, worktree_branch, worktree_status, \
              changed_files_json, diff_summary, diff_patch, verify_command, verify_exit_code, verify_status, \
-             verify_output, reviewed_edit_job_id, updated_at \
-             FROM dispatch_jobs {} ORDER BY updated_at DESC LIMIT 40",
+             verify_output, reviewed_edit_job_id, tests_touched, verify_command_trusted, verify_sha, updated_at \
+             FROM dispatch_jobs {} ORDER BY updated_at DESC LIMIT 80",
             ws_clause("workspace_id")
         );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
+        let mut loaded_v7 = false;
+        if let Ok(mut stmt) = conn.prepare(&sql_v7) {
             let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawJob> {
-                let changed_json: String = r.get::<_, Option<String>>(15)?.unwrap_or_else(|| "[]".into());
+                let changed_json: String = r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into());
                 Ok(RawJob {
                     id: r.get(0)?,
                     workspace_id: r.get(1)?,
@@ -930,23 +1201,28 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
                     job_type: r.get(4)?,
                     status: r.get(5)?,
                     thread_id: r.get(6)?,
-                    task_id: r.get(7)?,
-                    model: r.get(8)?,
-                    effort: r.get(9)?,
-                    prompt: r.get(10)?,
-                    result_summary: r.get(11)?,
-                    error_message: r.get(12)?,
-                    worktree_branch: r.get(13)?,
-                    worktree_status: r.get(14)?,
+                    review_request_id: r.get(7)?,
+                    task_id: r.get(8)?,
+                    model: r.get(9)?,
+                    effort: r.get(10)?,
+                    prompt: r.get(11)?,
+                    result_summary: r.get(12)?,
+                    error_code: r.get(13)?,
+                    error_message: r.get(14)?,
+                    worktree_branch: r.get(15)?,
+                    worktree_status: r.get(16)?,
                     changed_files: parse_json_strings(&changed_json),
-                    diff_summary: r.get(16)?,
-                    diff_patch: r.get(17)?,
-                    verify_command: r.get(18)?,
-                    verify_exit_code: r.get(19)?,
-                    verify_status: r.get(20)?,
-                    verify_output: r.get(21)?,
-                    reviewed_edit_job_id: r.get(22)?,
-                    updated_at: r.get(23)?,
+                    diff_summary: r.get(18)?,
+                    diff_patch: r.get(19)?,
+                    verify_command: r.get(20)?,
+                    verify_exit_code: r.get(21)?,
+                    verify_status: r.get(22)?,
+                    verify_output: r.get(23)?,
+                    reviewed_edit_job_id: r.get(24)?,
+                    tests_touched: r.get::<_, i64>(25).unwrap_or(0) != 0,
+                    verify_command_trusted: r.get::<_, i64>(26).unwrap_or(0) != 0,
+                    verify_sha: r.get(27)?,
+                    updated_at: r.get(28)?,
                 })
             };
             let iter = if let Some(ref wid) = selected_workspace_id {
@@ -956,6 +1232,61 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
             };
             if let Ok(rows) = iter {
                 jobs.extend(rows.flatten());
+                loaded_v7 = true;
+            }
+        }
+        if !loaded_v7 {
+            let sql = format!(
+                "SELECT id, workspace_id, requested_by, target_agent, job_type, status, thread_id, review_request_id, task_id, \
+                 model, effort, prompt, result_summary, error_message, worktree_branch, worktree_status, \
+                 changed_files_json, diff_summary, diff_patch, verify_command, verify_exit_code, verify_status, \
+                 verify_output, reviewed_edit_job_id, updated_at \
+                 FROM dispatch_jobs {} ORDER BY updated_at DESC LIMIT 60",
+                ws_clause("workspace_id")
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<RawJob> {
+                    let changed_json: String = r.get::<_, Option<String>>(16)?.unwrap_or_else(|| "[]".into());
+                    Ok(RawJob {
+                        id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        requested_by: r.get(2)?,
+                        target_agent: r.get(3)?,
+                        job_type: r.get(4)?,
+                        status: r.get(5)?,
+                        thread_id: r.get(6)?,
+                        review_request_id: r.get(7)?,
+                        task_id: r.get(8)?,
+                        model: r.get(9)?,
+                        effort: r.get(10)?,
+                        prompt: r.get(11)?,
+                        result_summary: r.get(12)?,
+                        error_code: None,
+                        error_message: r.get(13)?,
+                        worktree_branch: r.get(14)?,
+                        worktree_status: r.get(15)?,
+                        changed_files: parse_json_strings(&changed_json),
+                        diff_summary: r.get(17)?,
+                        diff_patch: r.get(18)?,
+                        verify_command: r.get(19)?,
+                        verify_exit_code: r.get(20)?,
+                        verify_status: r.get(21)?,
+                        verify_output: r.get(22)?,
+                        reviewed_edit_job_id: r.get(23)?,
+                        tests_touched: false,
+                        verify_command_trusted: false,
+                        verify_sha: None,
+                        updated_at: r.get(24)?,
+                    })
+                };
+                let iter = if let Some(ref wid) = selected_workspace_id {
+                    stmt.query_map([wid], map_row)
+                } else {
+                    stmt.query_map([], map_row)
+                };
+                if let Ok(rows) = iter {
+                    jobs.extend(rows.flatten());
+                }
             }
         }
     }
@@ -1239,7 +1570,31 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
         }
     }
 
-    // Explicit drop guarantees the SQLite handle is closed before snapshot assembly.
+    // Unbounded list of ALL sealed review IDs (no LIMIT 30) so old sealed reviews never leak via newer dispatch_jobs!
+    let mut all_sealed_review_ids: HashSet<String> = HashSet::new();
+    {
+        let sql = if selected_workspace_id.is_some() {
+            "SELECT id FROM review_requests WHERE workspace_id = ?1 AND visibility_state = 'sealed'"
+        } else {
+            "SELECT id FROM review_requests WHERE visibility_state = 'sealed'"
+        };
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            let map_row = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
+            let iter = if let Some(ref wid) = selected_workspace_id {
+                stmt.query_map([wid], map_row)
+            } else {
+                stmt.query_map([], map_row)
+            };
+            if let Ok(rows) = iter {
+                for id in rows.flatten() {
+                    all_sealed_review_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    // Close read transaction & drop handle before snapshot assembly.
+    let _ = conn.execute_batch("COMMIT;");
     drop(conn);
 
     Ok(RawDatabaseDump {
@@ -1258,17 +1613,40 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
         leases,
         decisions,
         evidence,
+        all_sealed_review_ids,
+        pulse_last_substantive_at,
+        pulse_stale_after_hours,
+        pulse_verify_command,
     })
 }
 
 fn build_snapshot(
-    raw: RawDatabaseDump,
+    mut raw: RawDatabaseDump,
     captured_at: String,
     worker_pid: Option<u32>,
     worker_alive: bool,
     sync_gen: Option<i64>,
     sync_action: Option<String>,
 ) -> WatchSnapshot {
+    // Redact result_summary on any dispatch_job tied to ANY sealed blind review (unbounded) so sealed verdicts NEVER leak!
+    let mut sealed_review_ids: HashSet<String> = raw.all_sealed_review_ids.clone();
+    for r in &raw.reviews {
+        if r.visibility_state == "sealed" {
+            sealed_review_ids.insert(r.id.clone());
+        }
+    }
+    if !sealed_review_ids.is_empty() {
+        for j in &mut raw.jobs {
+            if j.review_request_id
+                .as_deref()
+                .map(|rid| sealed_review_ids.contains(rid))
+                .unwrap_or(false)
+            {
+                j.result_summary = Some("Sealed blind-review submission — hidden until reveal.".into());
+            }
+        }
+    }
+
     let ws_names: HashMap<String, String> = raw
         .workspaces
         .iter()
@@ -1641,6 +2019,7 @@ fn build_snapshot(
                 "dispatch_result" => ("RESULT", Tone::Purp),
                 "review_digest" => ("DIGEST", Tone::Warn),
                 "handoff" => ("HANDOFF", Tone::Ok),
+                "conclusion" => ("CONCLUSION", Tone::Ok),
                 _ => ("MSG", Tone::Info),
             };
             let headline = truncate_str(m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&m.body), 90);
@@ -1664,12 +2043,9 @@ fn build_snapshot(
             });
         }
 
-        // Linked evidence snippets
+        // Linked evidence snippets (never fabricate CHECKS stage from non-worker agent evidence)
         for ev in raw.evidence.iter().filter(|e| e.thread_id.as_deref() == Some(th.id.as_str())) {
             claimed_evidence.insert(ev.id.clone());
-            if checks_stage.state == StageState::Skip {
-                checks_stage = Stage::new("CHECKS", StageState::Done, ev.id.chars().take(8).collect::<String>());
-            }
             nodes.push(TreeNode {
                 id: format!("ev:{}", ev.id),
                 depth: 1,
@@ -1703,6 +2079,50 @@ fn build_snapshot(
         // Ensure first node has depth 0
         nodes[0].depth = 0;
 
+        let mut th_bucket = th.temporal_bucket.clone();
+        if needs_you {
+            th_bucket = "needs".into();
+        }
+        let th_is_done = th_bucket == "done" || (!needs_you && (th.has_conclusion || th.is_settled_consult));
+        let th_is_stale = !needs_you && !th_is_done && th_bucket == "stale";
+        let th_is_active = !th_is_done && !th_is_stale;
+
+        if th_is_done {
+            if th.has_conclusion {
+                status_badge = "SETTLED".into();
+                status_tone = Tone::Muted;
+                plain_status = "Concluded thread".into();
+                you_stage = Stage::new("YOU", StageState::Done, "Settled");
+            } else if th.is_settled_consult {
+                status_badge = "SETTLED".into();
+                status_tone = Tone::Muted;
+                plain_status = "Consult answered · settled".into();
+                you_stage = Stage::new("YOU", StageState::Done, "Settled");
+            }
+        } else if th_is_stale {
+            status_badge = "STALE".into();
+            status_tone = Tone::Muted;
+            plain_status = format!("Stale ({:.0}h behind workspace activity)", th.hours_behind);
+            you_stage = Stage::new("YOU", StageState::Skip, "Stale");
+        }
+
+        let th_proof = if th_is_done || th_is_stale || th.hours_behind >= 1.0 {
+            Some(ProofSummary {
+                temporal_bucket: if th_is_done {
+                    "done".into()
+                } else if th_is_stale {
+                    "stale".into()
+                } else {
+                    th_bucket.clone()
+                },
+                hours_behind: th.hours_behind,
+                assurance_level: if th.has_conclusion { "claimed".into() } else { "none".into() },
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+
         strips.push(ThreadStrip {
             id: format!("thr:{}", th.id),
             workspace_id: th.workspace_id.clone(),
@@ -1721,75 +2141,274 @@ fn build_snapshot(
             doc_links: vec![],
             needs_you,
             has_dispute,
-            is_active: true,
+            is_active: th_is_active,
+            is_done: th_is_done,
+            is_stale: th_is_stale,
             is_handoff,
-            sort_rank: if needs_you { 0 } else { 1 },
+            temporal_bucket: if th_is_done {
+                "done".into()
+            } else if th_is_stale {
+                "stale".into()
+            } else {
+                th_bucket
+            },
+            proof: th_proof,
+            sort_rank: if needs_you { 0 } else if th_is_active { 1 } else if th_is_done { 3 } else { 4 },
             sort_ts: latest_ts,
             nodes,
         });
     }
 
-    // 2. Open / Active Tasks (with linked jobs & evidence nested underneath)
+    // 2. Tasks (live, blocked, stale, AND recently completed with verified/claimed proof)
+    let mut ancestry_cache: HashMap<(PathBuf, String), Option<bool>> = HashMap::new();
     for tk in &raw.tasks {
-        let mut nodes = Vec::new();
-        let mut needs_you = tk.status == "blocked";
-        let mut edit_stage = Stage::new("EDIT", StageState::Skip, "—");
-        let mut checks_stage = Stage::new("CHECKS", StageState::Skip, "—");
-        let mut review_stage = Stage::new("REVIEW", StageState::Skip, "—");
-        let mut you_stage = if tk.status == "blocked" {
-            Stage::new("YOU", StageState::Action, "Unblock")
-        } else {
-            Stage::new("YOU", StageState::Skip, "Watch")
-        };
-        let mut plain_status = match tk.status.as_str() {
-            "blocked" => tk
-                .blocked_reason
-                .as_deref()
-                .map(|r| format!("Blocked: {}", truncate_str(r, 48)))
-                .unwrap_or_else(|| "Task blocked — needs attention".into()),
-            "in_progress" => format!("In progress ({})", tk.owner.as_deref().unwrap_or("unassigned")),
-            "assigned" => format!("Assigned to {}", tk.owner.as_deref().unwrap_or("agent")),
-            _ => format!("Open task ({})", tk.priority),
-        };
-        let mut status_badge = match tk.status.as_str() {
-            "blocked" => "BLOCKED",
-            "in_progress" => "ACTIVE",
-            "assigned" => "ASSIGNED",
-            _ => "TASK",
+        let ws_path = workspace_path_for(&tk.workspace_id);
+        let in_current_head = tk.verified_sha.as_ref().and_then(|sha| {
+            let key = (ws_path.clone(), sha.clone());
+            *ancestry_cache
+                .entry(key)
+                .or_insert_with(|| is_commit_ancestor(&ws_path, sha))
+        });
+
+        let mut contradictions: Vec<String> = Vec::new();
+        if tk.open_major_objections > 0 {
+            contradictions.push(format!("{} open major+ objection(s)", tk.open_major_objections));
         }
-        .to_string();
-        let mut status_tone = match tk.status.as_str() {
-            "blocked" => Tone::Err,
-            "in_progress" => Tone::Ok,
-            "assigned" => Tone::Info,
-            _ => Tone::Muted,
+        if tk.active_edit_jobs > 0 {
+            contradictions.push(format!("{} active/unmerged edit branch(es)", tk.active_edit_jobs));
+        }
+        if tk.failed_verify_jobs > 0 {
+            contradictions.push(format!("{} unresolved failed verification job(s)", tk.failed_verify_jobs));
+        }
+        if matches!(tk.check_status.as_deref(), Some("failed" | "timeout" | "error")) {
+            let ec = tk.check_exit_code.map(|c| format!(" (exit {})", c)).unwrap_or_default();
+            contradictions.push(format!(
+                "Worker check {}{}",
+                tk.check_status.as_deref().unwrap_or("failed"),
+                ec
+            ));
+        }
+        if matches!(tk.peer_verdict.as_deref(), Some("request_changes" | "reject")) {
+            contradictions.push(format!(
+                "Peer review {} by {}",
+                tk.peer_verdict.as_deref().unwrap_or("rejected"),
+                tk.peer_reviewer.as_deref().unwrap_or("peer")
+            ));
+        }
+
+        let tk_has_contradiction = tk.has_contradiction || !contradictions.is_empty();
+        let tk_is_done = (tk.status == "completed" && !tk_has_contradiction) || tk.status == "cancelled";
+        let mut needs_you = (tk.status != "cancelled") && (tk.status == "blocked" || tk_has_contradiction);
+        let tk_is_stale = !tk_is_done && !needs_you && tk.temporal_bucket == "stale";
+        let tk_is_active = !tk_is_done && !tk_is_stale;
+
+        let mut nodes = Vec::new();
+        let mut edit_stage = Stage::new("EDIT", StageState::Skip, "—");
+        let checks_stage = match tk.check_status.as_deref() {
+            Some("passed") => {
+                if in_current_head == Some(false) {
+                    Stage::new("CHECKS", StageState::Warn, "PASS (off-HEAD)")
+                } else if tk.check_tests_touched {
+                    Stage::new("CHECKS", StageState::Warn, "✓ PASS ⚠ tests")
+                } else {
+                    Stage::new("CHECKS", StageState::Ok, "✓ PASS")
+                }
+            }
+            Some("failed") | Some("timeout") | Some("error") => Stage::new("CHECKS", StageState::Err, "✗ FAIL"),
+            Some("pending") => Stage::new("CHECKS", StageState::Warn, "Verifying…"),
+            _ if tk_is_done => Stage::new("CHECKS", StageState::Skip, "none"),
+            _ => Stage::new("CHECKS", StageState::Skip, "—"),
+        };
+        let mut review_stage = match tk.peer_verdict.as_deref() {
+            Some("approve") | Some("approve_with_comments") => Stage::new(
+                "REVIEW",
+                StageState::Ok,
+                format!(
+                    "{} · Approve",
+                    tk.peer_reviewer
+                        .as_deref()
+                        .map(|r| ActorKey::from_actor(r).short_label(r))
+                        .unwrap_or_else(|| "Peer".into())
+                ),
+            ),
+            Some("request_changes") | Some("reject") => Stage::new(
+                "REVIEW",
+                StageState::Err,
+                format!(
+                    "{} · Changes",
+                    tk.peer_reviewer
+                        .as_deref()
+                        .map(|r| ActorKey::from_actor(r).short_label(r))
+                        .unwrap_or_else(|| "Peer".into())
+                ),
+            ),
+            _ => Stage::new("REVIEW", StageState::Skip, "—"),
+        };
+
+        let short_sha: Option<String> = tk
+            .verified_sha
+            .as_deref()
+            .map(|s| s.chars().take(7).collect());
+
+        let (mut plain_status, mut status_badge, mut status_tone, mut you_stage) = if tk.status == "completed" && tk_has_contradiction {
+            (
+                contradictions
+                    .first()
+                    .map(|c| format!("Completed but contradicted: {}", truncate_str(c, 48)))
+                    .unwrap_or_else(|| "Completed task has active contradiction".into()),
+                "CONTRADICTED".into(),
+                Tone::Err,
+                Stage::new("YOU", StageState::Err, "Inspect"),
+            )
+        } else if tk.status == "completed" {
+            if tk.assurance_level == "verified" {
+                let sha_tag = short_sha.as_deref().unwrap_or("sha");
+                if in_current_head == Some(false) {
+                    (
+                        format!(
+                            "Verified @{} (not in this HEAD){}",
+                            sha_tag,
+                            if tk.check_tests_touched { " · tests touched" } else { "" }
+                        ),
+                        format!("VERIFIED @{} (off-HEAD)", sha_tag),
+                        Tone::Warn,
+                        Stage::new("YOU", StageState::Warn, "Pull/Merge"),
+                    )
+                } else if in_current_head.is_none() {
+                    (
+                        format!(
+                            "Verified @{} (HEAD unknown){}",
+                            sha_tag,
+                            if tk.check_tests_touched { " · tests touched" } else { "" }
+                        ),
+                        format!("VERIFIED @{} · HEAD?", sha_tag),
+                        Tone::Info,
+                        Stage::new("YOU", StageState::Done, "Done"),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Verified @{}{}",
+                            sha_tag,
+                            if tk.check_tests_touched { " · tests touched" } else { "" }
+                        ),
+                        format!("VERIFIED @{}", sha_tag),
+                        if tk.check_tests_touched { Tone::Warn } else { Tone::Ok },
+                        Stage::new("YOU", StageState::Done, "Done"),
+                    )
+                }
+            } else {
+                (
+                    format!(
+                        "Claimed done by {} (no worker verification)",
+                        tk.completed_by.as_deref().or(tk.owner.as_deref()).unwrap_or("agent")
+                    ),
+                    "CLAIMED".into(),
+                    Tone::Warn,
+                    Stage::new("YOU", StageState::Skip, "Unverified"),
+                )
+            }
+        } else if tk.status == "cancelled" {
+            (
+                "Cancelled".into(),
+                "CANCELLED".into(),
+                Tone::Muted,
+                Stage::new("YOU", StageState::Skip, "Closed"),
+            )
+        } else if tk.status == "blocked" || tk_has_contradiction {
+            (
+                tk.blocked_reason
+                    .as_deref()
+                    .map(|r| format!("Blocked: {}", truncate_str(r, 48)))
+                    .or_else(|| contradictions.first().map(|c| format!("Blocked: {}", truncate_str(c, 48))))
+                    .unwrap_or_else(|| "Task blocked — needs attention".into()),
+                "BLOCKED".into(),
+                Tone::Err,
+                Stage::new("YOU", StageState::Action, "Blocked"),
+            )
+        } else if tk_is_stale {
+            (
+                format!("Stale ({:.0}h behind workspace activity)", tk.hours_behind),
+                "STALE".into(),
+                Tone::Muted,
+                Stage::new("YOU", StageState::Skip, "Stale"),
+            )
+        } else if tk.status == "reopened" {
+            (
+                format!("Reopened ({})", tk.owner.as_deref().unwrap_or("unclaimed")),
+                "REOPENED".into(),
+                Tone::Warn,
+                Stage::new("YOU", StageState::Skip, "Watch"),
+            )
+        } else if tk.status == "in_progress" {
+            (
+                format!("In progress ({})", tk.owner.as_deref().unwrap_or("unassigned")),
+                "ACTIVE".into(),
+                Tone::Ok,
+                Stage::new("YOU", StageState::Skip, "Watch"),
+            )
+        } else if tk.status == "assigned" {
+            (
+                format!("Assigned to {}", tk.owner.as_deref().unwrap_or("agent")),
+                "ASSIGNED".into(),
+                Tone::Info,
+                Stage::new("YOU", StageState::Skip, "Watch"),
+            )
+        } else {
+            (
+                format!("Open task ({})", tk.priority),
+                "TASK".into(),
+                Tone::Muted,
+                Stage::new("YOU", StageState::Skip, "Watch"),
+            )
         };
         let mut cli_hint = format!("sift tasks history {}", tk.id);
         let mut branch: Option<String> = None;
 
+        let task_body = if let Some(ref br) = tk.blocked_reason {
+            format!("{}\n\nBlocked reason: {}", tk.description, br)
+        } else if let Some(ref res) = tk.resolution_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            format!("{}\n\n**Resolution:** {}", tk.description, res)
+        } else {
+            tk.description.clone()
+        };
+
         nodes.push(TreeNode {
             id: format!("tsk:{}", tk.id),
             depth: 0,
-            ts: short_ts(&tk.updated_at),
-            actor: tk.owner.clone().unwrap_or_else(|| tk.created_by.clone()),
-            actor_key: ActorKey::from_actor(tk.owner.as_deref().unwrap_or(&tk.created_by)),
+            ts: short_ts(tk.completed_at.as_deref().unwrap_or(&tk.updated_at)),
+            actor: tk
+                .completed_by
+                .clone()
+                .or_else(|| tk.owner.clone())
+                .unwrap_or_else(|| tk.created_by.clone()),
+            actor_key: ActorKey::from_actor(
+                tk.completed_by
+                    .as_deref()
+                    .or(tk.owner.as_deref())
+                    .unwrap_or(&tk.created_by),
+            ),
             kind: status_badge.clone(),
             tone: status_tone,
-            headline: truncate_str(&tk.description, 92),
-            body: if let Some(ref br) = tk.blocked_reason {
-                format!("{}\n\nBlocked reason: {}", tk.description, br)
-            } else {
-                tk.description.clone()
-            },
+            headline: truncate_str(
+                tk.resolution_summary
+                    .as_deref()
+                    .filter(|s| tk_is_done && !s.trim().is_empty())
+                    .unwrap_or(&tk.description),
+                92,
+            ),
+            body: task_body,
             cli_hint: cli_hint.clone(),
             diff_header: None,
             diff_lines: vec![],
             digest: None,
             evidence: None,
             doc_links: vec![],
-            is_unread: tk.status == "blocked",
+            is_unread: tk.status == "blocked" || tk_has_contradiction,
         });
 
+        // Jobs arrive newest-first: NEVER let older jobs overwrite authoritative task CHECKS or completed task badges!
+        let mut applied_latest_edit = false;
         for j in &raw.jobs {
             if j.task_id.as_deref() != Some(tk.id.as_str())
                 || claimed_jobs.contains(&j.id)
@@ -1805,19 +2424,27 @@ fn build_snapshot(
             if branch.is_none() {
                 branch = j.worktree_branch.clone();
             }
-            let (p_stat, badge, tone, e_st, c_st, r_st, j_needs) = plain_job_status(j, peer);
-            edit_stage = e_st;
-            checks_stage = c_st;
-            if r_st.state != StageState::Skip {
-                review_stage = r_st;
-            }
-            if j_needs {
-                needs_you = true;
-                plain_status = p_stat;
-                status_badge = badge;
-                status_tone = tone;
-                you_stage = Stage::new("YOU", if tone == Tone::Err { StageState::Err } else { StageState::Action }, "Ready");
-                cli_hint = format!("sift worker diff {} ; sift worker merge {}", j.id, j.id);
+            let (p_stat, badge, tone, e_st, _c_st, r_st, j_needs) = plain_job_status(j, peer);
+            if !applied_latest_edit && j.job_type == "workspace_edit" {
+                applied_latest_edit = true;
+                edit_stage = e_st;
+                if review_stage.state == StageState::Skip && r_st.state != StageState::Skip {
+                    review_stage = r_st;
+                }
+                if !tk_is_done && j_needs {
+                    needs_you = true;
+                    plain_status = p_stat;
+                    status_badge = badge;
+                    status_tone = tone;
+                    you_stage = Stage::new(
+                        "YOU",
+                        if tone == Tone::Err { StageState::Err } else { StageState::Action },
+                        if j.worktree_status.as_deref() == Some("ready_for_review") { "Ready" } else { "Inspect" },
+                    );
+                    if j.worktree_status.as_deref() == Some("ready_for_review") {
+                        cli_hint = format!("sift worker diff {} ; sift worker merge {}", j.id, j.id);
+                    }
+                }
             }
             nodes.extend(job_to_nodes(j, 1, peer));
         }
@@ -1827,9 +2454,6 @@ fn build_snapshot(
                 continue;
             }
             claimed_evidence.insert(ev.id.clone());
-            if checks_stage.state == StageState::Skip {
-                checks_stage = Stage::new("CHECKS", StageState::Done, ev.id.chars().take(8).collect::<String>());
-            }
             nodes.push(TreeNode {
                 id: format!("ev:{}", ev.id),
                 depth: 1,
@@ -1857,10 +2481,35 @@ fn build_snapshot(
             });
         }
 
+        let tk_proof = ProofSummary {
+            temporal_bucket: if tk_is_done {
+                "done".into()
+            } else if needs_you {
+                "needs".into()
+            } else if tk_is_stale {
+                "stale".into()
+            } else {
+                "live".into()
+            },
+            hours_behind: tk.hours_behind,
+            assurance_level: tk.assurance_level.clone(),
+            claimed_by: tk.completed_by.clone().or_else(|| tk.owner.clone()),
+            completed_at: tk.completed_at.as_deref().map(short_ts),
+            check_status: tk.check_status.clone(),
+            check_command: tk.check_command.clone(),
+            check_exit_code: tk.check_exit_code,
+            verified_sha: tk.verified_sha.clone(),
+            in_current_head,
+            tests_touched: tk.check_tests_touched,
+            peer_verdict: tk.peer_verdict.clone(),
+            peer_reviewer: tk.peer_reviewer.clone(),
+            contradictions,
+        };
+
         strips.push(ThreadStrip {
             id: format!("tsk:{}", tk.id),
             workspace_id: tk.workspace_id.clone(),
-            workspace_path: workspace_path_for(&tk.workspace_id),
+            workspace_path: ws_path,
             project_name: project_name(&tk.workspace_id),
             title: tk.title.clone(),
             plain_status,
@@ -1880,11 +2529,15 @@ fn build_snapshot(
             handoff_badge: None,
             doc_links: vec![],
             needs_you,
-            has_dispute: false,
-            is_active: tk.status == "in_progress" || tk.status == "assigned",
+            has_dispute: tk.open_major_objections > 0 || matches!(tk.peer_verdict.as_deref(), Some("request_changes" | "reject")),
+            is_active: tk_is_active,
+            is_done: tk_is_done,
+            is_stale: tk_is_stale,
             is_handoff: false,
-            sort_rank: if needs_you { 0 } else if tk.status == "in_progress" { 1 } else { 2 },
-            sort_ts: tk.updated_at.clone(),
+            temporal_bucket: tk_proof.temporal_bucket.clone(),
+            proof: Some(tk_proof),
+            sort_rank: if needs_you { 0 } else if tk_is_active { 1 } else if tk_is_done { 3 } else { 4 },
+            sort_ts: tk.completed_at.clone().unwrap_or_else(|| tk.updated_at.clone()),
             nodes,
         });
     }
@@ -1900,10 +2553,15 @@ fn build_snapshot(
             claimed_jobs.insert(pr.id.clone());
         }
         let (p_stat, badge, tone, e_st, c_st, r_st, j_needs) = plain_job_status(j, peer);
+        let j_done = !j_needs && matches!(j.status.as_str(), "completed" | "cancelled")
+            || (j.status == "failed" && j.error_code.as_deref() == Some("CROSS_OS_INTERRUPTED"));
+        let j_active = !j_done && (j.status == "running" || j.status == "queued" || j_needs);
         let you_st = if j_needs {
             Stage::new("YOU", if tone == Tone::Err { StageState::Err } else { StageState::Action }, if badge == "MERGE?" { "Ready" } else { "Inspect" })
+        } else if j_done {
+            Stage::new("YOU", StageState::Done, "Done")
         } else {
-            Stage::new("YOU", StageState::Skip, "Done")
+            Stage::new("YOU", StageState::Skip, "Watch")
         };
         let nodes = job_to_nodes(j, 0, peer);
         let cli_hint = nodes.first().map(|n| n.cli_hint.clone()).unwrap_or_else(|| "sift worker jobs".into());
@@ -1931,9 +2589,13 @@ fn build_snapshot(
             doc_links: vec![],
             needs_you: j_needs,
             has_dispute: false,
-            is_active: j.status == "running" || j.status == "queued" || j_needs,
+            is_active: j_active,
+            is_done: j_done,
+            is_stale: false,
             is_handoff: false,
-            sort_rank: if j_needs { 0 } else { 1 },
+            temporal_bucket: if j_needs { "needs" } else if j_done { "done" } else { "live" }.into(),
+            proof: None,
+            sort_rank: if j_needs { 0 } else if j_active { 1 } else { 3 },
             sort_ts: j.updated_at.clone(),
             nodes,
         });
@@ -1990,7 +2652,11 @@ fn build_snapshot(
             needs_you: false,
             has_dispute: false,
             is_active: true,
+            is_done: false,
+            is_stale: false,
             is_handoff: true,
+            temporal_bucket: "live".into(),
+            proof: None,
             sort_rank: 1,
             sort_ts: ho.created_at.clone(),
             nodes: vec![node],
@@ -2051,7 +2717,11 @@ fn build_snapshot(
             needs_you: false,
             has_dispute: false,
             is_active: true,
+            is_done: false,
+            is_stale: false,
             is_handoff: false,
+            temporal_bucket: "live".into(),
+            proof: None,
             sort_rank: 2,
             sort_ts: raw.leases[0].acquired_at.clone(),
             nodes: lease_nodes,
@@ -2152,8 +2822,12 @@ fn build_snapshot(
             needs_you: false,
             has_dispute: false,
             is_active: false,
+            is_done: true,
+            is_stale: false,
             is_handoff: false,
-            sort_rank: 3,
+            temporal_bucket: "done".into(),
+            proof: None,
+            sort_rank: 4,
             sort_ts: ts,
             nodes: ledger_nodes,
         });
@@ -2213,6 +2887,16 @@ fn build_snapshot(
     // Sort strips: rank ascending (Needs You first), then newest timestamp first
     strips.sort_by(|a, b| a.sort_rank.cmp(&b.sort_rank).then_with(|| b.sort_ts.cmp(&a.sort_ts)));
 
+    let pulse = WorkspacePulse {
+        last_substantive_at: raw.pulse_last_substantive_at.as_deref().map(short_ts),
+        stale_after_hours: raw.pulse_stale_after_hours,
+        verify_command: raw.pulse_verify_command,
+        live_count: strips.iter().filter(|s| s.is_active && !s.is_done && !s.is_stale).count(),
+        needs_count: strips.iter().filter(|s| s.needs_you).count(),
+        done_count: strips.iter().filter(|s| s.is_done).count(),
+        stale_count: strips.iter().filter(|s| s.is_stale).count(),
+    };
+
     WatchSnapshot {
         captured_at,
         workspaces: raw.workspaces,
@@ -2226,6 +2910,7 @@ fn build_snapshot(
         total_leases: raw.leases.len(),
         total_tasks: raw.tasks.len(),
         total_evidence: raw.evidence.len(),
+        pulse,
         db_error: None,
         is_demo: false,
     }
@@ -2251,6 +2936,10 @@ mod tests {
                 title: "Secret Blind Review".into(),
                 created_by: "antigravity".into(),
                 updated_at: "2026-12-31T19:00:00Z".into(),
+                temporal_bucket: "live".into(),
+                hours_behind: 0.0,
+                has_conclusion: false,
+                is_settled_consult: false,
             }],
             messages: vec![],
             tasks: vec![],
@@ -2283,6 +2972,10 @@ mod tests {
             leases: vec![],
             decisions: vec![],
             evidence: vec![],
+            all_sealed_review_ids: HashSet::new(),
+            pulse_last_substantive_at: Some("2026-12-31T19:02:00Z".into()),
+            pulse_stale_after_hours: 72,
+            pulse_verify_command: None,
         };
 
         let snap = build_snapshot(raw, "19:05".into(), None, false, None, None);
@@ -2307,11 +3000,13 @@ mod tests {
             job_type: "workspace_edit".into(),
             status: "completed".into(),
             thread_id: None,
+            review_request_id: None,
             task_id: None,
             model: Some("haiku".into()),
             effort: Some("low".into()),
             prompt: "Fix bug".into(),
             result_summary: Some("Done".into()),
+            error_code: None,
             error_message: None,
             worktree_branch: Some("sift/job_1".into()),
             worktree_status: Some("ready_for_review".into()),
@@ -2323,6 +3018,9 @@ mod tests {
             verify_status: Some("failed".into()),
             verify_output: Some("test failed".into()),
             reviewed_edit_job_id: None,
+            tests_touched: false,
+            verify_command_trusted: false,
+            verify_sha: None,
             updated_at: "2026-12-31T19:00:00Z".into(),
         };
         let (plain, badge, tone, _, _, _, needs) = plain_job_status(&job, None);
@@ -2330,6 +3028,168 @@ mod tests {
         assert_eq!(badge, "CHK FAIL");
         assert_eq!(tone, Tone::Err);
         assert!(needs);
+    }
+
+    #[test]
+    fn cross_os_interrupted_job_shows_interrupted_badge() {
+        let job = RawJob {
+            id: "job_os".into(),
+            workspace_id: "ws1".into(),
+            requested_by: "codex".into(),
+            target_agent: "claude".into(),
+            job_type: "read_only_review".into(),
+            status: "failed".into(),
+            thread_id: None,
+            review_request_id: None,
+            task_id: None,
+            model: None,
+            effort: None,
+            prompt: "Check DSP".into(),
+            result_summary: None,
+            error_code: Some("CROSS_OS_INTERRUPTED".into()),
+            error_message: Some("Job was still running on another OS".into()),
+            worktree_branch: None,
+            worktree_status: None,
+            changed_files: vec![],
+            diff_summary: None,
+            diff_patch: None,
+            verify_command: None,
+            verify_exit_code: None,
+            verify_status: None,
+            verify_output: None,
+            reviewed_edit_job_id: None,
+            tests_touched: false,
+            verify_command_trusted: false,
+            verify_sha: None,
+            updated_at: "2026-12-31T19:00:00Z".into(),
+        };
+        let (plain, badge, tone, _, _, _, needs) = plain_job_status(&job, None);
+        assert!(plain.contains("other OS"));
+        assert_eq!(badge, "INTERRUPTED");
+        assert_eq!(tone, Tone::Warn);
+        assert!(!needs);
+    }
+
+    #[test]
+    fn verified_vs_claimed_tasks_and_settled_threads_classify_truthfully() {
+        let raw = RawDatabaseDump {
+            workspaces: vec![WorkspaceInfo {
+                workspace_id: "ws1".into(),
+                project_name: "demo".into(),
+                workspace_path: "/nonexistent_demo_path".into(),
+            }],
+            selected_workspace_id: Some("ws1".into()),
+            active_agents: vec![],
+            threads: vec![RawThread {
+                id: "th_done".into(),
+                workspace_id: "ws1".into(),
+                title: "Settled Q&A".into(),
+                created_by: "codex".into(),
+                updated_at: "2026-12-31T19:00:00Z".into(),
+                temporal_bucket: "done".into(),
+                hours_behind: 2.0,
+                has_conclusion: true,
+                is_settled_consult: false,
+            }],
+            messages: vec![RawMessage {
+                id: "m1".into(),
+                thread_id: "th_done".into(),
+                parent_message_id: None,
+                sender: "claude".into(),
+                subject: None,
+                body: "Agreed on 2x oversampling.".into(),
+                priority: "normal".into(),
+                kind: "conclusion".into(),
+                created_at: "2026-12-31T19:00:00Z".into(),
+            }],
+            tasks: vec![
+                RawTask {
+                    id: "tsk_ver".into(),
+                    workspace_id: "ws1".into(),
+                    title: "Verified task".into(),
+                    description: "Fix clamp".into(),
+                    status: "completed".into(),
+                    priority: "normal".into(),
+                    created_by: "codex".into(),
+                    owner: Some("codex".into()),
+                    blocked_reason: None,
+                    resolution_summary: Some("Clamped gain".into()),
+                    updated_at: "2026-12-31T19:10:00Z".into(),
+                    assurance_level: "verified".into(),
+                    verified_sha: Some("4ee06ad9c2b1".into()),
+                    check_status: Some("passed".into()),
+                    check_command: Some("cargo test".into()),
+                    check_exit_code: Some(0),
+                    check_tests_touched: false,
+                    peer_verdict: Some("approve".into()),
+                    peer_reviewer: Some("claude".into()),
+                    completed_at: Some("2026-12-31T19:10:00Z".into()),
+                    completed_by: Some("codex".into()),
+                    open_major_objections: 0,
+                    active_edit_jobs: 0,
+                    failed_verify_jobs: 0,
+                    has_contradiction: false,
+                    hours_behind: 0.5,
+                    temporal_bucket: "done".into(),
+                },
+                RawTask {
+                    id: "tsk_clm".into(),
+                    workspace_id: "ws1".into(),
+                    title: "Claimed task".into(),
+                    description: "Docs tweak".into(),
+                    status: "completed".into(),
+                    priority: "normal".into(),
+                    created_by: "claude".into(),
+                    owner: Some("claude".into()),
+                    blocked_reason: None,
+                    resolution_summary: Some("Updated notes".into()),
+                    updated_at: "2026-12-31T19:08:00Z".into(),
+                    assurance_level: "claimed".into(),
+                    verified_sha: None,
+                    check_status: None,
+                    check_command: None,
+                    check_exit_code: None,
+                    check_tests_touched: false,
+                    peer_verdict: None,
+                    peer_reviewer: None,
+                    completed_at: Some("2026-12-31T19:08:00Z".into()),
+                    completed_by: Some("claude".into()),
+                    open_major_objections: 0,
+                    active_edit_jobs: 0,
+                    failed_verify_jobs: 0,
+                    has_contradiction: false,
+                    hours_behind: 0.6,
+                    temporal_bucket: "done".into(),
+                },
+            ],
+            jobs: vec![],
+            reviews: vec![],
+            submissions: vec![],
+            objections: vec![],
+            escalations: vec![],
+            handoffs: vec![],
+            leases: vec![],
+            decisions: vec![],
+            evidence: vec![],
+            all_sealed_review_ids: HashSet::new(),
+            pulse_last_substantive_at: Some("2026-12-31T19:10:00Z".into()),
+            pulse_stale_after_hours: 72,
+            pulse_verify_command: Some("cargo test".into()),
+        };
+
+        let snap = build_snapshot(raw, "19:12".into(), None, false, None, None);
+        assert_eq!(snap.pulse.done_count, 3);
+        assert_eq!(snap.pulse.live_count, 0);
+        assert_eq!(snap.pulse.verify_command.as_deref(), Some("cargo test"));
+
+        let by_id: HashMap<&str, &ThreadStrip> = snap.strips.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert_eq!(by_id["thr:th_done"].status_badge, "SETTLED");
+        assert!(by_id["thr:th_done"].is_done);
+        assert_eq!(by_id["thr:th_done"].nodes[0].kind, "CONCLUSION");
+        assert_eq!(by_id["tsk:tsk_ver"].status_badge, "VERIFIED @4ee06ad · HEAD?");
+        assert_eq!(by_id["tsk:tsk_ver"].status_tone, Tone::Info);
+        assert_eq!(by_id["tsk:tsk_clm"].status_badge, "CLAIMED");
+        assert_eq!(by_id["tsk:tsk_clm"].status_tone, Tone::Warn);
     }
 
     #[test]

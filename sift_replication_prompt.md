@@ -71,7 +71,7 @@ Each MCP client launches its own lightweight `sift-mcp` stdio server process. Al
   - Windows: `%LOCALAPPDATA%\sift\` (data & state) and `%APPDATA%\sift\` (config)
 - Restrictive permissions enforced everywhere: `0700` directories and `0600` files on POSIX (per-user profile NTFS ACLs on Windows), with jittered `PermissionError` retry on atomic `os.replace` writes for Windows multi-process concurrency
 - SQLite `PRAGMA busy_timeout` (default `5000ms`, always set **before** `PRAGMA journal_mode = WAL` with retry so concurrent cold-start processes never fail with `database is locked`), `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and transactional `BEGIN IMMEDIATE` writes with jittered retry on lock contention
-- Versioned, transactional SQL schema migrations (`001_initial.sql` through `006_evidence_snippets.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
+- Versioned, transactional SQL schema migrations (`001_initial.sql` through `007_verification_and_temporal_views.sql`, tracking `schema_migrations`, `PRAGMA user_version`, per-workspace `workspace_settings`, proof/assurance columns, and read-time temporal SQL views `v_workspace_activity`, `v_task_temporal`, and `v_thread_temporal`)
 - Online SQLite backup with SHA-256 manifest + verified atomic restore
 - Structured JSON logging strictly to `stderr` and/or log files — **never** write non-JSON-RPC output to `stdout` in `sift-mcp`
 - No Docker, Redis, PostgreSQL, cloud infrastructure, or network listener required
@@ -117,8 +117,9 @@ Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accu
 
 ### Task Management (9)
 - `create_task`, `assign_task`, `claim_task`, `update_task`, `list_tasks`, `complete_task`, `block_task`, `reopen_task`, `get_task_history`
-- Support dependencies, acceptance criteria, priorities, explicit ownership, and complete audit history.
+- Support dependencies, acceptance criteria, priorities, explicit ownership, proof epochs, and complete audit history.
 - `claim_task` must be **atomic** in SQLite (`BEGIN IMMEDIATE`): two concurrent agents attempting to claim the same task must never both succeed.
+- **Truthful completion & temporal orientation**: `update_task` cannot jump into `completed`/`blocked`/`reopened` or mutate terminal tasks, and materially editing scope bumps `proof_epoch` and wipes stale proof; `resolve_objection` restricts resolution to `raised_by` or `human_admin`; `complete_task` hard-blocks on unresolved contradictions (open objections, failed checks, or `request_changes` reviews in the current `proof_epoch`), labels self-closed work `claimed`, and supports `verify=True` (enqueuing a worker `workspace_verify` job using a human-configured trusted command from `sift workspace set-verify-command` that atomically marks `verified@<sha>` only if HEAD stays clean before and after the run). `reopen_task` bumps `proof_epoch` and clears old proof. Read-time SQL views (`v_workspace_activity`, `v_task_temporal`, `v_thread_temporal`) power `get_briefing` (`other_agents_tasks`, `recently_completed_tasks` with `in_current_head`, `stale_tasks`, `workspace_pulse`) and `sift-watch` without background sweeper writes.
 
 ### Engineering Review, Objections, Consensus & Escalation (12)
 - `request_review`, `submit_review`, `get_review`, `list_reviews`
@@ -257,7 +258,7 @@ Provide readable terminal output (Rich tables/panels) AND `--json` output across
 - `sift banner`, `sift status`, `sift briefing [--agent <id>]`, `sift watch [--demo] [--theme <ThemeId>] [--all-workspaces] [--wait]` (launches the native read-only Rust + GPUI `sift-watch` desktop app), `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
 - `sift handoffs` (`list`, `latest [--pickup]`, `create`)
 - `sift evidence` (`list`, `show <id> [--start-line] [--max-lines] [--query]`, `add --kind ... --title ... [--file|--content]`)
-- `sift tasks` (list/create/assign/update/complete/block/reopen/history)
+- `sift tasks` (list/create/assign/update/complete `[--verify --wait --force]`/block/reopen/history), `sift workspace` (`settings`, `set-verify-command`, `clear-verify-command`, `set-stale-hours`)
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
 - `sift worker` (`start [--foreground|--once]`, `stop`, `status`, `enable [--agent ... --allow-workspace ... --allow-workspace-base ... --allow-edits --max-effort ... --notifications/--no-notifications]`, `disable`, `enqueue`, `jobs`, `diff <job_id>`, `merge <job_id> [--ff-only|--no-ff|--keep-worktree]`, `discard <job_id>`, `cancel <job_id>`, `systemd [--dry-run|--apply]`, `windows-task [--dry-run|--apply|--start|--remove]`)
@@ -296,10 +297,10 @@ Build a strictly **read-only** native desktop GUI watcher in Rust (`watch-gui/`,
 - Include an automatic WCAG contrast `ink()` / `tinted()` colour engine and persist theme/layout preferences in `<state_dir>/watch_ui.json` (safely falling back to `ClarityDark` on unknown legacy theme names).
 
 ### TreeMail × Thread Desk UI, Dockable Panels & Obsidian-Grade Markdown Reader
-- **Top chrome bar**: `SIFT-WATCH` wordmark, segmented workspace selector, status filter pills (`All`, `Needs You`, `Disputed`, `Active`, `Handoffs`), live worker PID & sync generation badges, Clarity theme picker dropdown, `Demo` toggle, and Refresh button.
+- **Top chrome bar**: `SIFT-WATCH` wordmark, segmented workspace selector, read-time temporal filter pills (`Live`, `Needs`, `Disputed`, `Done`, `Stale`, `Handoffs`, `All` — keys `1`–`7`, classifying before limiting via `v_thread_temporal`/`v_task_temporal`), live worker PID & sync generation badges, Clarity theme picker dropdown, `Demo` toggle, and Refresh button.
 - **Centre Thread Desk**:
   - Aligned 30px toolbar with `Sort` dropdown (`Priority`, `Time`, `Activity`, `Status`, `Project`, `Title`), ascending/descending direction toggle, Fold/Expand All, and thread event order toggle (chronological vs. newest-first).
-  - Collapsible thread strips featuring a plain-English 5-stage workflow rail (`ASK → EDIT → CHECKS → REVIEW → YOU`), clickable referenced Markdown doc chips, and **seamless 1px native GPUI vector tree rails** (`26px` fixed rows, root dots, vertical pass-through rails, T-junctions, rounded bottom-left L-elbows, and child stubs—no misaligned Unicode box-drawing characters).
+  - Collapsible thread strips featuring honest proof badges (`VERIFIED @sha`, `VERIFIED @sha (off-HEAD)`, `CLAIMED`, `CONTRADICTED`, `BLOCKED`, `SETTLED`, `STALE`, `INTERRUPTED`, `MERGE ✓` vs. `MERGE? (unverified)`), a plain-English 5-stage workflow rail (`ASK → EDIT → CHECKS → REVIEW → YOU`), clickable referenced Markdown doc chips (including docs inside sibling linked Git worktrees), `CONCLUSION` pills, **Proof & Timeline** summary cards in `Thread Reader`, **Workspace Pulse** in `Workspace Facts`, and **seamless 1px native GPUI vector tree rails** (`26px` fixed rows, root dots, vertical pass-through rails, T-junctions, rounded bottom-left L-elbows, and child stubs—no misaligned Unicode box-drawing characters).
 - **Dockable Panel Layout (`dock.rs`)**:
   - Three dockable panels around the Thread Desk: **Thread Reader**, **Plan Viewer**, and **Workspace Facts**.
   - 36px Left and Right vertical side strips with rotated tabs; support docking to Left/Right/Bottom edges, splitting, tabbing, folding, floating, maximizing, drag-to-resize borders, and drag-to-dock drop zones—persisted in `watch_ui.json`.
