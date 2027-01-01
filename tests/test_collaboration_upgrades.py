@@ -363,3 +363,76 @@ def test_mcp_server_exposes_59_tools_including_briefing_handoffs_and_evidence(si
         "get_evidence",
         "list_evidence",
     }.issubset(names)
+
+
+async def test_textual_treemail_tui_navigation_filters_and_reply(sift_env):
+    from sift.watch import collect_treemail_snapshot
+    from sift.watch_tui import LegendModal, SiftTreeMailApp
+
+    svc = sift_env["service"]
+    ws_dir = sift_env["ws_dir"]
+    init_git_repo(ws_dir)
+    ws = ResolvedWorkspace(compute_workspace_id(ws_dir), ws_dir, ws_dir.name)
+
+    admin_id = svc.config.human_admin_id
+    # Seed a message to admin, a task, a lease, a handoff, and an evidence snippet
+    sent = svc.send_message(
+        ws=ws,
+        sender="claude",
+        recipients=[admin_id],
+        subject="PipeWire check",
+        body="Please review PipeWire buffer sizing.",
+        priority="high",
+    )
+    tid = sent["message"].thread_id
+    svc.create_task(ws=ws, actor="antigravity", title="Verify E05 bounds", owner="codex")
+    svc.acquire_file_lease(ws=ws, owner="codex", file_path="src/dsp.rs", purpose="editing")
+    svc.attach_evidence(ws=ws, actor="claude", kind="log", title="xrun log", content="line1\nline2\n", thread_id=tid)
+    svc.create_handoff(ws=ws, actor="codex", title="Switch to Fedora", summary="Ready for Linux test", thread_id=tid)
+
+    # Polling snapshot MUST NOT mark admin messages read!
+    snap = collect_treemail_snapshot(svc, ws)
+    assert len(snap["groups"]) >= 2
+    unread_after_poll = svc.read_inbox(ws, recipient=admin_id, unread_only=True, mark_read=False)["messages"]
+    assert any(m.id == sent["message"].id for m in unread_after_poll)
+
+    # Run real Textual app headlessly
+    tui = SiftTreeMailApp(service=svc, ws=ws, interval=60.0)
+    async with tui.run_test(size=(124, 34)) as pilot:
+        await pilot.pause(0.3)
+        assert tui.snapshot is not None
+        assert len(tui.visible_nodes) >= 2
+
+        # Reply as admin to the top thread (which is tid) via inline reply bar
+        # Intentionally includes r, e, a, q to prove check_action blocks App shortcuts while Input is focused!
+        assert tui._current_node() is not None
+        assert tui._current_node().thread_id == tid
+        await pilot.press("r")
+        await pilot.pause(0.05)
+        for ch in "Approved":
+            await pilot.press(ch)
+        await pilot.press("space")
+        for ch in "great":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+
+        # Also exercise folding, Leases filter (6 -> 1), and LegendModal (? -> Esc)
+        await pilot.press("j")
+        await pilot.press("space")
+        await pilot.press("space")
+        await pilot.press("6")  # Leases filter
+        assert tui.active_filter == "leases"
+        await pilot.press("1")  # Back to All
+        assert tui.active_filter == "all"
+
+        await pilot.press("question_mark")
+        await pilot.pause(0.1)
+        assert isinstance(tui.screen, LegendModal)
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+
+    # Verify admin reply was persisted to SQLite
+    all_msgs = svc.read_thread(ws, actor=admin_id, thread_id=tid)["messages"]
+    assert any(m.sender == admin_id and "Approved great" in m.body for m in all_msgs)
+

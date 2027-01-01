@@ -237,10 +237,11 @@ def cmd_briefing(
 def cmd_watch(
     ctx: typer.Context,
     interval: float = typer.Option(2.0, "--interval", "-n", help="Refresh interval in seconds."),
-    once: bool = typer.Option(False, "--once", help="Render a single dashboard snapshot and exit."),
+    once: bool = typer.Option(False, "--once", help="Render a single static Rich snapshot and exit."),
+    classic: bool = typer.Option(False, "--classic", help="Use the classic Rich panel grid instead of interactive Textual TreeMail."),
     all_workspaces: bool = typer.Option(False, "--all-workspaces", help="Show dispatch jobs across all workspaces."),
 ) -> None:
-    """Live Rich terminal monitor for agents, jobs, blind reviews, leases, handoffs, and sync status."""
+    """Interactive Sift TreeMail TUI (nested thread tree + full-width diff/message reader)."""
     cli = _get_cli_ctx(ctx)
     svc = cli.make_service()
     ws = cli.resolved_workspace()
@@ -248,7 +249,12 @@ def cmd_watch(
         snap = collect_watch_snapshot(svc, ws, all_workspaces=all_workspaces)
         _emit(cli, snap)
         return
-    run_watch_loop(svc, ws, console=console, interval=interval, once=once, all_workspaces=all_workspaces)
+    if once or classic or not sys.stdout.isatty():
+        run_watch_loop(svc, ws, console=console, interval=interval, once=once, all_workspaces=all_workspaces)
+        return
+    from sift.watch_tui import run_treemail_tui
+
+    run_treemail_tui(svc, ws, interval=interval, all_workspaces=all_workspaces)
 
 
 @handoffs_app.command("list")
