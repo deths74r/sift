@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sift.errors import ErrorCode, SiftError
 from sift.paths import ensure_private_dir
+from sift.subprocess_utils import hidden_subprocess_kwargs
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,7 @@ def _terminate_verify_proc(proc: subprocess.Popen[str]) -> None:
                 capture_output=True,
                 check=False,
                 timeout=10,
+                **hidden_subprocess_kwargs(),
             )
         else:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -210,7 +212,7 @@ def run_worktree_verify_command(
         "env": env,
     }
     if os.name == "nt":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kwargs.update(hidden_subprocess_kwargs(new_process_group=True))
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -302,6 +304,7 @@ def _run_git(
             errors="replace",
             shell=False,
             timeout=timeout,
+            **hidden_subprocess_kwargs(),
         )
     except FileNotFoundError as exc:
         raise SiftError(ErrorCode.WORKTREE_ERROR, "git executable not found on PATH.") from exc

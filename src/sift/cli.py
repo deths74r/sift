@@ -31,9 +31,16 @@ from sift.logging_utils import configure_logging
 from sift.models import error_envelope, ok_envelope, serialize_data
 from sift.paths import check_private_permissions, resolve_paths
 from sift.service import SiftService, is_pid_alive
+from sift.subprocess_utils import (
+    ensure_headless_stdio,
+    hidden_subprocess_kwargs,
+    resolve_windowless_python,
+)
 from sift.sync import GitSyncService, install_sync_hooks
 from sift.worker import DispatchWorker
 from sift.workspace import ResolvedWorkspace, canonicalize_path, compute_workspace_id
+
+ensure_headless_stdio()
 
 console = Console()
 err_console = Console(stderr=True)
@@ -307,10 +314,7 @@ def cmd_watch(
         "stderr": subprocess.DEVNULL,
     }
     if os.name == "nt":
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -1554,15 +1558,15 @@ def cmd_worker_start(
         worker.run_forever(write_pid=True)
         return
 
-    # Spawn detached background worker process
-    cmd = [sys.executable, "-m", "sift", "--db", str(svc.paths.db_path), "--config", str(svc.paths.config_path), "worker", "start", "--foreground"]
+    # Spawn windowless detached background worker process
+    cmd = [resolve_windowless_python(), "-m", "sift", "--db", str(svc.paths.db_path), "--config", str(svc.paths.config_path), "worker", "start", "--foreground"]
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        kwargs.update(hidden_subprocess_kwargs(new_process_group=True))
     else:
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
@@ -1587,7 +1591,7 @@ def cmd_worker_stop(ctx: typer.Context) -> None:
         _emit(cli, {"stopped": False, "reason": "stale_pid_removed", "pid": pid})
         return
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, check=False, **hidden_subprocess_kwargs())
     else:
         os.kill(pid, signal.SIGTERM)
     _emit(cli, {"stopped": True, "pid": pid}, lambda d: console.print(f"Sent stop signal to worker PID {d['pid']}."))

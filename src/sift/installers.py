@@ -13,6 +13,7 @@ from typing import Any
 
 from sift.errors import ErrorCode, SiftError
 from sift.paths import SiftPaths, atomic_write_text, ensure_private_dir, set_private_file_permissions
+from sift.subprocess_utils import hidden_subprocess_kwargs, resolve_windowless_python
 
 SUPPORTED_CLIENTS = ("antigravity", "claude", "claude-desktop", "codex")
 
@@ -406,6 +407,22 @@ def render_windows_worker_launcher(
     )
 
 
+def render_windows_worker_vbs_launcher(
+    paths: SiftPaths,
+    sift_bin: str | None = None,
+) -> str:
+    """Render a windowless VBScript fallback launcher (wscript.exe, WindowStyle=0)."""
+    exe = (sift_bin or resolve_sift_executable()).replace('"', '""')
+    db = str(paths.db_path).replace('"', '""')
+    cfg = str(paths.config_path).replace('"', '""')
+    cmd = f'""{exe}"" --db ""{db}"" --config ""{cfg}"" worker start --foreground'
+    return (
+        "' Sift Background Dispatch Worker — windowless Windows fallback launcher\n"
+        'Set sh = CreateObject("WScript.Shell")\n'
+        f'sh.Run "{cmd}", 0, True\n'
+    )
+
+
 def install_windows_worker_task(
     paths: SiftPaths,
     apply: bool = False,
@@ -414,10 +431,20 @@ def install_windows_worker_task(
     task_name: str = "SiftBackgroundWorker",
     sift_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Generate and optionally register/start/remove a Windows Task Scheduler logon task for sift worker."""
+    """Generate and optionally register/start/remove a windowless Windows Task Scheduler logon task for sift worker."""
     hooks_dir = paths.config_dir / "hooks"
     script_path = hooks_dir / "sift-worker-start.ps1"
+    vbs_path = hooks_dir / "sift-worker-start.vbs"
     content = render_windows_worker_launcher(paths, sift_bin=sift_bin)
+
+    # Prefer pythonw.exe (Windows GUI subsystem -> zero console window, zero Windows Terminal popup,
+    # direct process tracking by Task Scheduler). Fall back to wscript.exe + hidden .vbs launcher.
+    pyw_candidate = resolve_windowless_python() if sift_bin is None else ""
+    use_pythonw = bool(
+        pyw_candidate
+        and Path(pyw_candidate).name.lower() == "pythonw.exe"
+        and Path(pyw_candidate).exists()
+    )
 
     if remove:
         removed = False
@@ -432,6 +459,7 @@ def install_windows_worker_task(
                 ],
                 capture_output=True,
                 check=False,
+                **hidden_subprocess_kwargs(),
             )
             removed = True
         return {
@@ -441,17 +469,30 @@ def install_windows_worker_task(
             "dry_run": not apply,
         }
 
+    if use_pythonw:
+        action_execute = pyw_candidate
+        action_arguments = (
+            f'-m sift --db "{paths.db_path}" --config "{paths.config_path}" worker start --foreground'
+        )
+    else:
+        action_execute = "wscript.exe"
+        action_arguments = f'//B //Nologo "{vbs_path}"'
+
     registered = False
     started = False
     register_stderr = ""
     if apply:
         ensure_private_dir(hooks_dir)
         atomic_write_text(script_path, content)
+        if not use_pythonw:
+            atomic_write_text(vbs_path, render_windows_worker_vbs_launcher(paths, sift_bin=sift_bin))
         if os.name == "nt":
+            ps_exec = action_execute.replace("'", "''")
+            ps_args = action_arguments.replace("'", "''")
             ps_register = (
                 "$ErrorActionPreference = 'Stop'; "
-                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
-                f"-Argument '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{script_path}\"'; "
+                f"$action = New-ScheduledTaskAction -Execute '{ps_exec}' "
+                f"-Argument '{ps_args}'; "
                 "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
                 "$settings = New-ScheduledTaskSettingsSet "
                 "-ExecutionTimeLimit ([TimeSpan]::Zero) "
@@ -468,6 +509,7 @@ def install_windows_worker_task(
                 capture_output=True,
                 text=True,
                 check=False,
+                **hidden_subprocess_kwargs(),
             )
             if res.returncode != 0:
                 register_stderr = (res.stderr or res.stdout).strip()
@@ -487,12 +529,16 @@ def install_windows_worker_task(
                     capture_output=True,
                     text=True,
                     check=False,
+                    **hidden_subprocess_kwargs(),
                 )
                 started = st.returncode == 0
 
     return {
         "task_name": task_name,
         "script_path": str(script_path),
+        "launcher_execute": action_execute,
+        "launcher_arguments": action_arguments,
+        "windowless": True,
         "applied": bool(apply),
         "dry_run": not apply,
         "registered": registered,

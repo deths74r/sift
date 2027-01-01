@@ -16,6 +16,7 @@ from sift.db import Database
 from sift.errors import ErrorCode, SiftError
 from sift.models import ModelProfileRecord, utc_now_iso
 from sift.paths import atomic_write_text
+from sift.subprocess_utils import hidden_subprocess_kwargs
 
 EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+?)-(?P<effort>none|low|medium|high|xhigh|max)$")
 DISPLAY_EFFORT_PAREN_RE = re.compile(r"\s*\((None|Low|Medium|High|XHigh|Max)\)\s*$", re.IGNORECASE)
@@ -343,6 +344,7 @@ class ModelCatalogService:
                 errors="replace",
                 shell=False,
                 timeout=timeout_seconds,
+                **hidden_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired:
             return {

@@ -29,6 +29,7 @@ from sift.paths import (
     ensure_private_dir,
     set_private_file_permissions,
 )
+from sift.subprocess_utils import hidden_subprocess_kwargs, resolve_windowless_python
 
 logger = logging.getLogger("sift.sync")
 SNAPSHOT_FILENAME = "sift_latest.db"
@@ -59,6 +60,7 @@ def _run_git(
             errors="replace",
             shell=False,
             timeout=timeout,
+            **hidden_subprocess_kwargs(),
         )
     except FileNotFoundError as exc:
         raise SiftError(ErrorCode.VALIDATION_ERROR, "git executable not found on PATH.") from exc
@@ -220,7 +222,7 @@ def schedule_auto_push(paths: SiftPaths, config: SiftConfig) -> bool:
 
         debounce = float(config.sync.auto_push_debounce_seconds)
         cmd = [
-            sys.executable,
+            resolve_windowless_python(),
             "-m",
             "sift",
             "--db",
@@ -245,9 +247,7 @@ def schedule_auto_push(paths: SiftPaths, config: SiftConfig) -> bool:
             "env": env,
         }
         if os.name == "nt":
-            creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            popen_kwargs["creationflags"] = creationflags | create_no_window
+            popen_kwargs.update(hidden_subprocess_kwargs(new_process_group=True))
         else:
             popen_kwargs["start_new_session"] = True
 
@@ -1213,6 +1213,11 @@ def install_sync_hooks(
         ensure_private_dir(hooks_dir)
         atomic_write_text(login_path, scripts["login"])
         atomic_write_text(logout_path, scripts["logout"])
+    pyw = resolve_windowless_python()
+    if Path(pyw).name.lower() == "pythonw.exe":
+        logon_tr = f'\\"{pyw}\\" -m sift --db \\"{paths.db_path}\\" --config \\"{paths.config_path}\\" sync pull --if-newer'
+    else:
+        logon_tr = f'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"{login_path}\\"'
     return {
         "platform": "windows",
         "applied": bool(apply),
@@ -1222,7 +1227,7 @@ def install_sync_hooks(
             str(logout_path): scripts["logout"],
         },
         "next_steps": [
-            f'schtasks /Create /TN "SiftSyncOnLogon" /SC ONLOGON /RL LIMITED /F /TR "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"{login_path}\\""',
+            f'schtasks /Create /TN "SiftSyncOnLogon" /SC ONLOGON /RL LIMITED /F /TR "{logon_tr}"',
             f'Run before rebooting into Fedora: powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{logout_path}" (or `sift sync push`)',
         ],
     }

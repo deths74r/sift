@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from sift.errors import ErrorCode, SiftError
 from sift.paths import set_private_file_permissions
+from sift.subprocess_utils import hidden_subprocess_kwargs
 
 ExecutionMode = Literal["read_only", "workspace_edit"]
 
@@ -81,6 +82,7 @@ def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
                     capture_output=True,
                     check=False,
                     timeout=5,
+                    **hidden_subprocess_kwargs(),
                 )
             except Exception:
                 try:
@@ -136,6 +138,7 @@ class ProviderAdapter(ABC):
                 errors="replace",
                 shell=False,
                 timeout=10,
+                **hidden_subprocess_kwargs(),
             )
             version = (p.stdout or p.stderr).strip().splitlines()[0] if (p.stdout or p.stderr).strip() else None
         except Exception:
@@ -227,7 +230,7 @@ class ProviderAdapter(ABC):
             if os.name == "posix":
                 popen_kwargs["start_new_session"] = True
             else:
-                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+                popen_kwargs.update(hidden_subprocess_kwargs(new_process_group=True))
 
             proc = subprocess.Popen(argv, **popen_kwargs)
             if on_subprocess_started is not None:
@@ -528,6 +531,7 @@ class AntigravityAdapter(ProviderAdapter):
                 errors="replace",
                 shell=False,
                 timeout=3,
+                **hidden_subprocess_kwargs(),
             )
         except Exception:
             return []

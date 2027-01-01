@@ -47,7 +47,7 @@ def configure_logging(
             pass
 
     formatter = JsonLogFormatter()
-    if stderr:
+    if stderr and sys.stderr is not None:
         sh = logging.StreamHandler(sys.stderr)
         sh.setFormatter(formatter)
         logger.addHandler(sh)

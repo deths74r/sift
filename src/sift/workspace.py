@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from sift.errors import ErrorCode, SiftError
+from sift.subprocess_utils import hidden_subprocess_kwargs
 
 SCP_REMOTE_RE = re.compile(r"^(?:[^@]+@)?(?P<host>[A-Za-z0-9.-]+):(?P<path>.+)$")
 
@@ -87,6 +88,7 @@ def _run_git_quiet(args: list[str], cwd: Path) -> str | None:
             errors="replace",
             shell=False,
             timeout=5,
+            **hidden_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

@@ -11,6 +11,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 from sift.logging_utils import log_event
 from sift.models import DispatchJobRecord
+from sift.subprocess_utils import hidden_subprocess_kwargs
 
 logger = logging.getLogger("sift.notifications")
 
@@ -42,14 +43,13 @@ def send_desktop_notification(title: str, body: str, timeout_seconds: int = 5) -
                 "$toast = [Windows.UI.Notifications.ToastNotification]::new($doc); "
                 f'[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("{_WIN_POWERSHELL_AUMID}").Show($toast)'
             )
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             res = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
                 capture_output=True,
                 text=True,
                 shell=False,
                 timeout=timeout_seconds,
-                creationflags=creationflags,
+                **hidden_subprocess_kwargs(),
             )
             return res.returncode == 0
 

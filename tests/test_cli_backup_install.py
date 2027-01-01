@@ -272,3 +272,44 @@ def test_inbox_brief_claude_hooks_and_notifications(sift_env):
     job = svc.dispatch_agent(ws=ws, actor="antigravity", target_agent="claude", job_type="read_only_review", prompt="check")
     title, body = format_job_notification(job)
     assert "claude" in title and job.id in body
+
+
+def test_windowless_subprocess_and_windows_worker_task(sift_env):
+    import os
+    import subprocess
+
+    from sift.subprocess_utils import hidden_subprocess_kwargs, resolve_windowless_python
+
+    paths = sift_env["paths"]
+    kwargs = hidden_subprocess_kwargs(new_process_group=True)
+    if os.name == "nt":
+        flags = kwargs.get("creationflags", 0)
+        assert flags & subprocess.CREATE_NO_WINDOW
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+        # DETACHED_PROCESS must never be combined with CREATE_NO_WINDOW
+        assert not (flags & subprocess.DETACHED_PROCESS)
+        si = kwargs.get("startupinfo")
+        assert si is not None
+        assert si.dwFlags & subprocess.STARTF_USESHOWWINDOW
+        assert si.wShowWindow == subprocess.SW_HIDE
+    else:
+        assert kwargs == {}
+
+    # Default dry-run never launches powershell.exe directly (uses pythonw.exe or wscript.exe fallback)
+    wt_default = install_windows_worker_task(paths, apply=False)
+    assert wt_default["windowless"] is True
+    assert "powershell" not in wt_default["launcher_execute"].lower()
+    if os.name == "nt":
+        pyw = resolve_windowless_python()
+        if pyw.lower().endswith("pythonw.exe"):
+            assert wt_default["launcher_execute"].lower().endswith("pythonw.exe")
+            assert "-m sift" in wt_default["launcher_arguments"]
+            assert wt_default["launcher_arguments"].index("--db") < wt_default["launcher_arguments"].index(
+                "worker start --foreground"
+            )
+
+    # Explicit custom sift_bin falls back to hidden wscript.exe launcher instead of powershell.exe
+    wt_custom = install_windows_worker_task(paths, apply=False, sift_bin=r"C:\Users\test\.local\bin\sift.exe")
+    assert wt_custom["windowless"] is True
+    assert wt_custom["launcher_execute"].lower() == "wscript.exe"
+    assert "//B //Nologo" in wt_custom["launcher_arguments"]
