@@ -32,8 +32,11 @@ def serialize_data(value: Any) -> Any:
     return value
 
 
-def ok_envelope(data: Any) -> dict[str, Any]:
-    return {"ok": True, "data": serialize_data(data)}
+def ok_envelope(data: Any, hint: dict[str, Any] | None = None) -> dict[str, Any]:
+    env: dict[str, Any] = {"ok": True, "data": serialize_data(data)}
+    if hint:
+        env["peer_consultation_hint"] = serialize_data(hint)
+    return env
 
 
 def error_envelope(

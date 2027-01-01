@@ -1,4 +1,4 @@
-"""Stdio MCP server (`sift-mcp`) exposing all 59 Sift tools with strict identity & workspace isolation."""
+"""Stdio MCP server (`sift-mcp`) exposing all 60 Sift tools with strict identity & workspace isolation."""
 
 from __future__ import annotations
 
@@ -40,18 +40,43 @@ def _build_server_instructions(service: SiftService, agent_id: str) -> str:
         for p, ids in sorted(by_provider.items())
     ) or "none discovered yet (run `sift models sync`)"
 
+    peer_info = service.build_peer_consultation_info(agent_id)
+    peer_parts: list[str] = []
+    for peer in peer_info.get("available_peers", []):
+        top_ids = [m["model_id"] for m in peer.get("top_models", [])[:2]]
+        if top_ids:
+            peer_parts.append(f"{peer['agent']} ({', '.join(top_ids)})")
+        else:
+            peer_parts.append(peer["agent"])
+    peer_summary = ", ".join(peer_parts) if peer_parts else "none currently allowlisted"
+    rec = peer_info.get("recommended_default") or {}
+    rec_label = (
+        f"{rec.get('target_agent')}:{rec.get('model')} ({rec.get('effort') or 'default'} effort)"
+        if rec.get("target_agent") and rec.get("model")
+        else (rec.get("target_agent") or "auto cross-vendor peer")
+    )
+
     lines = [
         f"You are connected to Sift as agent `{agent_id}`.",
         "Sift is a local-first peer collaboration server shared across Google Antigravity, Claude Code, and OpenAI Codex under human direction.",
-        "Guidelines:",
-        "- Start or resume work with one call to `get_briefing` (returns project context, open handoff, unacknowledged inbox messages, tasks, approved decisions, pending reviews, file leases, and notable jobs).",
+        "Proactive Cross-Vendor Second Opinions (`consult_peer`) — DO NOT wait for the user to remind you:",
+        f"- You have 1-call strictly read-only access to other frontier vendors via `consult_peer(question=..., context=..., context_files=[...], evidence_ids=[...])` (default peer for you: `{rec_label}`; available cross-vendor peers: {peer_summary}). You can also specify any `target_agent`, `model`, and `effort`.",
+        "- PROACTIVELY call `consult_peer` on your own whenever ANY of these triggers hit:",
+        "  1. **2-strike rule**: You hit 2 failed fix/test attempts or contradictory measurements on the same bug.",
+        "  2. **Hard-to-reverse choices**: Before locking non-trivial architecture, math/DSP equations, schemas, concurrency/RT invariants, or public APIs.",
+        "  3. **Competing hypotheses / low confidence**: Two explanations or designs look plausible, or your confidence is < 0.75.",
+        "  4. **High-risk pre-finish sanity check**: Before declaring a tricky, multi-file, or safety-critical change complete.",
+        "- Do NOT spam `consult_peer` for trivial typos, formatting, or straightforward 1-file edits.",
+        "Core Workflow Guidelines:",
+        "- Start or resume work with one call to `get_briefing` (returns project context, open handoff, unacknowledged inbox messages, tasks, approved decisions, pending reviews, file leases, notable jobs, and live `peer_consultation` options).",
         "- Use `create_handoff` when pausing, handing off to another agent, or switching OSes (e.g. Windows <-> Fedora), and `get_latest_handoff(mark_picked_up=True)` when taking over.",
         "- Claim tasks atomically via `claim_task` and acquire advisory leases via `acquire_file_lease` before editing shared files.",
         "- Prefer blind independent reviews (`request_review(..., independent=True)`) and evidence-based disagreement; never optimize for agreement.",
-        "- Store large logs, stack traces, diffs, or benchmarks once via `attach_evidence` (up to 128 KiB, SHA-256 deduplicated, synced across OSes) and cite the `ev_...` ID in messages/reviews; use `get_evidence(id, start_line=..., max_lines=..., query=...)` to read only the lines you need.",
+        "- Store large logs, stack traces, diffs, or benchmarks once via `attach_evidence` (up to 128 KiB, SHA-256 deduplicated, synced across OSes) and cite the `ev_...` ID in messages/reviews/consults; use `get_evidence(id, start_line=..., max_lines=..., query=...)` to read only the lines you need.",
+        "- When writing multi-term equations or DSP/math formulas in Sift messages, reviews, or consultations, use standard Markdown LaTeX (`$...$` inline, `$$...$$` display) rather than backticks so `sift-watch` and Obsidian typeset them cleanly.",
         "- When delegating code edits with `request_edit`, optionally pass `verify_command` (auto-run tests inside the isolated worktree) and `review_by` (auto-dispatch a peer agent to review the resulting diff).",
         "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`.",
-        "- Non-hanging dispatch protocol: pass `wait_seconds=60` on `dispatch_agent` / `request_edit` for quick jobs; if still `queued`/`running`, re-check with `get_dispatch_job(job_id, wait_seconds=60)` at most 2-3 times (never hang indefinitely). For longer jobs, report the `job_id` to the user or continue parallel work, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.",
+        "- Non-hanging dispatch protocol: `consult_peer` waits up to `wait_seconds=90` inline and returns `response` directly when finished; for `dispatch_agent` / `request_edit`, pass `wait_seconds=60` for quick jobs; if still `queued`/`running`, re-check with `get_dispatch_job(job_id, wait_seconds=60)` at most 2-3 times (never hang indefinitely). For longer jobs, report the `job_id` to the user or continue parallel work, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.",
         f"- Locally discovered models: {model_summary}.",
     ]
     if unprofiled_main > 0:
@@ -127,10 +152,13 @@ def create_mcp_server(
         workspace_arg: str | None,
         ctx: Context | None,
         fn,
+        hint_factory=None,
     ) -> dict[str, Any]:
         try:
             ws = await _resolve_ws(workspace_arg, ctx)
-            return ok_envelope(fn(ws))
+            result = fn(ws)
+            hint = hint_factory(ws, result) if hint_factory is not None else None
+            return ok_envelope(result, hint=hint)
         except SiftError as exc:
             return error_envelope(exc.code, exc.message, exc.details)
         except Exception as exc:
@@ -167,7 +195,7 @@ def create_mcp_server(
         "get_dispatch_job",
         "list_dispatch_jobs",
     }
-    dispatch_tools = {"dispatch_agent", "request_edit"}
+    dispatch_tools = {"dispatch_agent", "request_edit", "consult_peer"}
 
     def _make_annotations(
         *,
@@ -550,6 +578,9 @@ def create_mcp_server(
             workspace,
             ctx,
             lambda ws: service.block_task(ws=ws, actor=agent_id, task_id=task_id, reason=reason),
+            hint_factory=lambda _ws, _res: service.build_peer_consultation_hint(
+                agent_id, trigger="blocked_task", detail=f"task={task_id}"
+            ),
         )
 
     @_sift_tool()
@@ -710,6 +741,9 @@ def create_mcp_server(
                 severity=severity,
                 evidence=evidence,
                 thread_id=thread_id,
+            ),
+            hint_factory=lambda _ws, _res: service.build_peer_consultation_hint(
+                agent_id, trigger="objection_raised", detail=f"severity={severity}"
             ),
         )
 
@@ -975,6 +1009,15 @@ def create_mcp_server(
                 file_refs=file_refs,
                 tags=tags,
                 confidence=confidence,
+            ),
+            hint_factory=lambda _ws, _res: (
+                service.build_peer_consultation_hint(
+                    agent_id,
+                    trigger="uncertain_finding",
+                    detail=f"type={epistemic_type}, confidence={confidence:.2f}",
+                )
+                if (epistemic_type in {"hypothesis", "assumption"} or float(confidence) < 0.7)
+                else None
             ),
         )
 
@@ -1362,8 +1405,43 @@ def create_mcp_server(
         )
 
     # =========================================================================
-    # 6. MODEL DISCOVERY, PROFILING & AUTOMATED DISPATCH (7 tools)
+    # 6. MODEL DISCOVERY, PROFILING & AUTOMATED DISPATCH (8 tools)
     # =========================================================================
+
+    @_sift_tool()
+    async def consult_peer(
+        question: str,
+        context: str | None = None,
+        target_agent: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        context_files: list[str] | None = None,
+        evidence_ids: list[str] | None = None,
+        thread_id: str | None = None,
+        task_id: str | None = None,
+        wait_seconds: float = 90.0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Get a 1-call, strictly read-only second opinion from a different-vendor frontier model (auto-selects a cross-vendor flagship model at high effort if omitted, or honors any target_agent/model/effort you choose). Call proactively after 2 failed attempts, before locking non-trivial math/DSP/architecture/API choices, when hypotheses compete, or before finishing a risky change."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.consult_peer(
+                ws=ws,
+                actor=agent_id,
+                question=question,
+                context=context,
+                target_agent=target_agent,
+                model=model,
+                effort=effort,
+                context_files=context_files,
+                evidence_ids=evidence_ids,
+                thread_id=thread_id,
+                task_id=task_id,
+                wait_seconds=wait_seconds,
+            ),
+        )
 
     @_sift_tool()
     async def list_available_models(

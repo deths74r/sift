@@ -4151,6 +4151,7 @@ class SiftService:
             ],
             "notable_jobs": notable_jobs,
             "worker": self.worker_status_summary(),
+            "peer_consultation": self.build_peer_consultation_info(agent_id),
             "counts": {
                 "unacknowledged_messages": len(unack_messages),
                 "my_tasks": len(my_tasks),
@@ -4626,6 +4627,250 @@ class SiftService:
             wait_seconds=wait_seconds,
         )
         return {"task": linked_task, "job": job}
+
+    def _installed_provider_names(self) -> set[str]:
+        installed: set[str] = set()
+        for name, adapter in self.provider_registry.items():
+            try:
+                if hasattr(adapter, "resolve_executable"):
+                    if adapter.resolve_executable():
+                        installed.add(name)
+                else:
+                    installed.add(name)
+            except Exception:
+                continue
+        return installed
+
+    def build_peer_consultation_info(self, agent_id: str) -> dict[str, Any]:
+        """Return live cross-vendor peer consultation options and triggers for `agent_id`."""
+        cfg = self.reload_config()
+        worker = self.worker_status_summary()
+        menu = self.catalog.build_peer_menu(
+            caller_agent=agent_id,
+            worker_cfg=cfg.worker,
+            available_providers=self._installed_provider_names(),
+            max_models_per_provider=3,
+            sync_passive=True,
+        )
+        can_consult = bool(
+            cfg.worker.enabled
+            and "read_only_review" in cfg.worker.allowed_job_types
+            and bool(menu.get("available_peers"))
+        )
+        return {
+            "ready": bool(can_consult and worker.get("running")),
+            "dispatch_enabled": can_consult,
+            "worker_running": bool(worker.get("running")),
+            "tool": "consult_peer",
+            "recommended_default": menu.get("recommended_default"),
+            "available_peers": menu.get("available_peers", []),
+            "when_to_consult": (
+                "Proactively call consult_peer(question=...) for a 1-call read-only cross-vendor "
+                "second opinion after 2 failed fix/test attempts, before locking non-trivial "
+                "math/DSP/architecture/API choices, when two hypotheses compete, or before "
+                "declaring a risky multi-file change done. Skip for trivial edits."
+            ),
+        }
+
+    def build_peer_consultation_hint(
+        self,
+        agent_id: str,
+        trigger: str,
+        detail: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Compact contextual nudge attached to MCP responses on blockers, objections, or uncertainty."""
+        if os.environ.get("SIFT_AUTOMATED_DISPATCH") == "1":
+            return None
+        info = self.build_peer_consultation_info(agent_id)
+        if not info.get("dispatch_enabled"):
+            return None
+        rec = info.get("recommended_default") or {}
+        peer_list = [
+            f"{p['agent']}:{p['recommended_model']}({p['recommended_effort'] or 'default'})"
+            if p.get("recommended_model")
+            else p["agent"]
+            for p in info.get("available_peers", [])
+        ]
+        trigger_messages = {
+            "blocked_task": (
+                "Task blocked — consider calling `consult_peer` for a fresh cross-vendor second "
+                "opinion before spinning further or escalating."
+            ),
+            "objection_raised": (
+                "Technical objection raised — you can call `consult_peer` (or blind `request_review`) "
+                "to get an independent cross-vendor read on this disagreement."
+            ),
+            "uncertain_finding": (
+                "Low-confidence finding/hypothesis recorded — consider calling `consult_peer` to "
+                "sanity-check your hypothesis against a different vendor's flagship model."
+            ),
+        }
+        msg = trigger_messages.get(
+            trigger,
+            "Consider calling `consult_peer` for an independent cross-vendor second opinion.",
+        )
+        if detail:
+            msg = f"{msg} ({detail})"
+        return {
+            "trigger": trigger,
+            "tool": "consult_peer",
+            "worker_running": info["worker_running"],
+            "suggestion": msg,
+            "recommended_peer": rec,
+            "available_peers": peer_list,
+        }
+
+    def consult_peer(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        question: str,
+        context: str | None = None,
+        target_agent: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        context_files: list[str] | None = None,
+        evidence_ids: list[str] | None = None,
+        thread_id: str | None = None,
+        task_id: str | None = None,
+        wait_seconds: float = 90.0,
+    ) -> dict[str, Any]:
+        """One-call strictly read-only cross-vendor second opinion using smart model/effort routing."""
+        clean_question = (question or "").strip()
+        if not clean_question:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Consultation question cannot be empty.")
+
+        cfg = self.reload_config()
+        chosen_agent, resolved_model, resolved_effort, rationale = (
+            self.catalog.resolve_consult_target(
+                caller_agent=actor,
+                worker_cfg=cfg.worker,
+                target_agent=target_agent,
+                model=model,
+                effort=effort,
+                available_providers=self._installed_provider_names(),
+            )
+        )
+
+        norm_files = [normalize_relative_path(f) for f in (context_files or []) if f and f.strip()]
+
+        # Resolve optional evidence snippets (attach compact excerpts so CLI peers have full facts)
+        evidence_blocks: list[str] = []
+        for raw_ev_id in evidence_ids or []:
+            ev_id = (raw_ev_id or "").strip()
+            if not ev_id:
+                continue
+            ev_data = self.get_evidence(ws, ev_id, start_line=1, max_lines=120)
+            ev = ev_data["evidence"]
+            sl = ev_data["slice"]
+            excerpt = sl["content"][:5000]
+            header = f"Evidence `{ev.id}` ({ev.kind}: {ev.title})"
+            if ev.command:
+                header += f" [cmd: `{ev.command}`, exit={ev.exit_code}]"
+            evidence_blocks.append(f"{header}\n{excerpt}")
+
+        # Ensure a dedicated titled thread so sift-watch shows this consultation cleanly
+        first_line = clean_question.splitlines()[0].strip()
+        short_title = first_line[:72] + ("..." if len(first_line) > 72 else "")
+
+        def _ensure_consult_thread(conn: sqlite3.Connection) -> str:
+            self.ensure_workspace(conn, ws)
+            return self._ensure_thread(conn, ws, thread_id, f"Second Opinion: {short_title}", actor)
+
+        resolved_thread_id = self._run_durable_write(_ensure_consult_thread)
+
+        prompt_parts = [
+            f"You are providing an independent, strictly READ-ONLY technical second opinion to `{actor}`.",
+            "Do NOT edit files or run destructive commands. Inspect the codebase/context independently, "
+            "challenge weak assumptions, and never optimize for agreement.",
+            f"Question:\n{clean_question}",
+        ]
+        if context and context.strip():
+            prompt_parts.append(f"Background / Measurements / Equations:\n{context.strip()}")
+        if norm_files:
+            prompt_parts.append(
+                "Relevant Workspace Files (inspect directly as needed):\n"
+                + "\n".join(f"- {f}" for f in norm_files)
+            )
+        if evidence_blocks:
+            prompt_parts.append("Attached Evidence Excerpts:\n\n" + "\n\n---\n\n".join(evidence_blocks))
+        prompt_parts.append(
+            "Respond concisely and concretely with:\n"
+            "1. Direct assessment / verdict\n"
+            "2. Flaws, edge cases, or blind spots you spotted (cite exact file/line or math steps)\n"
+            "3. Concrete recommendation or alternative approach\n"
+            "4. Confidence (0.0-1.0) and any remaining uncertainties\n"
+            "Format multi-term equations and math formulas using standard Markdown LaTeX (`$...$` inline, `$$...$$` display) rather than backticks so they render cleanly in Sift Watch and Obsidian."
+        )
+
+        clamped_wait = max(0.0, min(float(wait_seconds), 120.0))
+        job = self.dispatch_agent(
+            ws=ws,
+            actor=actor,
+            target_agent=chosen_agent,
+            job_type="read_only_review",
+            prompt="\n\n".join(prompt_parts),
+            thread_id=resolved_thread_id,
+            task_id=task_id,
+            root_request_id=task_id or resolved_thread_id,
+            model=resolved_model,
+            effort=resolved_effort,
+            selection_rationale=rationale,
+            wait_seconds=clamped_wait,
+        )
+
+        response_text: str | None = None
+        if job.status == "completed":
+            if job.result_message_id:
+                with self.db.read_connection() as conn:
+                    mrow = conn.execute(
+                        "SELECT body FROM messages WHERE id = ?",
+                        (job.result_message_id,),
+                    ).fetchone()
+                    if mrow is not None and mrow["body"]:
+                        response_text = str(mrow["body"])
+            if not response_text:
+                response_text = job.result_summary
+
+        worker_status = self.worker_status_summary()
+        if job.status == "completed":
+            next_step = (
+                "Second opinion received inline in `response`. Weigh it critically against your own "
+                "evidence; acknowledge `result_message_id` when done."
+            )
+        elif job.status in ("queued", "running"):
+            if not worker_status.get("running"):
+                next_step = (
+                    f"Consultation job `{job.id}` is queued, but no Sift background worker process is "
+                    "running. Start it with `sift worker start`, then check via "
+                    f"`get_dispatch_job(job_id='{job.id}', wait_seconds=60)`."
+                )
+            else:
+                next_step = (
+                    f"Consultation job `{job.id}` is still `{job.status}` ({chosen_agent} / "
+                    f"{job.model or 'default'} / {job.effort or 'default'}). Check via "
+                    f"`get_dispatch_job(job_id='{job.id}', wait_seconds=60)` (up to 2-3 times) or "
+                    "continue parallel work and check `read_inbox(unacknowledged_only=True)`."
+                )
+        else:
+            next_step = (
+                f"Consultation job `{job.id}` ended with status `{job.status}` "
+                f"({job.error_code or 'error'}: {job.error_message or 'check job details'})."
+            )
+
+        return {
+            "status": job.status,
+            "job_id": job.id,
+            "consulted_agent": job.target_agent,
+            "model": job.model,
+            "effort": job.effort,
+            "selection_rationale": job.selection_rationale,
+            "thread_id": job.thread_id,
+            "result_message_id": job.result_message_id,
+            "response": response_text,
+            "next_step": next_step,
+            "job": job,
+        }
 
     def enqueue_peer_review_for_edit_job(
         self,

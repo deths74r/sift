@@ -734,6 +734,274 @@ class ModelCatalogService:
             if m.section == "main" and not m.profile_summary
         ]
 
+    # ---- Smart Cross-Vendor Model Ranking & Peer Consultation Routing ----
+
+    @staticmethod
+    def _extract_version_tuple(model_id: str) -> tuple[int, ...]:
+        nums = [int(x) for x in re.findall(r"\d+", model_id)]
+        return tuple(nums[:4])
+
+    @classmethod
+    def _score_model_for_consult(cls, rec: ModelProfileRecord) -> tuple[int, tuple[int, ...], str]:
+        """Rank models so flagship reasoning models beat lightweight/utility slugs by default."""
+        score = 300 if rec.section == "main" else (100 if rec.section == "overflow" else 0)
+        haystack = f"{rec.model_id} {rec.display_name}".lower()
+        tokens = set(re.findall(r"[a-z0-9]+", haystack))
+
+        flagship_tokens = {"opus", "pro", "astra", "neon", "hydrogen", "o3", "o1", "ultra"}
+        mid_tokens = {"sonnet", "sol", "terra", "helium", "fable"}
+        light_tokens = {"haiku", "mini", "flash", "lite", "nano", "small", "carbon"}
+        special_tokens = {"orchestrator", "reserve"}
+
+        if tokens & flagship_tokens:
+            score += 80
+        elif tokens & mid_tokens:
+            score += 40
+        if tokens & light_tokens:
+            score -= 60
+        if (tokens & special_tokens) or "auto-review" in haystack:
+            score -= 50
+
+        max_eff_rank = max((EFFORT_RANK.get(e.lower(), 0) for e in rec.supported_efforts), default=0)
+        score += min(max_eff_rank, 7) * 8
+
+        cost = (rec.cost_tier or "").lower()
+        if cost == "high":
+            score += 25
+        elif cost == "medium":
+            score += 10
+        elif cost == "low":
+            score -= 15
+
+        if rec.is_user_default:
+            score += 15
+
+        return (score, cls._extract_version_tuple(rec.model_id), rec.model_id)
+
+    def _allowed_models_for_provider(
+        self,
+        provider: str,
+        worker_cfg: WorkerConfig,
+        sync_passive: bool = True,
+    ) -> list[ModelProfileRecord]:
+        models = self.list_models(provider=provider, include_unavailable=False, sync_passive=sync_passive)
+        allowed = worker_cfg.allowed_models.get(provider)
+        if not allowed:
+            return models
+        allowed_set = set(allowed)
+        return [
+            m
+            for m in models
+            if m.model_id in allowed_set or bool(set(m.aliases) & allowed_set)
+        ]
+
+    @staticmethod
+    def _pick_default_consult_effort(
+        rec: ModelProfileRecord | None,
+        worker_cfg: WorkerConfig,
+        preferred_effort: str = "high",
+    ) -> str | None:
+        if rec is None or not rec.supported_efforts:
+            return None
+        cap_name = (worker_cfg.max_effort or "").strip().lower()
+        cap_rank = EFFORT_RANK.get(cap_name, 99) if cap_name else 99
+        target_rank = min(EFFORT_RANK.get(preferred_effort, 3), cap_rank)
+
+        valid: list[tuple[int, str]] = []
+        for eff in rec.supported_efforts:
+            norm = eff.strip().lower()
+            rank = EFFORT_RANK.get(norm)
+            if rank is not None and rank <= cap_rank:
+                valid.append((rank, norm))
+        if not valid:
+            return None
+
+        # Prefer the highest effort <= target_rank (e.g. 'high'), else lowest allowed effort
+        at_or_below = [pair for pair in valid if pair[0] <= target_rank]
+        if at_or_below:
+            return max(at_or_below, key=lambda p: p[0])[1]
+        return min(valid, key=lambda p: p[0])[1]
+
+    def find_provider_for_model(
+        self,
+        model: str,
+        allowed_providers: list[str] | tuple[str, ...] = ALLOWED_PROVIDERS,
+        caller_agent: str | None = None,
+        sync_passive: bool = True,
+    ) -> str | None:
+        """Infer which allowlisted provider owns a requested model_id or alias."""
+        clean = (model or "").strip()
+        if not clean:
+            return None
+        # Prefer cross-vendor providers first if the same alias exists on multiple providers
+        ordered = [p for p in allowed_providers if p in ALLOWED_PROVIDERS and p != caller_agent]
+        if caller_agent in allowed_providers and caller_agent in ALLOWED_PROVIDERS:
+            ordered.append(caller_agent)
+        for prov in ordered:
+            for rec in self.list_models(provider=prov, include_unavailable=False, sync_passive=sync_passive):
+                if rec.model_id == clean or clean in rec.aliases:
+                    return prov
+        return None
+
+    @staticmethod
+    def _preferred_peer_order(caller_agent: str, candidates: list[str]) -> list[str]:
+        pref_map: dict[str, tuple[str, ...]] = {
+            "codex": ("claude", "antigravity"),
+            "claude": ("codex", "antigravity"),
+            "antigravity": ("claude", "codex"),
+        }
+        prefs = pref_map.get(caller_agent, ("claude", "codex", "antigravity"))
+        ordered = [p for p in prefs if p in candidates and p != caller_agent]
+        for p in candidates:
+            if p not in ordered and p != caller_agent:
+                ordered.append(p)
+        return ordered
+
+    def build_peer_menu(
+        self,
+        caller_agent: str,
+        worker_cfg: WorkerConfig,
+        available_providers: set[str] | None = None,
+        max_models_per_provider: int = 3,
+        sync_passive: bool = True,
+    ) -> dict[str, Any]:
+        """Build a compact cross-vendor peer menu and recommended default for second opinions."""
+        allowlisted = [p for p in worker_cfg.allowed_agents if p in ALLOWED_PROVIDERS]
+        peer_providers = self._preferred_peer_order(caller_agent, allowlisted)
+        if available_providers is not None:
+            probed_peers = [p for p in peer_providers if p in available_providers]
+            if probed_peers:
+                peer_providers = probed_peers
+
+        peers: list[dict[str, Any]] = []
+        recommended: dict[str, Any] | None = None
+
+        for prov in peer_providers:
+            models = self._allowed_models_for_provider(
+                prov, worker_cfg=worker_cfg, sync_passive=sync_passive
+            )
+            ranked = sorted(models, key=self._score_model_for_consult, reverse=True)
+            top = ranked[:max_models_per_provider]
+            best = top[0] if top else None
+            best_effort = self._pick_default_consult_effort(best, worker_cfg)
+
+            if recommended is None:
+                recommended = {
+                    "target_agent": prov,
+                    "model": best.model_id if best else None,
+                    "effort": best_effort,
+                }
+
+            peers.append(
+                {
+                    "agent": prov,
+                    "recommended_model": best.model_id if best else None,
+                    "recommended_effort": best_effort,
+                    "top_models": [
+                        {
+                            "model_id": m.model_id,
+                            "supported_efforts": m.supported_efforts,
+                        }
+                        for m in top
+                    ],
+                }
+            )
+
+        return {
+            "recommended_default": recommended,
+            "available_peers": peers,
+        }
+
+    def resolve_consult_target(
+        self,
+        caller_agent: str,
+        worker_cfg: WorkerConfig,
+        target_agent: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        available_providers: set[str] | None = None,
+    ) -> tuple[str, str | None, str | None, str]:
+        """Choose (target_agent, model, effort, rationale) for a read-only peer consultation."""
+        allowlisted = [p for p in worker_cfg.allowed_agents if p in ALLOWED_PROVIDERS]
+
+        chosen_agent = (target_agent or "").strip() or None
+        chosen_model = (model or "").strip() or None
+        chosen_effort = (effort or "").strip().lower() or None
+
+        if chosen_agent is None and chosen_model is not None:
+            inferred = self.find_provider_for_model(
+                chosen_model,
+                allowed_providers=allowlisted or list(ALLOWED_PROVIDERS),
+                caller_agent=caller_agent,
+                sync_passive=True,
+            )
+            if inferred is not None:
+                chosen_agent = inferred
+
+        if chosen_agent is None:
+            menu = self.build_peer_menu(
+                caller_agent=caller_agent,
+                worker_cfg=worker_cfg,
+                available_providers=available_providers,
+                sync_passive=True,
+            )
+            rec = menu.get("recommended_default")
+            if rec and rec.get("target_agent"):
+                chosen_agent = rec["target_agent"]
+                if chosen_model is None:
+                    chosen_model = rec.get("model")
+                if chosen_effort is None:
+                    chosen_effort = rec.get("effort")
+            else:
+                raise SiftError(
+                    ErrorCode.DISPATCH_POLICY_ERROR,
+                    (
+                        f"No cross-vendor peer agent is allowlisted for '{caller_agent}'. "
+                        "Enable at least one other provider via `sift worker enable --agents ...` "
+                        "or pass an explicit `target_agent`."
+                    ),
+                    {"caller_agent": caller_agent, "allowed_agents": worker_cfg.allowed_agents},
+                )
+        else:
+            # Explicit target_agent supplied: fill in top flagship model/effort if omitted
+            if chosen_model is None:
+                models = self._allowed_models_for_provider(
+                    chosen_agent, worker_cfg=worker_cfg, sync_passive=True
+                )
+                ranked = sorted(models, key=self._score_model_for_consult, reverse=True)
+                best = ranked[0] if ranked else None
+                if best is not None:
+                    chosen_model = best.model_id
+                    if chosen_effort is None:
+                        chosen_effort = self._pick_default_consult_effort(best, worker_cfg)
+            elif chosen_effort is None:
+                # Model was explicit; pick a good high-effort default if supported
+                models = self._allowed_models_for_provider(
+                    chosen_agent, worker_cfg=worker_cfg, sync_passive=True
+                )
+                matched = next(
+                    (m for m in models if m.model_id == chosen_model or chosen_model in m.aliases),
+                    None,
+                )
+                if matched is not None and not EFFORT_SUFFIX_RE.match(chosen_model):
+                    chosen_effort = self._pick_default_consult_effort(matched, worker_cfg)
+
+        resolved_model, resolved_effort = self.validate_and_resolve_selection(
+            provider=chosen_agent,
+            model=chosen_model,
+            effort=chosen_effort,
+            worker_cfg=worker_cfg,
+        )
+
+        rationale_parts = [f"Read-only peer consultation requested by {caller_agent}"]
+        if target_agent is None:
+            rationale_parts.append(f"auto-routed cross-vendor to {chosen_agent}")
+        if resolved_model:
+            rationale_parts.append(f"model={resolved_model}")
+        if resolved_effort:
+            rationale_parts.append(f"effort={resolved_effort}")
+        return chosen_agent, resolved_model, resolved_effort, "; ".join(rationale_parts)
+
     @staticmethod
     def _row_to_record(row: Any) -> ModelProfileRecord:
         return ModelProfileRecord(

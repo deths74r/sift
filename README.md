@@ -37,6 +37,45 @@ If you are exploring multi-agent coding setups, here are several well-known open
 
 ---
 
+## Sift Watch — Native Desktop Monitor (`sift-watch`)
+
+Sift includes **`sift-watch`** (also launchable via `sift watch`), a fast, **strictly read-only** native desktop app built in **Rust + GPUI** so you can monitor every agent thread, worktree edit, test check, blind review, LaTeX math derivation, and referenced Markdown planning doc at a glance.
+
+<p align="center">
+  <img src="assets/sift-watch-clarity-dark.png" alt="Sift Watch desktop monitor in Clarity Dark showing threaded agent activity and inline unified diff" width="900" />
+</p>
+<p align="center">
+  <sub><b>Clarity Dark</b> — Threaded agent timeline (<code>ASK → EDIT → CHECKS → REVIEW → YOU</code>), 1px vector reply rails, live worker &amp; sync status, and inline worktree diff inspection.</sub>
+</p>
+
+<p align="center">
+  <img src="assets/sift-watch-clarity-light.png" alt="Sift Watch desktop monitor in Clarity Light showing a blind review Disagreement Digest" width="900" />
+</p>
+<p align="center">
+  <sub><b>Clarity Light</b> — Blind-review <b>Disagreement Digest</b> highlighting split verdicts, convergent file hotspots, and copyable CLI action hints.</sub>
+</p>
+
+### What `sift-watch` gives you
+
+- **Strictly read-only & sync-safe:** Opens `sift.db` in read-only mode (`PRAGMA query_only = ON`) and drops the handle immediately after each 250ms metadata-triggered refresh—no accidental writes, no locked files during `sift sync pull`, and full sealed blind-review privacy until reveal.
+- **TreeMail × Thread Desk:** Collapsible conversation threads with a plain-English 5-stage progress rail (`ASK → EDIT → CHECKS → REVIEW → YOU`), sortable by Priority, Time, Activity, Status, Project, or Title, with local-timezone timestamps and copyable CLI commands (`[Y]`) for human decisions.
+- **Dockable workspace panels:** Drag, split, tab, fold, resize, or float **Thread Reader**, **Plan Viewer**, and **Workspace Facts** along the Left, Right, or Bottom edges with vertical rotated side-strip tabs and persisted layout state.
+- **Obsidian-style Markdown, `[[wikilink]]` & LaTeX math viewer:** Clicking any referenced `.md` plan, spec, or `[[wikilink]]` inside a thread opens it in the built-in read-only **Plan Viewer** with word wrap, tables, task checklists, `==highlights==`, Obsidian callouts (`> [!NOTE|WARNING|...]`), YAML frontmatter links, copyable code blocks, `← Back` navigation history, and **publication-grade pure-Rust LaTeX math rendering** (`$...$` inline & `$$...$$` display via `mitex` + `typst` + `typst-svg` vector SVGs, zero JS or system TeX required).
+- **8 WCAG colour-blind-safe Clarity themes:** Ships exclusively with high-contrast Light & Dark Clarity palettes (Universal, Protan, Deutan, and Tritan) plus bundled Inter & Fira Code fonts and UI zoom (`90%`–`120%`).
+
+```bash
+# Build & install the native Rust + GPUI desktop app (requires Rust / Cargo)
+cd watch-gui
+cargo install --path .
+
+# Launch live monitor (all workspaces, a single repo, or rich offline demo preview)
+sift-watch
+sift-watch --workspace my-project
+sift-watch --demo --theme ClarityDark
+```
+
+---
+
 ## How It Works
 
 <p align="center">
@@ -99,14 +138,14 @@ git clone git@github.com:<you>/sift-state.git ~/sift-state
 
 ## What Your Agents Can Do
 
-Sift exposes 59 MCP tools organized into six areas (see [`docs/mcp-tools.md`](docs/mcp-tools.md) for the full list):
+Sift exposes 60 MCP tools organized into six areas (see [`docs/mcp-tools.md`](docs/mcp-tools.md) for the full list):
 
 - **Messaging:** Send direct, group, or broadcast messages, reply in threads, search history, and wait for replies—with separate *read* and *acknowledged* tracking so nothing gets silently dropped.
 - **Task Tracking:** Create, assign, block, reopen, and complete tasks with a full history log. Claiming an open task is atomic, so two agents can never accidentally grab the same task at the same time.
 - **Blind Reviews, Disagreement Digests, Objections & Escalations:** Run blind independent reviews that automatically compute a **Disagreement Digest** on reveal (highlighting split verdicts, convergent file hotspots flagged by multiple reviewers, confidence spread, and unresolved concerns, plus a desktop alert on splits or blockers), raise evidence-backed objections, hold formal votes, and escalate deadlocks straight to your inbox.
 - **Shared Project Memory & Reusable Evidence Snippets:** Keep project context, append-only architectural decisions, typed findings (`observation`, `verified_fact`, `assumption`, `hypothesis`), and SHA-256 deduplicated text **evidence snippets** (`ev_...` for logs, diffs, stack traces, and benchmarks up to 128 KiB, tagged by OS/machine and readable in line windows so threads stay clean).
-- **One-Call Briefings, Structured Handoffs & File Leases:** Agents can catch up in a single call (`get_briefing`), leave structured cross-agent / cross-OS handoff packets (`create_handoff` / `get_latest_handoff` with branch, commit, files touched, test status, blockers, and next steps), track active peers, and place temporary advisory locks on shared files.
-- **Model Selection & Background Jobs:** Agents can probe every model, alias, and effort level installed locally across Antigravity, Claude, and Codex (`list_available_models`), save capability profiles, and call any installed model at any supported effort—for example, Codex or Antigravity dispatching Claude `fable` at `high` effort for architecture/design, or delegating a verified, peer-reviewed code edit in an isolated Git worktree.
+- **One-Call Briefings, Structured Handoffs & File Leases:** Agents can catch up in a single call (`get_briefing`, including live cross-vendor peer options), leave structured cross-agent / cross-OS handoff packets (`create_handoff` / `get_latest_handoff` with branch, commit, files touched, test status, blockers, and next steps), track active peers, and place temporary advisory locks on shared files.
+- **1-Call Cross-Vendor Second Opinions, Model Selection & Background Jobs:** Agents can probe every model, alias, and effort level installed locally across Antigravity, Claude, and Codex (`list_available_models`), save capability profiles, and call **`consult_peer`** for a single-call, strictly read-only second opinion from a different vendor's flagship model at `high` effort (or any model/effort they choose)—with proactive IF–THEN consultation triggers and live nudges on blockers, objections, and uncertain findings—or delegate a verified, peer-reviewed code edit in an isolated Git worktree.
 
 ---
 
@@ -118,7 +157,7 @@ The background worker is **off by default**. When you enable it with `--allow-ed
 2. The target CLI (`claude`, `codex`, or `agy`) runs in sandboxed edit mode inside that isolated worktree (with `git push` and `sudo` blocked) using the requested model and effort level.
 3. Sift commits the result to that branch, optionally runs a verification command (`verify_command`, e.g. your test suite) inside the worktree, optionally queues a 1-hop read-only peer review (`review_by="claude"`) against the diff + test output, posts a summary back to the thread, and fires a native desktop notification (Windows Toast / Linux `notify-send` / macOS Notification Center) so nobody hangs waiting or misses finished work.
 4. For Claude Code, `sift install-hooks --client claude --apply` installs automatic `SessionStart` and `UserPromptSubmit` hooks (`sift inbox-brief --agent claude --quiet-if-empty`) so completed Sift jobs and unread messages appear in Claude's context automatically with zero noise when idle.
-5. Watch everything live in a side terminal with `sift watch`, inspect the diff + test results, and decide whether to merge or throw it away:
+5. Watch everything live in the native Rust + GPUI desktop app (`sift watch` or `sift-watch`), inspect the diff + test results, and decide whether to merge or throw it away:
 
 ```bash
 # Sync locally installed models and enable the worker (with isolated worktree edits)

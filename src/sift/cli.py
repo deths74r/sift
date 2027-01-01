@@ -32,7 +32,6 @@ from sift.models import error_envelope, ok_envelope, serialize_data
 from sift.paths import check_private_permissions, resolve_paths
 from sift.service import SiftService, is_pid_alive
 from sift.sync import GitSyncService, install_sync_hooks
-from sift.watch import collect_watch_snapshot, run_watch_loop
 from sift.worker import DispatchWorker
 from sift.workspace import ResolvedWorkspace, canonicalize_path, compute_workspace_id
 
@@ -233,28 +232,91 @@ def cmd_briefing(
     _emit(cli, data, _render)
 
 
+def _resolve_sift_watch_binary() -> str | None:
+    """Locate the native Rust + GPUI `sift-watch` executable on PATH, in ~/.cargo/bin, or local build."""
+    import shutil
+
+    found = shutil.which("sift-watch")
+    if found:
+        return str(Path(found).resolve())
+
+    exe_name = "sift-watch.exe" if os.name == "nt" else "sift-watch"
+    candidates = [
+        Path.home() / ".cargo" / "bin" / exe_name,
+        Path(__file__).resolve().parents[2] / "watch-gui" / "target" / "release" / exe_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand.resolve())
+    return None
+
+
 @app.command("watch")
 def cmd_watch(
     ctx: typer.Context,
-    interval: float = typer.Option(2.0, "--interval", "-n", help="Refresh interval in seconds."),
-    once: bool = typer.Option(False, "--once", help="Render a single static Rich snapshot and exit."),
-    classic: bool = typer.Option(False, "--classic", help="Use the classic Rich panel grid instead of interactive Textual TreeMail."),
-    all_workspaces: bool = typer.Option(False, "--all-workspaces", help="Show dispatch jobs across all workspaces."),
+    demo: bool = typer.Option(False, "--demo", help="Launch Sift Watch in offline Demo Preview mode."),
+    theme: str | None = typer.Option(
+        None,
+        "--theme",
+        help="Optional starting Clarity theme (ClarityDark, ClarityLight, ClarityDarkProtan, etc.).",
+    ),
+    all_workspaces: bool = typer.Option(
+        False,
+        "--all-workspaces",
+        help="Show all workspaces instead of filtering to the current --workspace.",
+    ),
+    wait: bool = typer.Option(False, "--wait", help="Wait for the Sift Watch window to close before returning."),
 ) -> None:
-    """Interactive Sift TreeMail TUI (nested thread tree + full-width diff/message reader)."""
-    cli = _get_cli_ctx(ctx)
-    svc = cli.make_service()
-    ws = cli.resolved_workspace()
-    if cli.json_output:
-        snap = collect_watch_snapshot(svc, ws, all_workspaces=all_workspaces)
-        _emit(cli, snap)
-        return
-    if once or classic or not sys.stdout.isatty():
-        run_watch_loop(svc, ws, console=console, interval=interval, once=once, all_workspaces=all_workspaces)
-        return
-    from sift.watch_tui import run_treemail_tui
+    """Launch the read-only Rust + GPUI desktop watcher (`sift-watch`)."""
+    import subprocess
 
-    run_treemail_tui(svc, ws, interval=interval, all_workspaces=all_workspaces)
+    cli = _get_cli_ctx(ctx)
+    binary = _resolve_sift_watch_binary()
+    if not binary:
+        msg = (
+            "Native `sift-watch` desktop binary was not found on PATH or in ~/.cargo/bin. "
+            "Build and install it with: cd watch-gui && cargo install --path ."
+        )
+        if cli.json_output:
+            _emit(cli, {"launched": False, "binary": None, "error": msg})
+        else:
+            console.print(f"[red]Error:[/red] {msg}")
+        raise typer.Exit(code=1)
+
+    argv: list[str] = [binary]
+    if cli.db_override:
+        argv.extend(["--db", str(Path(cli.db_override).expanduser().resolve())])
+    if not all_workspaces and cli.workspace_path:
+        argv.extend(["--workspace", str(cli.resolved_workspace().workspace_path)])
+    if demo:
+        argv.append("--demo")
+    if theme:
+        argv.extend(["--theme", theme])
+
+    if wait:
+        proc = subprocess.run(argv, check=False)
+        if cli.json_output:
+            _emit(cli, {"launched": True, "binary": binary, "argv": argv, "exit_code": proc.returncode})
+        raise typer.Exit(code=proc.returncode)
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(argv, **popen_kwargs)
+    if cli.json_output:
+        _emit(cli, {"launched": True, "binary": binary, "pid": proc.pid, "argv": argv})
+    else:
+        console.print(f"[green]Launched Sift Watch[/green] (pid {proc.pid}): {binary}")
 
 
 @handoffs_app.command("list")

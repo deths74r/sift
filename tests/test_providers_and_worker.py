@@ -278,3 +278,84 @@ def test_round_limits_parallel_blind_fanout_and_recursion_guard(sift_env, monkey
             ws=ws, actor="claude", target_agent="codex", job_type="read_only_review", prompt="sub"
         )
     assert rec3.value.code == ErrorCode.RECURSIVE_DELEGATION_ERROR
+
+
+def test_antigravity_adapter_rejects_empty_response_and_recovers_streamed_deltas():
+    adapter = AntigravityAdapter()
+
+    # Empty response with SUCCESS must fail cleanly instead of saving "(empty response)"
+    empty_stream = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "state": "ERROR",
+                        "error": "permission check failed for read_file outside workspace",
+                    },
+                }
+            ),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
+        ]
+    )
+    ok, text, err = adapter.parse_output(empty_stream, "", 0, {})
+    assert ok is False
+    assert text == ""
+    assert err is not None and "empty response" in err.lower()
+    assert "permission check failed" in err
+
+    # If result.response is blank but agent_response text_delta streamed, recover it
+    delta_stream = "\n".join(
+        [
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {"step_type": "agent_response", "text_delta": "Verdict: "},
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {"step_type": "agent_response", "text_delta": "Looks solid."},
+                }
+            ),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
+        ]
+    )
+    ok2, text2, err2 = adapter.parse_output(delta_stream, "", 0, {})
+    assert ok2 is True
+    assert text2 == "Verdict: Looks solid."
+    assert err2 is None
+
+
+def test_antigravity_read_only_adds_linked_git_worktrees(tmp_path: Path):
+    import subprocess
+
+    repo = tmp_path / "main_repo"
+    wt = tmp_path / "wt_branch"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t.local"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", str(wt), "-b", "wt-test"], check=True, capture_output=True)
+
+    adapter = AntigravityAdapter()
+    td = tmp_path / "td"
+    td.mkdir()
+    argv, _stdin, aux = adapter.build_invocation(
+        exe="agy",
+        cwd=repo,
+        prompt="review",
+        execution_mode="read_only",
+        model="gemini-4-neon",
+        effort="high",
+        temp_dir=td,
+    )
+    settings = json.loads(aux["settings"].read_text(encoding="utf-8"))
+    resolved_wt = str(wt.resolve())
+    assert "--add-dir" in argv
+    assert resolved_wt in argv
+    assert f"read_file({resolved_wt})" in settings["permissions"]["allow"]

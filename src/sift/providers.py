@@ -516,6 +516,44 @@ class AntigravityAdapter(ProviderAdapter):
     provider_id = "antigravity"
     executable_name = "agy"
 
+    @staticmethod
+    def _linked_git_worktree_dirs(cwd: Path, max_dirs: int = 16) -> list[Path]:
+        """Discover sibling Git worktree roots of the same repo for read-only inspection."""
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(cwd), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=3,
+            )
+        except Exception:
+            return []
+        if proc.returncode != 0:
+            return []
+        cwd_resolved = cwd.resolve()
+        dirs: list[Path] = []
+        seen: set[Path] = {cwd_resolved}
+        for raw_line in proc.stdout.splitlines():
+            if not raw_line.startswith("worktree "):
+                continue
+            wt_str = raw_line[len("worktree ") :].strip()
+            if not wt_str:
+                continue
+            try:
+                wt_path = Path(wt_str).resolve()
+            except OSError:
+                continue
+            if wt_path in seen or not wt_path.is_dir():
+                continue
+            seen.add(wt_path)
+            dirs.append(wt_path)
+            if len(dirs) >= max_dirs:
+                break
+        return dirs
+
     def build_invocation(
         self,
         exe: str,
@@ -528,11 +566,14 @@ class AntigravityAdapter(ProviderAdapter):
     ) -> tuple[list[str], str, dict[str, Path]]:
         settings_path = temp_dir / "agy_settings.json"
         ws = str(cwd)
+        extra_read_dirs: list[Path] = []
         if execution_mode == "read_only":
+            extra_read_dirs = self._linked_git_worktree_dirs(cwd)
+            allow_rules = [f"read_file({ws})", *(f"read_file({d})" for d in extra_read_dirs)]
             settings_payload = {
                 "agentMode": "",
                 "permissions": {
-                    "allow": [f"read_file({ws})"],
+                    "allow": allow_rules,
                     "deny": [
                         "write_file(*)",
                         "command(*)",
@@ -572,6 +613,8 @@ class AntigravityAdapter(ProviderAdapter):
             "--output-format",
             "stream-json",
         ]
+        for extra_dir in extra_read_dirs:
+            argv.extend(["--add-dir", str(extra_dir)])
         if model:
             argv.extend(["--model", model])
         if effort:
@@ -591,6 +634,8 @@ class AntigravityAdapter(ProviderAdapter):
         aux_files: dict[str, Path],
     ) -> tuple[bool, str, str | None]:
         result_events: list[dict[str, Any]] = []
+        streamed_deltas: list[str] = []
+        step_errors: list[str] = []
         for line in stdout.splitlines():
             line = line.strip()
             if not line:
@@ -599,8 +644,20 @@ class AntigravityAdapter(ProviderAdapter):
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(obj, dict) and obj.get("event") == "result":
+            if not isinstance(obj, dict):
+                continue
+            ev_type = obj.get("event")
+            if ev_type == "result":
                 result_events.append(obj)
+            elif ev_type == "step_update":
+                su = obj.get("step_update")
+                if isinstance(su, dict):
+                    if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
+                        streamed_deltas.append(su["text_delta"])
+                    if str(su.get("state") or "").upper() == "ERROR":
+                        err_txt = su.get("error") or su.get("message")
+                        if isinstance(err_txt, str) and err_txt.strip():
+                            step_errors.append(err_txt.strip())
 
         if result_events:
             final = result_events[-1]
@@ -610,8 +667,23 @@ class AntigravityAdapter(ProviderAdapter):
             if status == "SUCCESS":
                 resp = payload.get("response")
                 if isinstance(resp, str):
-                    return True, resp, None
-                return True, json.dumps(resp, ensure_ascii=False), None
+                    text = resp.strip()
+                elif resp is None:
+                    text = ""
+                else:
+                    text = json.dumps(resp, ensure_ascii=False).strip()
+                if not text and streamed_deltas:
+                    text = "".join(streamed_deltas).strip()
+                if text:
+                    return True, resp if isinstance(resp, str) and resp.strip() else text, None
+                detail = step_errors[-1] if step_errors else (stderr.strip() or "")
+                suffix = f" Details: {detail[:400]}" if detail else ""
+                return (
+                    False,
+                    "",
+                    "Antigravity returned an empty response (headless turn likely aborted by a "
+                    f"tool permission prompt or sandbox denial).{suffix}",
+                )
             err = (
                 payload.get("error")
                 or payload.get("message")

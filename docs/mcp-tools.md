@@ -1,8 +1,8 @@
-# Sift MCP Tool Reference (59 Tools)
+# Sift MCP Tool Reference (60 Tools)
 
 Every `sift-mcp` tool accepts an optional `workspace: str | None = None` parameter and returns a uniform JSON envelope:
 
-- Success: `{"ok": true, "data": ...}`
+- Success: `{"ok": true, "data": ...}` (with optional contextual `peer_consultation_hint` on blockers, objections, or uncertain findings when cross-vendor dispatch is enabled)
 - Error: `{"ok": false, "error": {"code": "...", "message": "...", "details": {...}}}`
 
 ## 1. Messaging (8)
@@ -36,12 +36,13 @@ Every `sift-mcp` tool accepts an optional `workspace: str | None = None` paramet
 - `register_session`, `heartbeat`, `list_active_agents`.
 - `acquire_file_lease`, `renew_file_lease`, `release_file_lease`, `list_file_leases` (advisory locks for cooperating agents).
 - `get_project_status`.
-- `get_briefing`: One-call orientation briefing returning project context, latest open handoff, unacknowledged messages, assigned/open tasks, approved decisions, pending reviews, active leases, and notable dispatch jobs.
+- `get_briefing`: One-call orientation briefing returning project context, latest open handoff, unacknowledged messages, assigned/open tasks, approved decisions, pending reviews, active leases, notable dispatch jobs, and live `peer_consultation` options.
 - `create_handoff`: Create a structured handoff packet (auto-detecting Git branch/commit, OS/machine label, files touched, tests run, blockers, next steps, recommended model/effort) and optionally notify the target agent.
 - `get_latest_handoff`: Fetch the latest open handoff addressed to this agent (or broadcast), optionally marking it `picked_up`.
 - `list_handoffs`: List handoff history for the workspace.
 
-## 6. Model Discovery, Capability Profiling & Automated Dispatch (7)
+## 6. Model Discovery, Capability Profiling, Second Opinions & Automated Dispatch (8)
+- `consult_peer`: 1-call, strictly read-only cross-vendor second opinion (`question`, optional `context`, `target_agent`, `model`, `effort`, `context_files`, `evidence_ids`, `thread_id`, `task_id`, `wait_seconds=90`). Auto-selects a different vendor's flagship model at `high` effort (or infers `target_agent` from `model`), creates a `Second Opinion: ...` thread, includes compact excerpts of `evidence_ids`, and returns the peer's full `response` inline when completed within `wait_seconds`.
 - `list_available_models`: Local catalogs across Antigravity/Claude/Codex, stored profiles, `unprofiled_main_models`, provider probe status, and live worker status/allowlists.
 - `upsert_model_profile`: Save researched capability metadata into SQLite (preserved across re-syncs).
 - `dispatch_agent`: Enqueue `read_only_review`, `independent_review`, or `workspace_edit` job with explicit model/effort validation, optional `verify_command` / `review_by` (for `workspace_edit`), and optional `wait_seconds` (<= 120s).

@@ -16,7 +16,6 @@ from sift.config import save_config
 from sift.errors import ErrorCode, SiftError
 from sift.mcp_server import create_mcp_server
 from sift.providers import ExecutionMode, ProviderAdapter, ProviderRunResult
-from sift.watch import collect_watch_snapshot, render_watch_dashboard
 from sift.worker import DispatchWorker
 from sift.workspace import ResolvedWorkspace, compute_workspace_id
 from tests.conftest import init_git_repo
@@ -211,19 +210,6 @@ def test_structured_handoffs_lifecycle_and_briefing(sift_env):
     assert r_ho.exit_code == 0, r_ho.output
     assert len(json.loads(r_ho.output)["data"]["handoffs"]) == 3
 
-    r_watch_json = runner.invoke(app, [*base, "--json", "watch", "--once"])
-    assert r_watch_json.exit_code == 0, r_watch_json.output
-    snap_data = json.loads(r_watch_json.output)["data"]
-    assert snap_data["status"]["counts"]["open_reviews"] == 1
-
-    r_watch_tui = runner.invoke(app, [*base, "watch", "--once"])
-    assert r_watch_tui.exit_code == 0, r_watch_tui.output
-    assert "SIFT WATCH" in r_watch_tui.output
-
-    # Also exercise render_watch_dashboard directly
-    snap = collect_watch_snapshot(svc, ws)
-    assert render_watch_dashboard(snap) is not None
-
 
 def test_verified_worktree_edit_and_automated_peer_review(sift_env):
     svc = sift_env["service"]
@@ -341,7 +327,7 @@ def test_verified_worktree_edit_and_automated_peer_review(sift_env):
     assert failed_verify_job.verify_exit_code != 0
 
 
-def test_mcp_server_exposes_59_tools_including_briefing_handoffs_and_evidence(sift_env):
+def test_mcp_server_exposes_60_tools_including_consult_peer_briefing_handoffs_and_evidence(sift_env):
     paths = sift_env["paths"]
     ws_dir = sift_env["ws_dir"]
     mcp, _svc, _resolver = create_mcp_server(
@@ -353,8 +339,9 @@ def test_mcp_server_exposes_59_tools_including_briefing_handoffs_and_evidence(si
     )
     tools = mcp._tool_manager.list_tools()
     names = {t.name for t in tools}
-    assert len(names) == 59
+    assert len(names) == 60
     assert {
+        "consult_peer",
         "get_briefing",
         "create_handoff",
         "get_latest_handoff",
@@ -365,74 +352,38 @@ def test_mcp_server_exposes_59_tools_including_briefing_handoffs_and_evidence(si
     }.issubset(names)
 
 
-async def test_textual_treemail_tui_navigation_filters_and_reply(sift_env):
-    from sift.watch import collect_treemail_snapshot
-    from sift.watch_tui import LegendModal, SiftTreeMailApp
+def test_cli_watch_delegates_to_native_sift_watch(sift_env, monkeypatch):
+    from types import SimpleNamespace
+    import sift.cli as cli_mod
 
-    svc = sift_env["service"]
+    paths = sift_env["paths"]
     ws_dir = sift_env["ws_dir"]
-    init_git_repo(ws_dir)
-    ws = ResolvedWorkspace(compute_workspace_id(ws_dir), ws_dir, ws_dir.name)
+    base = ["--db", str(paths.db_path), "--config", str(paths.config_path), "--workspace", str(ws_dir)]
 
-    admin_id = svc.config.human_admin_id
-    # Seed a message to admin, a task, a lease, a handoff, and an evidence snippet
-    sent = svc.send_message(
-        ws=ws,
-        sender="claude",
-        recipients=[admin_id],
-        subject="PipeWire check",
-        body="Please review PipeWire buffer sizing.",
-        priority="high",
-    )
-    tid = sent["message"].thread_id
-    svc.create_task(ws=ws, actor="antigravity", title="Verify E05 bounds", owner="codex")
-    svc.acquire_file_lease(ws=ws, owner="codex", file_path="src/dsp.rs", purpose="editing")
-    svc.attach_evidence(ws=ws, actor="claude", kind="log", title="xrun log", content="line1\nline2\n", thread_id=tid)
-    svc.create_handoff(ws=ws, actor="codex", title="Switch to Fedora", summary="Ready for Linux test", thread_id=tid)
+    # Missing binary prints clear install guidance and exits non-zero
+    monkeypatch.setattr(cli_mod, "_resolve_sift_watch_binary", lambda: None)
+    r_missing = runner.invoke(app, [*base, "watch"])
+    assert r_missing.exit_code == 1
+    assert "cargo install --path ." in r_missing.output
 
-    # Polling snapshot MUST NOT mark admin messages read!
-    snap = collect_treemail_snapshot(svc, ws)
-    assert len(snap["groups"]) >= 2
-    unread_after_poll = svc.read_inbox(ws, recipient=admin_id, unread_only=True, mark_read=False)["messages"]
-    assert any(m.id == sent["message"].id for m in unread_after_poll)
+    # Present binary launches native sift-watch with expected args
+    captured: dict = {}
+    real_popen = subprocess.Popen
 
-    # Run real Textual app headlessly
-    tui = SiftTreeMailApp(service=svc, ws=ws, interval=60.0)
-    async with tui.run_test(size=(124, 34)) as pilot:
-        await pilot.pause(0.3)
-        assert tui.snapshot is not None
-        assert len(tui.visible_nodes) >= 2
+    def _fake_popen(argv, **kwargs):
+        if argv and str(argv[0]) == "/usr/local/bin/sift-watch":
+            captured["argv"] = argv
+            return SimpleNamespace(pid=4242)
+        return real_popen(argv, **kwargs)
 
-        # Reply as admin to the top thread (which is tid) via inline reply bar
-        # Intentionally includes r, e, a, q to prove check_action blocks App shortcuts while Input is focused!
-        assert tui._current_node() is not None
-        assert tui._current_node().thread_id == tid
-        await pilot.press("r")
-        await pilot.pause(0.05)
-        for ch in "Approved":
-            await pilot.press(ch)
-        await pilot.press("space")
-        for ch in "great":
-            await pilot.press(ch)
-        await pilot.press("enter")
-        await pilot.pause(0.3)
-
-        # Also exercise folding, Leases filter (6 -> 1), and LegendModal (? -> Esc)
-        await pilot.press("j")
-        await pilot.press("space")
-        await pilot.press("space")
-        await pilot.press("6")  # Leases filter
-        assert tui.active_filter == "leases"
-        await pilot.press("1")  # Back to All
-        assert tui.active_filter == "all"
-
-        await pilot.press("question_mark")
-        await pilot.pause(0.1)
-        assert isinstance(tui.screen, LegendModal)
-        await pilot.press("escape")
-        await pilot.pause(0.1)
-
-    # Verify admin reply was persisted to SQLite
-    all_msgs = svc.read_thread(ws, actor=admin_id, thread_id=tid)["messages"]
-    assert any(m.sender == admin_id and "Approved great" in m.body for m in all_msgs)
+    monkeypatch.setattr(cli_mod, "_resolve_sift_watch_binary", lambda: "/usr/local/bin/sift-watch")
+    monkeypatch.setattr("subprocess.Popen", _fake_popen)
+    r_ok = runner.invoke(app, [*base, "--json", "watch", "--demo", "--theme", "ClarityDark"])
+    assert r_ok.exit_code == 0, r_ok.output
+    payload = json.loads(r_ok.output)["data"]
+    assert payload["launched"] is True
+    assert payload["pid"] == 4242
+    assert "--demo" in captured["argv"]
+    assert "--theme" in captured["argv"]
+    assert "ClarityDark" in captured["argv"]
 

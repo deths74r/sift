@@ -1,0 +1,1125 @@
+//! Workspace-confined Markdown link resolution and Obsidian-grade CommonMark/GFM parser.
+
+use std::collections::HashSet;
+use std::fs;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLink {
+    pub label: String,
+    pub raw_ref: String,
+    pub workspace_root: PathBuf,
+    pub resolved_path: Option<PathBuf>,
+}
+
+impl DocLink {
+    pub fn display_short(&self) -> String {
+        if let Some(ref p) = self.resolved_path {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                return name.to_string();
+            }
+        }
+        let cleaned = self.label.replace('\\', "/");
+        cleaned
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.label)
+            .to_string()
+    }
+
+    pub fn display_relative(&self) -> String {
+        if let Some(ref p) = self.resolved_path {
+            if let Ok(rel) = p.strip_prefix(&self.workspace_root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+            if let Ok(canon_ws) = fs::canonicalize(&self.workspace_root) {
+                if let Ok(rel) = p.strip_prefix(&canon_ws) {
+                    return rel.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+        self.raw_ref.replace('\\', "/")
+    }
+}
+
+/// Sanitize a candidate relative path or Obsidian wikilink and resolve it strictly inside `workspace_root`.
+pub fn resolve_md_path(workspace_root: &Path, raw_ref: &str) -> Option<PathBuf> {
+    let trimmed = raw_ref
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>' | ',' | ';'));
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let without_anchor = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let without_line = strip_line_suffix(without_anchor);
+    if without_line.is_empty() || without_line.contains("://") {
+        return None;
+    }
+
+    let norm = without_line.replace('\\', "/");
+    let rel_str = norm.trim_start_matches("./");
+    let candidate_path = Path::new(rel_str);
+    let canon_ws = fs::canonicalize(workspace_root).ok()?;
+
+    // 1. Direct path check (with or without .md extension)
+    let mut direct_candidates = Vec::new();
+    if candidate_path.is_absolute() {
+        direct_candidates.push(candidate_path.to_path_buf());
+    } else if !has_parent_escape(candidate_path) {
+        direct_candidates.push(workspace_root.join(candidate_path));
+        if !rel_str.to_ascii_lowercase().ends_with(".md") {
+            direct_candidates.push(workspace_root.join(format!("{}.md", rel_str)));
+        }
+    }
+
+    for cand in direct_candidates {
+        if cand.is_file() {
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if canon.starts_with(&canon_ws) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+
+    // 2. Obsidian wikilink / bare filename search inside workspace (preferring planning/ and docs/)
+    let target_stem = Path::new(rel_str)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_str);
+    let target_lower = if target_stem.to_ascii_lowercase().ends_with(".md") {
+        target_stem.to_ascii_lowercase()
+    } else {
+        format!("{}.md", target_stem.to_ascii_lowercase())
+    };
+
+    let search_roots = [
+        workspace_root.join("planning"),
+        workspace_root.join("docs"),
+        workspace_root.to_path_buf(),
+    ];
+
+    for root in &search_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        if let Some(found) = find_md_by_name(root, &target_lower, 0, 5) {
+            if let Ok(canon) = fs::canonicalize(&found) {
+                if canon.starts_with(&canon_ws) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn strip_line_suffix(s: &str) -> &str {
+    if let Some(idx) = s.to_ascii_lowercase().find(".md:") {
+        &s[..idx + 3]
+    } else {
+        s
+    }
+}
+
+fn has_parent_escape(p: &Path) -> bool {
+    let mut depth: i32 = 0;
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            Component::Normal(_) => depth += 1,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn find_md_by_name(dir: &Path, target_lower: &str, depth: usize, max_depth: usize) -> Option<PathBuf> {
+    if depth > max_depth {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if path.is_file() {
+            if name_str.to_ascii_lowercase() == target_lower {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            let low = name_str.to_ascii_lowercase();
+            if !matches!(
+                low.as_str(),
+                ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | "dist" | "build"
+            ) {
+                subdirs.push(path);
+            }
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_md_by_name(&sub, target_lower, depth + 1, max_depth) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn looks_like_md_ref(s: &str) -> bool {
+    let cleaned = s.trim();
+    if cleaned.len() < 4 || cleaned.len() > 220 || cleaned.contains(' ') || cleaned.contains("://") {
+        return false;
+    }
+    let low = cleaned.to_ascii_lowercase();
+    if !(low.ends_with(".md") || low.contains(".md:") || low.contains(".md#")) {
+        return false;
+    }
+    let stem = strip_line_suffix(cleaned.split('#').next().unwrap_or(cleaned));
+    stem.len() > 3 && !stem.starts_with('.')
+}
+
+/// Extract markdown file references and Obsidian `[[wikilinks]]` from arbitrary text and structured file lists.
+pub fn extract_md_links(
+    texts: &[&str],
+    structured_files: &[String],
+    workspace_root: &Path,
+) -> Vec<DocLink> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<DocLink> = Vec::new();
+
+    let mut push_ref = |label: String, raw_ref: String, require_resolved: bool| {
+        let cleaned = raw_ref
+            .trim()
+            .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>' | ',' | ';' | '[' | ']'))
+            .to_string();
+        if cleaned.is_empty() || cleaned.contains("://") {
+            return;
+        }
+        let resolved = resolve_md_path(workspace_root, &cleaned);
+        if require_resolved && resolved.is_none() {
+            return;
+        }
+        let dedup_key = resolved
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| cleaned.replace('\\', "/").to_ascii_lowercase());
+        if seen.insert(dedup_key) {
+            out.push(DocLink {
+                label: if label.trim().is_empty() {
+                    cleaned.clone()
+                } else {
+                    label.trim().to_string()
+                },
+                raw_ref: cleaned,
+                workspace_root: workspace_root.to_path_buf(),
+                resolved_path: resolved,
+            });
+        }
+    };
+
+    for f in structured_files {
+        let low = f.trim().to_ascii_lowercase();
+        if low.ends_with(".md") || low.contains(".md:") || low.contains(".md#") {
+            push_ref(f.clone(), f.clone(), false);
+        }
+    }
+
+    for text in texts {
+        // Obsidian [[wikilinks]] — require real file on disk so logs like "Broken [[wiki-links]]: 0" aren't false links!
+        let mut cursor = *text;
+        while let Some(start) = cursor.find("[[") {
+            let after = &cursor[start + 2..];
+            if let Some(end) = after.find("]]") {
+                let inner = &after[..end];
+                if !inner.is_empty() && !inner.contains('\n') && inner.len() <= 140 {
+                    let mut parts = inner.splitn(2, '|');
+                    let target = parts.next().unwrap_or("").trim();
+                    let alias = parts.next().unwrap_or(target).trim();
+                    if !target.is_empty() {
+                        push_ref(alias.to_string(), target.to_string(), true);
+                    }
+                }
+                cursor = &after[end + 2..];
+            } else {
+                break;
+            }
+        }
+
+        // Markdown links [label](target.md)
+        let mut mcur = *text;
+        while let Some(lb) = mcur.find('[') {
+            let rest = &mcur[lb + 1..];
+            if let Some(rb) = rest.find("](") {
+                let label = &rest[..rb];
+                let after_lp = &rest[rb + 2..];
+                if let Some(rp) = after_lp.find(')') {
+                    let target = &after_lp[..rp];
+                    if !label.contains('\n') && !target.contains('\n') && looks_like_md_ref(target) {
+                        push_ref(label.to_string(), target.to_string(), false);
+                    }
+                    mcur = &after_lp[rp + 1..];
+                    continue;
+                }
+            }
+            mcur = &mcur[lb + 1..];
+        }
+
+        // Bare tokens containing `.md`
+        for token in text.split_whitespace() {
+            let cleaned = token.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '.' | '*' | '_'
+                )
+            });
+            if looks_like_md_ref(cleaned) {
+                let stem = strip_line_suffix(cleaned.split('#').next().unwrap_or(cleaned));
+                push_ref(stem.to_string(), stem.to_string(), false);
+            }
+        }
+    }
+
+    out.sort_by_key(|l| if l.resolved_path.is_some() { 0 } else { 1 });
+    out
+}
+
+// =============================================================================
+// Obsidian-Grade CommonMark + GFM + Wikilink + Callout AST
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    Doc(String),
+    External(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub highlight: bool,
+    pub inline_math: bool,
+    pub link: Option<LinkTarget>,
+}
+
+impl RunStyle {
+    pub fn is_plain(&self) -> bool {
+        !self.bold
+            && !self.italic
+            && !self.strikethrough
+            && !self.code
+            && !self.highlight
+            && !self.inline_math
+            && self.link.is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RichRun {
+    pub range: Range<usize>,
+    pub style: RunStyle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RichText {
+    pub plain: String,
+    pub runs: Vec<RichRun>,
+}
+
+impl RichText {
+    pub fn is_empty(&self) -> bool {
+        self.plain.trim().is_empty()
+    }
+
+    fn push_styled(&mut self, text: &str, style: RunStyle) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.plain.len();
+        self.plain.push_str(text);
+        let end = self.plain.len();
+        if !style.is_plain() {
+            self.runs.push(RichRun {
+                range: start..end,
+                style,
+            });
+        }
+    }
+
+    /// Push plain text while extracting Obsidian `[[wikilinks]]`, `==highlights==`, and bare `.md` paths.
+    fn push_obsidian_text(&mut self, text: &str, base: &RunStyle) {
+        if base.link.is_some() || base.code {
+            self.push_styled(text, base.clone());
+            return;
+        }
+
+        let mut i = 0;
+        let bytes = text.as_bytes();
+        let mut buf = String::new();
+
+        let flush = |buf: &mut String, out: &mut RichText, st: &RunStyle| {
+            if !buf.is_empty() {
+                out.push_styled(buf, st.clone());
+                buf.clear();
+            }
+        };
+
+        while i < bytes.len() {
+            let rest = &text[i..];
+
+            // Obsidian [[target|alias]] or [[target]]
+            if rest.starts_with("[[") {
+                if let Some(end) = rest[2..].find("]]") {
+                    let inner = &rest[2..2 + end];
+                    if !inner.is_empty() && !inner.contains('\n') && inner.len() <= 140 {
+                        flush(&mut buf, self, base);
+                        let mut parts = inner.splitn(2, '|');
+                        let target = parts.next().unwrap_or("").trim();
+                        let alias = parts.next().unwrap_or(target).trim();
+                        let mut st = base.clone();
+                        st.link = Some(LinkTarget::Doc(target.to_string()));
+                        self.push_styled(alias, st);
+                        i += 2 + end + 2;
+                        continue;
+                    }
+                }
+            }
+
+            // Obsidian ==highlight==
+            if rest.starts_with("==") {
+                if let Some(end) = rest[2..].find("==") {
+                    let inner = &rest[2..2 + end];
+                    if !inner.is_empty() && !inner.contains('\n') {
+                        flush(&mut buf, self, base);
+                        let mut st = base.clone();
+                        st.highlight = true;
+                        self.push_styled(inner, st);
+                        i += 2 + end + 2;
+                        continue;
+                    }
+                }
+            }
+
+            // Bare .md path at word boundary
+            if i == 0
+                || text[..i]
+                    .ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\''))
+            {
+                let tok_len = rest
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | '"' | '\'')
+                    })
+                    .unwrap_or(rest.len());
+                let tok = &rest[..tok_len];
+                if looks_like_md_ref(tok) {
+                    flush(&mut buf, self, base);
+                    let mut st = base.clone();
+                    st.link = Some(LinkTarget::Doc(tok.to_string()));
+                    self.push_styled(tok, st);
+                    i += tok_len;
+                    continue;
+                }
+            }
+
+            let ch = rest.chars().next().unwrap();
+            buf.push(ch);
+            i += ch.len_utf8();
+        }
+
+        flush(&mut buf, self, base);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+    Quote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListItemBlock {
+    pub indent: usize,
+    pub marker: String,
+    pub checked: Option<bool>,
+    pub text: RichText,
+}
+
+#[derive(Debug, Clone)]
+pub enum MdBlock {
+    Frontmatter(Vec<(String, String)>),
+    Heading {
+        level: u8,
+        text: RichText,
+    },
+    Paragraph(RichText),
+    ListItem(ListItemBlock),
+    CodeBlock {
+        lang: String,
+        code: String,
+    },
+    MathBlock {
+        expr: String,
+    },
+    Callout {
+        kind: CalloutKind,
+        title: String,
+        blocks: Vec<MdBlock>,
+    },
+    Table {
+        alignments: Vec<TableAlign>,
+        headers: Vec<RichText>,
+        rows: Vec<Vec<RichText>>,
+    },
+    Rule,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedMarkdownDoc {
+    pub title: String,
+    pub relative_path: String,
+    pub full_path: PathBuf,
+    pub workspace_root: PathBuf,
+    pub line_count: usize,
+    pub truncated: bool,
+    pub blocks: Vec<MdBlock>,
+    pub outgoing_links: Vec<DocLink>,
+    pub error: Option<String>,
+}
+
+const MAX_DOC_BYTES: usize = 512 * 1024;
+
+pub fn load_markdown_doc(link: &DocLink) -> LoadedMarkdownDoc {
+    let rel = link.display_relative();
+    let title = link.display_short();
+
+    let Some(ref path) = link.resolved_path else {
+        return LoadedMarkdownDoc {
+            title,
+            relative_path: rel,
+            full_path: link.workspace_root.join(&link.raw_ref),
+            workspace_root: link.workspace_root.clone(),
+            line_count: 0,
+            truncated: false,
+            blocks: vec![],
+            outgoing_links: vec![],
+            error: Some(format!(
+                "Could not locate '{}' inside workspace '{}'.",
+                link.raw_ref,
+                link.workspace_root.display()
+            )),
+        };
+    };
+
+    match fs::read(path) {
+        Err(e) => LoadedMarkdownDoc {
+            title,
+            relative_path: rel,
+            full_path: path.clone(),
+            workspace_root: link.workspace_root.clone(),
+            line_count: 0,
+            truncated: false,
+            blocks: vec![],
+            outgoing_links: vec![],
+            error: Some(format!("Failed to read {}: {}", path.display(), e)),
+        },
+        Ok(bytes) => {
+            let truncated = bytes.len() > MAX_DOC_BYTES;
+            let slice = if truncated {
+                &bytes[..MAX_DOC_BYTES]
+            } else {
+                &bytes[..]
+            };
+            let text = String::from_utf8_lossy(slice).replace("\r\n", "\n");
+            let line_count = text.lines().count();
+            let blocks = parse_markdown(&text);
+            let outgoing_links = extract_md_links(&[&text], &[], &link.workspace_root);
+            LoadedMarkdownDoc {
+                title,
+                relative_path: rel,
+                full_path: path.clone(),
+                workspace_root: link.workspace_root.clone(),
+                line_count,
+                truncated,
+                blocks,
+                outgoing_links,
+                error: None,
+            }
+        }
+    }
+}
+
+fn split_yaml_frontmatter(input: &str) -> (Option<Vec<(String, String)>>, &str) {
+    let norm = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let Some(after_open) = norm.strip_prefix("---\n").or_else(|| norm.strip_prefix("---\r\n")) else {
+        return (None, input);
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut cur_list_key: Option<String> = None;
+    let mut cur_list_vals: Vec<String> = Vec::new();
+
+    let flush_list = |key: &mut Option<String>, vals: &mut Vec<String>, out: &mut Vec<(String, String)>| {
+        if let Some(k) = key.take() {
+            if !vals.is_empty() {
+                out.push((k, vals.join(", ")));
+            }
+            vals.clear();
+        }
+    };
+
+    let mut offset = 0;
+    for line in after_open.split_inclusive('\n') {
+        let trimmed = line.trim();
+        offset += line.len();
+        if trimmed == "---" || trimmed == "..." {
+            flush_list(&mut cur_list_key, &mut cur_list_vals, &mut pairs);
+            let body = &after_open[offset..];
+            return (if pairs.is_empty() { None } else { Some(pairs) }, body);
+        }
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            if cur_list_key.is_some() {
+                let clean = item.trim().trim_matches('"').trim_matches('\'').to_string();
+                if !clean.is_empty() {
+                    cur_list_vals.push(clean);
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            flush_list(&mut cur_list_key, &mut cur_list_vals, &mut pairs);
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() {
+                if v.is_empty() {
+                    cur_list_key = Some(k.to_string());
+                } else {
+                    pairs.push((k.to_string(), v.trim_matches('"').trim_matches('\'').to_string()));
+                }
+            }
+        }
+    }
+    (None, input)
+}
+
+fn detect_callout_header(first_para: &RichText) -> Option<(CalloutKind, String, Option<String>)> {
+    let raw = first_para.plain.trim();
+    if !raw.starts_with("[!") {
+        return None;
+    }
+    let close = raw.find(']')?;
+    let tag = raw[2..close].trim().to_ascii_uppercase();
+    let kind = match tag.as_str() {
+        "NOTE" | "INFO" | "TODO" => CalloutKind::Note,
+        "TIP" | "HINT" | "SUCCESS" | "CHECK" | "DONE" => CalloutKind::Tip,
+        "IMPORTANT" | "ABSTRACT" | "SUMMARY" | "TLDR" | "EXAMPLE" => CalloutKind::Important,
+        "WARNING" | "ATTENTION" | "QUESTION" | "HELP" | "FAQ" => CalloutKind::Warning,
+        "CAUTION" | "DANGER" | "ERROR" | "FAILURE" | "FAIL" | "BUG" => CalloutKind::Caution,
+        _ => CalloutKind::Note,
+    };
+    let after = raw[close + 1..].trim_start_matches(['+', '-']);
+    let mut lines = after.splitn(2, '\n');
+    let title_part = lines.next().unwrap_or("").trim();
+    let title = if title_part.is_empty() {
+        tag
+    } else {
+        title_part.to_string()
+    };
+    let remainder = lines
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((kind, title, remainder))
+}
+
+#[derive(Debug)]
+struct ListState {
+    next_number: Option<u64>,
+}
+
+/// Parse CommonMark + GFM (tables, strikethrough, tasklists) + Obsidian (frontmatter, wikilinks, callouts, highlights).
+pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
+    let normalized = input.replace("\r\n", "\n");
+    let (frontmatter, body) = split_yaml_frontmatter(&normalized);
+    let mut out = Vec::new();
+    if let Some(fm) = frontmatter {
+        out.push(MdBlock::Frontmatter(fm));
+    }
+
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES
+        | Options::ENABLE_WIKILINKS
+        | Options::ENABLE_MATH;
+    let parser = Parser::new_ext(body, opts);
+
+    let mut style = RunStyle::default();
+    let mut cur_text = RichText::default();
+    let mut pending_text = String::new();
+    let mut heading_level: Option<u8> = None;
+    let mut in_code_block: Option<(String, String)> = None;
+
+    let flush_pending = |pending: &mut String, rt: &mut RichText, st: &RunStyle| {
+        if !pending.is_empty() {
+            rt.push_obsidian_text(pending, st);
+            pending.clear();
+        }
+    };
+
+    // Blockquote / callout nesting buffer
+    let mut quote_depth: usize = 0;
+    let mut quote_blocks: Vec<MdBlock> = Vec::new();
+
+    // List nesting state
+    let mut list_stack: Vec<ListState> = Vec::new();
+    let mut cur_list_item: Option<(usize, String, Option<bool>)> = None;
+
+    // Table builder state
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut table_aligns: Vec<TableAlign> = Vec::new();
+    let mut table_headers: Vec<RichText> = Vec::new();
+    let mut table_rows: Vec<Vec<RichText>> = Vec::new();
+    let mut cur_row: Vec<RichText> = Vec::new();
+
+    let push_block = |blk: MdBlock, qd: usize, qbuf: &mut Vec<MdBlock>, top: &mut Vec<MdBlock>| {
+        if qd > 0 {
+            qbuf.push(blk);
+        } else {
+            top.push(blk);
+        }
+    };
+
+    for event in parser {
+        if !matches!(event, Event::Text(_)) {
+            flush_pending(&mut pending_text, &mut cur_text, &style);
+        }
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => {
+                    cur_text = RichText::default();
+                    heading_level = Some(match level {
+                        HeadingLevel::H1 => 1,
+                        HeadingLevel::H2 => 2,
+                        HeadingLevel::H3 => 3,
+                        HeadingLevel::H4 => 4,
+                        HeadingLevel::H5 => 5,
+                        HeadingLevel::H6 => 6,
+                    });
+                }
+                Tag::Paragraph => {
+                    if cur_list_item.is_none() {
+                        cur_text = RichText::default();
+                    }
+                }
+                Tag::BlockQuote(_) => {
+                    quote_depth += 1;
+                }
+                Tag::CodeBlock(kind) => {
+                    // Flush pending list item text if a code block is nested inside a list item
+                    if let Some((indent, marker, checked)) = cur_list_item.take() {
+                        if !cur_text.is_empty() {
+                            push_block(
+                                MdBlock::ListItem(ListItemBlock {
+                                    indent,
+                                    marker,
+                                    checked,
+                                    text: std::mem::take(&mut cur_text),
+                                }),
+                                quote_depth,
+                                &mut quote_blocks,
+                                &mut out,
+                            );
+                        }
+                    }
+                    let lang = match kind {
+                        CodeBlockKind::Fenced(l) => l.trim().to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    in_code_block = Some((lang, String::new()));
+                }
+                Tag::List(start_num) => {
+                    // Flush parent list item's text before starting nested child list
+                    if let Some((indent, marker, checked)) = cur_list_item.take() {
+                        if !cur_text.is_empty() {
+                            push_block(
+                                MdBlock::ListItem(ListItemBlock {
+                                    indent,
+                                    marker,
+                                    checked,
+                                    text: std::mem::take(&mut cur_text),
+                                }),
+                                quote_depth,
+                                &mut quote_blocks,
+                                &mut out,
+                            );
+                        }
+                    }
+                    list_stack.push(ListState {
+                        next_number: start_num,
+                    });
+                }
+                Tag::Item => {
+                    let indent = list_stack.len().saturating_sub(1);
+                    let marker = if let Some(top) = list_stack.last_mut() {
+                        if let Some(n) = top.next_number {
+                            top.next_number = Some(n + 1);
+                            format!("{}.", n)
+                        } else {
+                            "•".to_string()
+                        }
+                    } else {
+                        "•".to_string()
+                    };
+                    cur_text = RichText::default();
+                    cur_list_item = Some((indent, marker, None));
+                }
+                Tag::Table(aligns) => {
+                    in_table = true;
+                    in_table_head = false;
+                    table_aligns = aligns
+                        .into_iter()
+                        .map(|a| match a {
+                            Alignment::Center => TableAlign::Center,
+                            Alignment::Right => TableAlign::Right,
+                            _ => TableAlign::Left,
+                        })
+                        .collect();
+                    table_headers.clear();
+                    table_rows.clear();
+                }
+                Tag::TableHead => {
+                    in_table_head = true;
+                    cur_row.clear();
+                }
+                Tag::TableRow => {
+                    cur_row.clear();
+                }
+                Tag::TableCell => {
+                    cur_text = RichText::default();
+                }
+                Tag::Strong => style.bold = true,
+                Tag::Emphasis => style.italic = true,
+                Tag::Strikethrough => style.strikethrough = true,
+                Tag::Link { dest_url, .. } => {
+                    let dest = dest_url.to_string();
+                    if dest.starts_with("http://") || dest.starts_with("https://") {
+                        style.link = Some(LinkTarget::External(dest));
+                    } else if !dest.is_empty() {
+                        style.link = Some(LinkTarget::Doc(dest));
+                    }
+                }
+                _ => {}
+            },
+            Event::End(tag) => match tag {
+                TagEnd::Heading(_) => {
+                    let level = heading_level.take().unwrap_or(2);
+                    let text = std::mem::take(&mut cur_text);
+                    if !text.is_empty() {
+                        push_block(
+                            MdBlock::Heading { level, text },
+                            quote_depth,
+                            &mut quote_blocks,
+                            &mut out,
+                        );
+                    }
+                }
+                TagEnd::Paragraph => {
+                    if cur_list_item.is_some() {
+                        // Keep inside list item (insert space/newline if multiple paragraphs)
+                    } else {
+                        let text = std::mem::take(&mut cur_text);
+                        if !text.is_empty() {
+                            push_block(
+                                MdBlock::Paragraph(text),
+                                quote_depth,
+                                &mut quote_blocks,
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                TagEnd::BlockQuote(_) => {
+                    quote_depth = quote_depth.saturating_sub(1);
+                    if quote_depth == 0 {
+                        let mut blocks = std::mem::take(&mut quote_blocks);
+                        if !blocks.is_empty() {
+                            let callout_info = match blocks.first() {
+                                Some(MdBlock::Paragraph(p)) => detect_callout_header(p),
+                                _ => None,
+                            };
+                            if let Some((kind, title, remainder)) = callout_info {
+                                blocks.remove(0);
+                                if let Some(rem_txt) = remainder {
+                                    let mut rt = RichText::default();
+                                    rt.push_obsidian_text(&rem_txt, &RunStyle::default());
+                                    blocks.insert(0, MdBlock::Paragraph(rt));
+                                }
+                                out.push(MdBlock::Callout {
+                                    kind,
+                                    title,
+                                    blocks,
+                                });
+                            } else {
+                                out.push(MdBlock::Callout {
+                                    kind: CalloutKind::Quote,
+                                    title: String::new(),
+                                    blocks,
+                                });
+                            }
+                        }
+                    }
+                }
+                TagEnd::CodeBlock => {
+                    if let Some((lang, code)) = in_code_block.take() {
+                        let clean = code.trim_end_matches('\n').to_string();
+                        if lang.eq_ignore_ascii_case("math") {
+                            push_block(
+                                MdBlock::MathBlock { expr: clean.trim().to_string() },
+                                quote_depth,
+                                &mut quote_blocks,
+                                &mut out,
+                            );
+                        } else {
+                            push_block(
+                                MdBlock::CodeBlock { lang, code: clean },
+                                quote_depth,
+                                &mut quote_blocks,
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                }
+                TagEnd::Item => {
+                    if let Some((indent, marker, checked)) = cur_list_item.take() {
+                        let text = std::mem::take(&mut cur_text);
+                        if !text.is_empty() {
+                            push_block(
+                                MdBlock::ListItem(ListItemBlock {
+                                    indent,
+                                    marker,
+                                    checked,
+                                    text,
+                                }),
+                                quote_depth,
+                                &mut quote_blocks,
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                TagEnd::TableCell => {
+                    if in_table {
+                        cur_row.push(std::mem::take(&mut cur_text));
+                    }
+                }
+                TagEnd::TableHead => {
+                    in_table_head = false;
+                    table_headers = std::mem::take(&mut cur_row);
+                }
+                TagEnd::TableRow => {
+                    if !in_table_head {
+                        table_rows.push(std::mem::take(&mut cur_row));
+                    }
+                }
+                TagEnd::Table => {
+                    in_table = false;
+                    push_block(
+                        MdBlock::Table {
+                            alignments: std::mem::take(&mut table_aligns),
+                            headers: std::mem::take(&mut table_headers),
+                            rows: std::mem::take(&mut table_rows),
+                        },
+                        quote_depth,
+                        &mut quote_blocks,
+                        &mut out,
+                    );
+                }
+                TagEnd::Strong => style.bold = false,
+                TagEnd::Emphasis => style.italic = false,
+                TagEnd::Strikethrough => style.strikethrough = false,
+                TagEnd::Link => style.link = None,
+                _ => {}
+            },
+            Event::Text(t) => {
+                if let Some((_, ref mut code)) = in_code_block {
+                    code.push_str(&t);
+                } else {
+                    pending_text.push_str(&t);
+                }
+            }
+            Event::Code(c) => {
+                let mut code_style = style.clone();
+                code_style.code = true;
+                if code_style.link.is_none() && looks_like_md_ref(&c) {
+                    code_style.link = Some(LinkTarget::Doc(c.to_string()));
+                }
+                cur_text.push_styled(&c, code_style);
+            }
+            Event::InlineMath(tex) => {
+                let mut math_style = style.clone();
+                math_style.inline_math = true;
+                cur_text.push_styled(tex.trim(), math_style);
+            }
+            Event::DisplayMath(tex) => {
+                let expr = tex.trim().to_string();
+                if !expr.is_empty() {
+                    if cur_list_item.is_some() {
+                        if let Some((indent, marker, checked)) = cur_list_item.take() {
+                            if !cur_text.is_empty() {
+                                push_block(
+                                    MdBlock::ListItem(ListItemBlock {
+                                        indent,
+                                        marker,
+                                        checked,
+                                        text: std::mem::take(&mut cur_text),
+                                    }),
+                                    quote_depth,
+                                    &mut quote_blocks,
+                                    &mut out,
+                                );
+                            }
+                        }
+                    } else if !cur_text.is_empty() {
+                        push_block(
+                            MdBlock::Paragraph(std::mem::take(&mut cur_text)),
+                            quote_depth,
+                            &mut quote_blocks,
+                            &mut out,
+                        );
+                    }
+                    push_block(
+                        MdBlock::MathBlock { expr },
+                        quote_depth,
+                        &mut quote_blocks,
+                        &mut out,
+                    );
+                }
+            }
+            Event::SoftBreak => {
+                if let Some((_, ref mut code)) = in_code_block {
+                    code.push('\n');
+                } else if quote_depth > 0 {
+                    // Preserve callout title line break for [!NOTE] Title\nBody detection
+                    cur_text.push_styled("\n", style.clone());
+                } else {
+                    cur_text.push_styled(" ", style.clone());
+                }
+            }
+            Event::HardBreak => {
+                cur_text.push_styled("\n", style.clone());
+            }
+            Event::Rule => {
+                push_block(MdBlock::Rule, quote_depth, &mut quote_blocks, &mut out);
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some((_, _, ref mut ch)) = cur_list_item {
+                    *ch = Some(checked);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_md_paths_wikilinks_and_markdown_links() {
+        let tmp = std::env::temp_dir().join("sift_watch_docs_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let plan_dir = tmp.join("planning").join("06-Specs");
+        fs::create_dir_all(&plan_dir).unwrap();
+        let spec_file = plan_dir.join("SMI-TSP-engine-accuracy.md");
+        fs::write(&spec_file, "# Spec\nSee [[Active-Threads]]").unwrap();
+        let active_file = tmp.join("planning").join("Active-Threads.md");
+        fs::write(&active_file, "# Active Threads").unwrap();
+
+        let text = "Check `planning/06-Specs/SMI-TSP-engine-accuracy.md`, [[Active-Threads|Threads]], Broken [[wiki-links]]: 0, and ../escape.md";
+        let links = extract_md_links(&[text], &[], &tmp);
+        assert!(links.iter().any(|l| l.resolved_path.is_some() && l.display_short() == "SMI-TSP-engine-accuracy.md"));
+        assert!(links.iter().any(|l| l.resolved_path.is_some() && l.display_short() == "Active-Threads.md"));
+        // Non-existent wikilinks from logs (like "Broken [[wiki-links]]: 0") must not become broken chips!
+        assert!(!links.iter().any(|l| l.raw_ref == "wiki-links"));
+        assert!(!links.iter().any(|l| l.raw_ref.contains("escape.md") && l.resolved_path.is_some()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_obsidian_markdown_with_inline_runs_callouts_tables_and_tasks() {
+        let md = "---\nstatus: locked\ntags: [dsp, rt]\n---\n\n# Heading One\n\nA **bold**, *italic*, ~~struck~~, ==lit== paragraph with `planning/plan.md` and [[Roadmap|V3 Plan]].\n\n- [x] Done item\n- [ ] Open item\n\n> [!WARNING] PipeWire Budget\n> Watch 1.5ms budget on Fedora 45.\n\n| Metric | Value |\n| :--- | ---: |\n| **p99** | `1.18ms` |\n\n```rust\nlet x = 1;\n```\n";
+        let blocks = parse_markdown(md);
+        assert!(matches!(blocks[0], MdBlock::Frontmatter(_)));
+        assert!(matches!(blocks[1], MdBlock::Heading { level: 1, .. }));
+
+        // Verify paragraph has strictly ascending, non-overlapping runs including wikilink & highlight
+        let para = blocks.iter().find_map(|b| match b {
+            MdBlock::Paragraph(rt) => Some(rt),
+            _ => None,
+        }).expect("paragraph");
+        assert!(para.plain.contains("V3 Plan"));
+        assert!(para.runs.iter().any(|r| r.style.bold));
+        assert!(para.runs.iter().any(|r| r.style.italic));
+        assert!(para.runs.iter().any(|r| r.style.strikethrough));
+        assert!(para.runs.iter().any(|r| r.style.highlight));
+        assert!(para.runs.iter().any(|r| matches!(r.style.link, Some(LinkTarget::Doc(_)))));
+        for w in para.runs.windows(2) {
+            assert!(w[0].range.end <= w[1].range.start, "runs must be sorted & non-overlapping");
+        }
+
+        // Verify callout title & body
+        let callout = blocks.iter().find_map(|b| match b {
+            MdBlock::Callout { kind, title, blocks } => Some((kind, title, blocks)),
+            _ => None,
+        }).expect("callout");
+        assert_eq!(*callout.0, CalloutKind::Warning);
+        assert_eq!(callout.1, "PipeWire Budget");
+        assert!(!callout.2.is_empty());
+
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::ListItem(ListItemBlock { checked: Some(true), .. }))));
+
+        let math_md = "Gain is $|1 + r e^{-j2\\pi/p}|$ at fundamental.\n\n$$\n\\frac{Y}{F} = \\frac{1 + r q}{C}\n$$\n";
+        let mblocks = parse_markdown(math_md);
+        let mp = mblocks.iter().find_map(|b| match b {
+            MdBlock::Paragraph(rt) => Some(rt),
+            _ => None,
+        }).expect("math paragraph");
+        assert!(mp.runs.iter().any(|r| r.style.inline_math));
+        assert!(mblocks.iter().any(|b| matches!(b, MdBlock::MathBlock { expr } if expr.contains(r"\frac{Y}{F}"))));
+    }
+}

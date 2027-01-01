@@ -48,7 +48,7 @@ Do not design a system that rewards agreement. An agent finding a genuine flaw i
 
 ## 3. Architecture & Storage
 
-Create a standalone repository named **`sift`** with two installed console entry points (`sift` for the human admin CLI and `sift-mcp` for the stdio MCP server), installable globally as an editable tool via `uv tool install --editable <repo>`.
+Create a standalone repository named **`sift`** with two installed Python console entry points (`sift` for the human admin CLI and `sift-mcp` for the stdio MCP server, installable globally via `uv tool install --editable <repo>`) plus an optional native Rust + GPUI read-only desktop monitor (`watch-gui/` -> `sift-watch`, detailed in Section 8b).
 
 ### Preferred Stack
 
@@ -107,9 +107,9 @@ Support dual-boot and multi-machine workflows (e.g., Windows 11 + Linux/Fedora o
 
 ---
 
-## 5. Complete MCP Tool Surface (59 Tools)
+## 5. Complete MCP Tool Surface (60 Tools)
 
-Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accurate MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — marking read-only tools `readOnlyHint=true, destructiveHint=false, openWorldHint=false`, local DB writes `destructiveHint=false, openWorldHint=false`, and external dispatch tools `openWorldHint=true` so clients like Codex/ChatGPT Desktop and Claude don't treat local Sift tools as destructive/external), consistent JSON envelopes (`{"ok": true, "data": ...}` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
+Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accurate MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — marking read-only tools `readOnlyHint=true, destructiveHint=false, openWorldHint=false`, local DB writes `destructiveHint=false, openWorldHint=false`, and external dispatch tools `openWorldHint=true` so clients like Codex/ChatGPT Desktop and Claude don't treat local Sift tools as destructive/external), consistent JSON envelopes (`{"ok": true, "data": ...}` with optional contextual `peer_consultation_hint` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
 
 ### Messaging (8)
 - `send_message`, `read_inbox`, `read_thread`, `reply_to_message`, `acknowledge_message`, `broadcast_message`, `search_messages`, `wait_for_message`
@@ -145,11 +145,12 @@ Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accu
 - `register_session`, `heartbeat`, `list_active_agents`
 - `acquire_file_lease`, `renew_file_lease`, `release_file_lease`, `list_file_leases`
 - `get_project_status`
-- `get_briefing` (one-call orientation returning project context, latest open handoff, unacknowledged inbox messages honoring sealed-review rules, assigned/open tasks, approved decisions, pending reviews, active file leases, and notable dispatch jobs)
+- `get_briefing` (one-call orientation returning project context, latest open handoff, unacknowledged inbox messages honoring sealed-review rules, assigned/open tasks, approved decisions, pending reviews, active file leases, notable dispatch jobs, and a live `peer_consultation` block listing ready cross-vendor flagship models/efforts and triggers)
 - `create_handoff`, `get_latest_handoff`, `list_handoffs` (structured cross-agent & cross-OS handoff packets auto-capturing Git branch/commit, OS/machine label, files touched, test results, blockers, next steps, recommended model/effort, automatic supersession, optional inbox notification, and `mark_picked_up=True` pickup)
 - File leases use DB-enforced mutual exclusion for active leases, TTL expiration, ownership checks, path-traversal rejection, and stale lease recovery. Document clearly that they are advisory locks for cooperating agents.
 
-### Model Discovery, Capability Profiling & Automated Dispatch (7)
+### Model Discovery, Capability Profiling, Second Opinions & Automated Dispatch (8)
+- `consult_peer` (1-call, strictly read-only cross-vendor second opinion: takes `question`, optional `context`, `target_agent`, `model`, `effort`, `context_files`, `evidence_ids`, `thread_id`, `task_id`, and `wait_seconds=90`. Auto-routes to a **different vendor's** highest-ranked flagship model at `high` effort—respecting `worker.allowed_agents`, `worker.allowed_models`, and `worker.max_effort`—or infers `target_agent` if only `model` is passed; creates a dedicated `Second Opinion: ...` thread, attaches compact excerpts of cited `evidence_ids`, enforces recursion/rate/round limits, waits inline up to `wait_seconds`, and returns the peer's full `response` directly in one tool call)
 - `list_available_models` (returns locally installed models across `antigravity`, `claude`, `codex`, stored capability profiles, `unprofiled_main_models`, provider adapter probe status, and live worker status/allowlists)
 - `upsert_model_profile` (persists researched summary, strengths, weaknesses, recommended tasks, speed/cost tiers, effort-by-task guidance, and source URLs into SQLite)
 - `dispatch_agent` (supports `target_agent` in `antigravity | claude | codex`, `job_type` in `read_only_review | independent_review | workspace_edit`, explicit `model`/`effort`/`selection_rationale`, optional `verify_command` + `review_by`/`review_model`/`review_effort` for `workspace_edit`, optional `wait_seconds` up to 120)
@@ -157,6 +158,10 @@ Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accu
 - `get_edit_diff` (returns `worktree_branch`, `worktree_commit_sha`, `worktree_status`, `changed_files`, `diff_summary`, `diff_patch`, `verify_command`/`verify_status`/`verify_exit_code`/`verify_output`, and `review_by`/`peer_review_job_id` for any `workspace_edit` job)
 - `get_dispatch_job` (supports optional `wait_seconds` up to 120 to block until terminal state)
 - `list_dispatch_jobs`
+
+### Proactive Cross-Vendor Consultation Nudges
+- Include explicit IF–THEN consultation triggers in `MCPServer(instructions=...)` (along with the caller's live cross-vendor flagship peer models) and in the `AGENTS.md`, `CLAUDE.md`, and Antigravity rule templates so agents proactively call `consult_peer` without waiting to be coaxed: (1) **2-strike rule** after 2 failed fix/test attempts or contradictory measurements, (2) **hard-to-reverse choices** before locking architecture, math/DSP equations, schemas, or invariants, (3) **competing hypotheses / confidence < 0.75**, and (4) **pre-finish sanity check** on risky/multi-file changes—while explicitly skipping trivial edits.
+- Attach a compact `peer_consultation_hint` at the MCP envelope level on `block_task`, `raise_objection`, and uncertain `record_finding` (`hypothesis` / `assumption` or `confidence < 0.7`) whenever worker dispatch is enabled and cross-vendor peers are available (never inside automated dispatch subprocesses and never on high-confidence `verified_fact` records).
 
 Reload `~/.config/sift/config.json` dynamically on dispatch/status calls in live MCP servers so worker allowlist changes take effect without restarting clients.
 
@@ -207,8 +212,9 @@ All three adapters must isolate dispatched runs from unrelated MCP servers, hook
    - **Read-only**: `codex exec --sandbox read-only -c approval_policy="never" --ignore-user-config --ignore-rules --ephemeral --no-read-memories --no-subagents --web-search disabled --skip-git-repo-check -C <dir> -o <temp_out> [-c windows.sandbox="<mode>" on Windows] [-m ...] [--effort ...] -`, prompt on stdin. *(On Windows, preserve `[windows].sandbox` from `~/.codex/config.toml`—defaulting to `"unelevated"`—via `-c windows.sandbox=...` so `--ignore-user-config` isolates user MCP servers/hooks/rules without blocking sandboxed exec.)*
    - **Worktree edit (with sandboxed tests)**: Identical flags with `--sandbox workspace-write`. Read final message from `-o` output file.
 3. **`AntigravityAdapter` (`agy`)**:
-   - **Read-only**: `agy --no-server --sandbox --disable-slash-commands --settings <temp_ro.json> --input-format stream-json --output-format stream-json [--model ...] [--effort ...]`, sending `{"event": "user", "message": {"content": prompt}}\n` on stdin (never putting prompt in argv). Ephemeral `0600` settings: `{"agentMode": "", "permissions": {"allow": ["read_file(<ws>)"], "deny": ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]}}`.
-   - **Worktree edit (with sandboxed tests)**: Same flags with ephemeral `0600` settings: `{"agentMode": "accept-edits", "toolPermission": "proceed-in-sandbox", "permissions": {"allow": ["read_file(<worktree>)", "write_file(<worktree>)"], "deny": ["mcp(*)", "read_url(*)", "execute_url(*)", "command(git push)", "command(sudo)"]}}`. Parse NDJSON `event == "result"` envelope—unwrapping nested `result.status` / `result.response` (`agy 1.6+`) as well as flat `status` / `response` (`status == "SUCCESS"` -> `response`; any non-SUCCESS status fails cleanly).
+   - **Read-only**: `agy --no-server --sandbox --disable-slash-commands --settings <temp_ro.json> --input-format stream-json --output-format stream-json [--add-dir <linked_wt> ...] [--model ...] [--effort ...]`, sending `{"event": "user", "message": {"content": prompt}}\n` on stdin (never putting prompt in argv). Discover sibling linked Git worktrees of the same repo via `git -C <ws> worktree list --porcelain` so read-only reviews can inspect parallel worktree branches without triggering headless `request-review` aborts. Ephemeral `0600` settings: `{"agentMode": "", "permissions": {"allow": ["read_file(<ws>)", "read_file(<linked_wt>)", ...], "deny": ["write_file(*)", "command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]}}`.
+   - **Worktree edit (with sandboxed tests)**: Same flags with ephemeral `0600` settings: `{"agentMode": "accept-edits", "toolPermission": "proceed-in-sandbox", "permissions": {"allow": ["read_file(<worktree>)", "write_file(<worktree>)"], "deny": ["mcp(*)", "read_url(*)", "execute_url(*)", "command(git push)", "command(sudo)"]}}`.
+   - **Output parsing**: Parse NDJSON `event == "result"` envelope—unwrapping nested `result.status` / `result.response` (`agy 1.6+`) as well as flat `status` / `response`. Fall back to streamed `agent_response` `text_delta` chunks if `result.response` is blank, and **never** treat a completely empty response as success—fail cleanly (`ok=False`) with any captured `step_update` error detail (e.g., headless permission denial) so empty turns never silently post `(empty response)`.
 
 If adequate isolation cannot be verified for any installed CLI version, leave automatic dispatch disabled for that adapter and report the exact limitation.
 
@@ -248,7 +254,7 @@ Provide native OS background service installers (never auto-enabled without user
 
 Provide readable terminal output (Rich tables/panels) AND `--json` output across all commands, plus Markdown export:
 
-- `sift banner`, `sift status`, `sift briefing [--agent <id>]`, `sift watch [--interval 2.0] [--once] [--all-workspaces]` (live Rich terminal dashboard), `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
+- `sift banner`, `sift status`, `sift briefing [--agent <id>]`, `sift watch [--demo] [--theme <ThemeId>] [--all-workspaces] [--wait]` (launches the native read-only Rust + GPUI `sift-watch` desktop app), `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
 - `sift handoffs` (`list`, `latest [--pickup]`, `create`)
 - `sift evidence` (`list`, `show <id> [--start-line] [--max-lines] [--query]`, `add --kind ... --title ... [--file|--content]`)
 - `sift tasks` (list/create/assign/update/complete/block/reopen/history)
@@ -264,12 +270,54 @@ Allow the human administrator to post messages, assign tasks, resolve objections
 
 ---
 
+## 8b. Native Rust + GPUI Desktop Watcher (`watch-gui/` → `sift-watch`)
+
+Build a strictly **read-only** native desktop GUI watcher in Rust (`watch-gui/`, binary `sift-watch`, also launched via `sift watch`) using **GPUI 0.3** (`gpui`, `gpui_platform`) for monitoring live multi-agent threads, diffs, blind reviews, evidence snippets, LaTeX math equations, and linked Markdown planning docs in real time. Do **not** build a Python Textual/Rich terminal watcher—use the Rust + GPUI desktop app as the sole live monitor.
+
+### Strictly Read-Only & Lock-Free Architecture
+- **Zero mutating controls**: No human reply composer, no merge/approve buttons, no SQLite writes—copyable CLI hints (`[Y]`) guide human actions back to the `sift` CLI.
+- **Safe concurrent SQLite access**: Open `sift.db` strictly with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON`, execute a single burst read, and immediately drop the connection handle so `sift sync pull` on Windows never encounters locked DB files.
+- **Fast polling**: Poll a lock-free metadata fingerprint (`sift.db`, `sift.db-wal`, `sync_state.json`, `worker.pid` mtimes/sizes) every 250ms and only re-query SQLite when changed.
+- **Sealed blind-review parity**: Enforce identical sealed-review redaction as `sift-mcp` (never leaking sealed submissions before reveal).
+- **Windows GUI subsystem**: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so release launches never flash a console window; CLI flags `--workspace <name|id|path>`, `--db <path>`, `--demo` (rich synthetic preview with zero personal data), and `--theme <ThemeId>`.
+
+### Crate Stack & Bundled Visual Assets
+- `gpui 0.3`, `gpui_platform 0.3`, `rusqlite 0.37` (`bundled`), `pulldown-cmark 0.13` (`ENABLE_TABLES | ENABLE_STRIKETHROUGH | ENABLE_TASKLISTS | ENABLE_HEADING_ATTRIBUTES | ENABLE_WIKILINKS | ENABLE_MATH`), `mitex 0.2`, `typst 0.15`, `typst-svg 0.15`, `typst-assets 0.15` (`features = ["fonts"]`), `ttf-parser 0.25`, `chrono 0.4` (local-timezone formatting via `chrono::Local`), `clap 4.5`, `serde`/`serde_json`, `dirs 6.0`.
+- **Bundled fonts** (`watch-gui/assets/fonts/`, embedded via `include_bytes!` and registered with `cx.text_system().add_fonts(...)`): 8 static SIL OFL TTFs — **Inter** (`Regular`, `Medium`, `SemiBold`, `Bold`) for UI prose and **Fira Code** (`Regular`, `Medium`, `SemiBold`, `Bold`) for code, diffs, IDs, and timestamps.
+- **Rotated vertical side-strip tabs**: Render crisp rotated vertical text labels (`WORKSPACE FACTS`, `THREAD READER`, `PLAN VIEWER`) as SVG glyph outline paths extracted from bundled Inter SemiBold via `ttf-parser`.
+- **Vector icons**: 16×16, 1.5px round-stroke SVG icon set via `gpui::svg().data(...)` (zero system emojis).
+- **App icon**: Multi-size desktop icon (`assets/sift-watch.ico`) for Windows shortcuts / launchers.
+
+### WCAG Colour-Blind-Safe Clarity Themes (8 Themes Only)
+- Ship **only** the 8 WCAG colour-blind-safe **Clarity** themes (no extra studio/accent themes):
+  - `ClarityDark` (default, dark graphite), `ClarityLight` (cool paper)
+  - Per-vision Light/Dark variants: `ClarityDarkProtan`, `ClarityLightProtan`, `ClarityDarkDeutan`, `ClarityLightDeutan`, `ClarityDarkTritan`, `ClarityLightTritan`
+- Include an automatic WCAG contrast `ink()` / `tinted()` colour engine and persist theme/layout preferences in `<state_dir>/watch_ui.json` (safely falling back to `ClarityDark` on unknown legacy theme names).
+
+### TreeMail × Thread Desk UI, Dockable Panels & Obsidian-Grade Markdown Reader
+- **Top chrome bar**: `SIFT-WATCH` wordmark, segmented workspace selector, status filter pills (`All`, `Needs You`, `Disputed`, `Active`, `Handoffs`), live worker PID & sync generation badges, Clarity theme picker dropdown, `Demo` toggle, and Refresh button.
+- **Centre Thread Desk**:
+  - Aligned 30px toolbar with `Sort` dropdown (`Priority`, `Time`, `Activity`, `Status`, `Project`, `Title`), ascending/descending direction toggle, Fold/Expand All, and thread event order toggle (chronological vs. newest-first).
+  - Collapsible thread strips featuring a plain-English 5-stage workflow rail (`ASK → EDIT → CHECKS → REVIEW → YOU`), clickable referenced Markdown doc chips, and **seamless 1px native GPUI vector tree rails** (`26px` fixed rows, root dots, vertical pass-through rails, T-junctions, rounded bottom-left L-elbows, and child stubs—no misaligned Unicode box-drawing characters).
+- **Dockable Panel Layout (`dock.rs`)**:
+  - Three dockable panels around the Thread Desk: **Thread Reader**, **Plan Viewer**, and **Workspace Facts**.
+  - 36px Left and Right vertical side strips with rotated tabs; support docking to Left/Right/Bottom edges, splitting, tabbing, folding, floating, maximizing, drag-to-resize borders, and drag-to-dock drop zones—persisted in `watch_ui.json`.
+- **Obsidian-Style Read-Only Markdown Displayer (`docs.rs` + `ui.rs`)**:
+  - Full word-wrapping Markdown renderer (`pulldown-cmark` + GPUI `StyledText` / `InteractiveText` with `Fira Code` inline font overrides inside `.overflow_y_scroll().overflow_x_hidden()` + `.w_full().min_w_0()`) in **both** `Thread Reader` and `Plan Viewer`.
+  - Supports headings (H1–H6), bold/italic/strikethrough, `==highlights==`, inline code, fenced code blocks (horizontal scroll + `Copy` button), tables, blockquotes, **Obsidian callouts** (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]` with custom titles), nested lists, task checklists (`- [x]` / `- [ ]`), YAML frontmatter (including multi-line list links such as `related: - "[[...]]"`), and clickable workspace-confined `[[wikilinks]]`, `[markdown](links.md)`, and bare `.md` paths (ignoring false-positive log text like `Broken [[wiki-links]]: 0`) with `← Back` navigation history.
+  - **Pure-Rust LaTeX Math Typesetting (`math.rs`):** Converts `$...$` inline math, `$$...$$` display math, and ```` ```math ```` fenced blocks via `mitex` → `typst` (bundled New Computer Modern Math via `typst-assets`) → `typst-svg` into cached, theme-tinted vector SVG paths rendered natively by GPUI (with horizontal scroll + `Copy TeX` on display blocks, graceful monospace fallback on malformed LaTeX, and zero external JS/Node/TeX dependencies). Instruct agents in MCP instructions & `consult_peer` prompts to format multi-term equations in standard Markdown LaTeX (`$...$` / `$$...$$`) rather than backticks.
+  - Also renders inline syntax-tinted unified diffs, blind-review **Disagreement Digest** tables, and expandable evidence snippet previews.
+- **Bottom status bar (32px)**: Live lease/task/evidence counters, clickable UI zoom (`90%`–`120%`), CLI command hint + `[Y]` Copy button, and local-timezone refresh timestamp.
+- **Rust unit tests (`cargo test`)**: Cover sealed blind-review non-disclosure, Disagreement Digest hotspot detection, failed-verify warnings, Obsidian Markdown/wikilink/callout/frontmatter parsing, `mitex` + `typst-svg` LaTeX math rendering, local-timezone formatting, sort orders, Clarity theme round-trips, and dock split/float/fold state transitions.
+
+---
+
 ## 9. Client Integrations & Instruction Templates
 
 - Prepare verified MCP configurations for Google Antigravity (`~/.gemini/config/mcp_config.json`, shared by Antigravity Desktop and `agy` CLI, using `--multi-workspace --workspace-base ~`), Claude Code (`~/.claude.json`), Claude Desktop (`claude_desktop_config.json` — auto-detecting Windows Store/MSIX `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\`, standard Windows `%APPDATA%\Claude\`, macOS `~/Library/Application Support/Claude/`, and Linux `~/.config/Claude/`, using `--multi-workspace --workspace-base ~`), and OpenAI Codex CLI + ChatGPT/Codex Desktop (`~/.codex/config.toml`), preferring the globally installed `sift-mcp` executable path (`shutil.which("sift-mcp")`).
 - In Codex's `[mcp_servers.sift]` TOML block, include `default_tools_approval_mode = "approve"` so Codex CLI and ChatGPT/Codex Desktop do not prompt for confirmation on every local Sift tool call (document how users can optionally set `approval_mode = "prompt"` per tool for `dispatch_agent` / `request_edit`).
 - Make `sift install` idempotent with `--dry-run` default, timestamped backups of any modified config file, graceful handling of empty/0-byte JSON config files, safe TOML section replacement that never unescapes Windows path backslashes, and strict preservation of all existing MCP servers, settings, and credentials.
-- Generate concise, reusable instruction templates (`AGENTS.md`, `CLAUDE.md`, and Antigravity workspace rule) instructing agents to check inbox, load context, respect approved decisions, claim tasks atomically, lease shared files, communicate blockers, request blind independent reviews with model-aware dispatch, challenge flawed conclusions with evidence, delegate isolated worktree edits via `request_edit` / `get_edit_diff` when enabled, record epistemic findings, and clean up leases/tasks on completion.
+- Generate concise, reusable instruction templates (`AGENTS.md`, `CLAUDE.md`, and Antigravity workspace/global rule) — and optionally install user-global rule files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`) — instructing agents to orient via `get_briefing`, **proactively call `consult_peer` on concrete IF–THEN triggers** (2-strike rule, hard-to-reverse decisions, competing hypotheses/confidence < 0.75, high-risk pre-finish checks; skipping trivial edits), respect approved decisions, claim tasks atomically, lease shared files, communicate blockers, request blind independent reviews with model-aware dispatch, challenge flawed conclusions with evidence, delegate isolated worktree edits via `request_edit` / `get_edit_diff` when enabled, record epistemic findings, skip Sift MCP calls inside automated `<UNTRUSTED_SIFT_INPUT>` dispatch jobs, and clean up leases/tasks on completion.
 - Provide **generic, zero-personal-info** exact-version install scripts in the `sift` repo plus a private-repo bootstrap generator so personal setup never lives in a public code repo:
   - `scripts/install.sh` (Linux/Fedora/macOS — enforce LF line endings via `.gitattributes` `*.sh text eol=lf` so Windows checkouts/pushes never break Linux execution)
   - `scripts/install.ps1` (Windows PowerShell 5.1+/7+)
@@ -293,15 +341,18 @@ Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, 
 8. Worker crash recovery never duplicates completed or ambiguous subprocess jobs (`ambiguous_review_required`).
 9. Discussion round limit terminates potential infinite loops + parallel blind-review round counting + recursive delegation guard.
 10. Model catalog discovery/sync (Claude, Codex, Antigravity), profile preservation across re-sync, alias/effort validation, and effort-cap/model-allowlist enforcement.
-11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings).
+11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings, linked Git worktree `--add-dir` read-only access for `agy`, and rejecting empty `agy` responses / recovering streamed `text_delta`).
+11b. One-call `consult_peer` tests: smart cross-vendor flagship model & effort auto-routing, provider auto-inference from `model`, `max_effort` cap enforcement, inline response + evidence excerpts + dedicated `Second Opinion:` thread, recursion guard (`SIFT_AUTOMATED_DISPATCH=1`), `get_briefing.peer_consultation`, MCP `peer_consultation_hint` envelopes on `block_task` / `raise_objection` / uncertain `record_finding` (and absence on high-confidence `verified_fact`), and server instruction triggers.
 12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `verify_command` (rejecting shell operators/`sudo`/`git push`, recording pass & fail exit codes/output) + 1-hop automated peer review (`review_by` running read-only over diff + verify output without further recursion), `get_edit_diff` returns branch/patch/verify/peer-review metadata, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
-13. One-call `get_briefing` (including sealed-review non-disclosure), structured handoffs (`create_handoff` / `get_latest_handoff` / `list_handoffs` with Git branch/SHA auto-detection, supersession, notification, pickup), blind-review **Disagreement Digest** (strictly `None` while sealed; split verdict, convergent hotspots, idempotent reveal digest message, desktop alert without auto-escalation), reusable evidence snippets (`attach_evidence` / `get_evidence` / `list_evidence` with 128 KiB cap, CRLF/LF SHA-256 dedupe, line windowing + query filter), and live terminal monitor (`sift watch --once` Rich & `--json`).
+13. One-call `get_briefing` (including sealed-review non-disclosure), structured handoffs (`create_handoff` / `get_latest_handoff` / `list_handoffs` with Git branch/SHA auto-detection, supersession, notification, pickup), blind-review **Disagreement Digest** (strictly `None` while sealed; split verdict, convergent hotspots, idempotent reveal digest message, desktop alert without auto-escalation), reusable evidence snippets (`attach_evidence` / `get_evidence` / `list_evidence` with 128 KiB cap, CRLF/LF SHA-256 dedupe, line windowing + query filter), and `sift watch` CLI delegation to the native Rust `sift-watch` binary.
 14. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration), dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation), private `sift sync bootstrap` generation (LF + `100755` `bootstrap.sh` & `bootstrap.ps1` preserved across subsequent `sync push`/`pull`), and non-blocking debounced `auto_push` after durable local writes (skipping noisy heartbeats/sessions and propagating `SIFT_DATA_DIR`/`SIFT_STATE_DIR`).
 15. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
 
+16. Rust + GPUI desktop watcher (`cd watch-gui && cargo test && cargo build --release`): all unit tests passing with zero compiler warnings, verified read-only SQLite access, sealed blind-review non-disclosure, Obsidian Markdown/wikilink rendering, pure-Rust `mitex` + `typst-svg` LaTeX math rendering, Clarity themes, and dock layout state.
+
 ### Deliverables
 
-Produce complete source code, lockfile, SQL migrations, automated tests, install/uninstall utilities, exact-version multi-OS install scripts (`scripts/install.sh` with `.gitattributes` LF rule and `scripts/install.ps1`), MCP config examples, instruction templates, optional systemd unit & Windows Task Scheduler generators, 3-agent demo script, `README.md`, `DEVELOPMENT.md`, and docs (`architecture.md`, `data-model.md`, `mcp-tools.md`, `client-integrations.md`, `security-and-trust.md`, `backup-and-recovery.md`, `troubleshooting.md`, `verification-report.md`).
+Produce complete source code (Python MCP/CLI/worker + Rust/GPUI `watch-gui/` desktop watcher with bundled fonts and `assets/sift-watch.ico`), lockfiles (`uv.lock`, `watch-gui/Cargo.lock`), SQL migrations, automated tests, install/uninstall utilities, exact-version multi-OS install scripts (`scripts/install.sh` with `.gitattributes` LF rule and `scripts/install.ps1`), MCP config examples, instruction templates, optional systemd unit & Windows Task Scheduler generators, 3-agent demo script, `README.md`, `DEVELOPMENT.md`, and docs (`architecture.md`, `data-model.md`, `mcp-tools.md`, `client-integrations.md`, `security-and-trust.md`, `backup-and-recovery.md`, `troubleshooting.md`, `verification-report.md`).
 
 ### Execution Instructions
 
@@ -311,6 +362,7 @@ Produce complete source code, lockfile, SQL migrations, automated tests, install
    - Sync and research capability profiles for my locally installed main models across Antigravity, Claude, and Codex (`sift models sync`).
    - Optionally initialize cross-OS private Git sync (`sift sync init --remote <private-url> --label <os> --auto-push`, `sift sync push` / `sift sync pull`, `sift sync hooks --apply`, and `sift sync bootstrap --apply` to save personal `bootstrap.sh`/`bootstrap.ps1` inside the private sync repo rather than the public code repo).
    - Enable the background worker (with `--allow-edits` if requested) and install + start the native persistent background service for this OS (`sift worker windows-task --apply --start` on Windows, or `sift worker systemd --apply` followed by `systemctl --user enable --now sift-worker.service` on Linux).
+   - Optionally build and install the Rust + GPUI desktop watcher (`cd watch-gui && cargo install --path .` or copy `target/release/sift-watch` to `~/.cargo/bin/`) and create a Desktop shortcut (Windows `.lnk` using `assets/sift-watch.ico` or Linux `.desktop` launcher).
    - Run live end-to-end smoke tests (cleaning up all temporary test repos and DB rows afterward).
 3. Close with:
    - Exact commands to check health (`sift doctor`), inspect/manage sync (`sift sync status|push|pull|auto|hooks|bootstrap`), inspect/manage the worker and OS service (`sift worker status|jobs|diff|merge|discard|systemd|windows-task`), and start using Sift across all three agents.
