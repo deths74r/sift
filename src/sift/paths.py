@@ -179,16 +179,18 @@ def resolve_paths(
         cfg_p = Path(config_override).expanduser().resolve()
         config_dir = cfg_p.parent if cfg_p.suffix == ".json" else cfg_p
 
+    default_db_path = (data_dir / "sift.db").resolve()
     if db_override is not None:
         db_path = Path(db_override).expanduser().resolve()
-        if not os.environ.get("SIFT_DATA_DIR") and not os.environ.get("XDG_DATA_HOME"):
-            data_dir = db_path.parent
-        if not os.environ.get("SIFT_STATE_DIR") and not os.environ.get("XDG_STATE_HOME"):
-            state_dir = db_path.parent
+        if os.path.normcase(str(db_path)) != os.path.normcase(str(default_db_path)):
+            if not os.environ.get("SIFT_DATA_DIR") and not os.environ.get("XDG_DATA_HOME"):
+                data_dir = db_path.parent
+            if not os.environ.get("SIFT_STATE_DIR") and not os.environ.get("XDG_STATE_HOME"):
+                state_dir = db_path.parent
     elif os.environ.get("SIFT_DB"):
         db_path = Path(os.environ["SIFT_DB"]).expanduser().resolve()
     else:
-        db_path = data_dir / "sift.db"
+        db_path = default_db_path
 
     return SiftPaths(
         data_dir=data_dir,

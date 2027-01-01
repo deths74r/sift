@@ -313,3 +313,25 @@ def test_windowless_subprocess_and_windows_worker_task(sift_env):
     assert wt_custom["windowless"] is True
     assert wt_custom["launcher_execute"].lower() == "wscript.exe"
     assert "//B //Nologo" in wt_custom["launcher_arguments"]
+
+
+def test_resolve_paths_preserves_state_dir_for_default_db_override(tmp_path, monkeypatch):
+    from sift.paths import resolve_paths
+
+    for var in ("SIFT_DATA_DIR", "SIFT_CONFIG_DIR", "SIFT_STATE_DIR", "SIFT_DB", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+
+    base_paths = resolve_paths()
+    same_db_paths = resolve_paths(db_override=base_paths.db_path)
+    assert same_db_paths.db_path == base_paths.db_path
+    assert same_db_paths.data_dir == base_paths.data_dir
+    assert same_db_paths.state_dir == base_paths.state_dir
+    assert same_db_paths.worker_pid_path == base_paths.worker_pid_path
+    assert same_db_paths.sync_state_path == base_paths.sync_state_path
+
+    # Explicit non-default DB still isolates data_dir and state_dir alongside the custom DB
+    custom_db = tmp_path / "isolated" / "sift.db"
+    custom_paths = resolve_paths(db_override=custom_db)
+    assert custom_paths.db_path == custom_db.resolve()
+    assert custom_paths.data_dir == custom_db.parent.resolve()
+    assert custom_paths.state_dir == custom_db.parent.resolve()

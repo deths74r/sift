@@ -42,17 +42,26 @@ impl SiftPaths {
         let mut data_dir = resolve_dir("SIFT_DATA_DIR", "XDG_DATA_HOME", ".local/share", "LOCALAPPDATA");
         let config_dir = resolve_dir("SIFT_CONFIG_DIR", "XDG_CONFIG_HOME", ".config", "APPDATA");
         let mut state_dir = resolve_dir("SIFT_STATE_DIR", "XDG_STATE_HOME", ".local/state", "LOCALAPPDATA");
+        let default_db_path = data_dir.join("sift.db");
 
         let db_path = if let Some(p) = db_override {
             let p = p.to_path_buf();
-            if env::var_os("SIFT_DATA_DIR").is_none() && env::var_os("XDG_DATA_HOME").is_none() {
-                if let Some(parent) = p.parent() {
-                    data_dir = parent.to_path_buf();
+            let same_as_default = p == default_db_path
+                || fs::canonicalize(&p)
+                    .ok()
+                    .zip(fs::canonicalize(&default_db_path).ok())
+                    .map(|(a, b)| a == b)
+                    .unwrap_or(false);
+            if !same_as_default {
+                if env::var_os("SIFT_DATA_DIR").is_none() && env::var_os("XDG_DATA_HOME").is_none() {
+                    if let Some(parent) = p.parent() {
+                        data_dir = parent.to_path_buf();
+                    }
                 }
-            }
-            if env::var_os("SIFT_STATE_DIR").is_none() && env::var_os("XDG_STATE_HOME").is_none() {
-                if let Some(parent) = p.parent() {
-                    state_dir = parent.to_path_buf();
+                if env::var_os("SIFT_STATE_DIR").is_none() && env::var_os("XDG_STATE_HOME").is_none() {
+                    if let Some(parent) = p.parent() {
+                        state_dir = parent.to_path_buf();
+                    }
                 }
             }
             p
@@ -60,10 +69,10 @@ impl SiftPaths {
             if !val.trim().is_empty() {
                 PathBuf::from(val)
             } else {
-                data_dir.join("sift.db")
+                default_db_path
             }
         } else {
-            data_dir.join("sift.db")
+            default_db_path
         };
 
         Self {
@@ -198,4 +207,28 @@ fn is_pid_alive(pid: u32) -> bool {
     let err = std::io::Error::last_os_error();
     // EPERM (1) means the process exists, owned by another user
     err.raw_os_error() == Some(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_db_override_preserves_state_dir() {
+        let base = SiftPaths::resolve(None);
+        let same = SiftPaths::resolve(Some(&base.db_path));
+        assert_eq!(same.db_path, base.db_path);
+        assert_eq!(same.data_dir, base.data_dir);
+        assert_eq!(same.state_dir, base.state_dir);
+
+        let custom_db = env::temp_dir().join("sift-watch-test-isolated").join("sift.db");
+        let custom = SiftPaths::resolve(Some(&custom_db));
+        assert_eq!(custom.db_path, custom_db);
+        if env::var_os("SIFT_DATA_DIR").is_none() && env::var_os("XDG_DATA_HOME").is_none() {
+            assert_eq!(custom.data_dir, custom_db.parent().unwrap());
+        }
+        if env::var_os("SIFT_STATE_DIR").is_none() && env::var_os("XDG_STATE_HOME").is_none() {
+            assert_eq!(custom.state_dir, custom_db.parent().unwrap());
+        }
+    }
 }
