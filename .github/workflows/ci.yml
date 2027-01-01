@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Check bash installer syntax (Linux)
+        if: runner.os == 'Linux'
+        run: bash -n scripts/install.sh
+
+      - name: Run pytest
+        env:
+          SIFT_DISABLE_NOTIFICATIONS: "1"
+        run: uv run pytest -v
+
+  watch-gui-fedora:
+    name: Rust GPUI sift-watch (Fedora Linux)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora GPUI build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git curl ca-certificates gcc gcc-c++ clang pkg-config \
+            wayland-devel libxkbcommon-devel libxkbcommon-x11-devel \
+            libxcb-devel xcb-util-devel fontconfig-devel vulkan-loader-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Rust version
+        run: rustc --version && cargo --version
+
+      - name: Run watch-gui tests (Wayland + X11)
+        working-directory: watch-gui
+        run: cargo test --locked
+
+      - name: Build watch-gui release binary (Fedora)
+        working-directory: watch-gui
+        run: cargo build --release --locked
+
+      - name: Check binary exists
+        run: ls -lh watch-gui/target/release/sift-watch
+
+  watch-gui-windows:
+    name: Rust GPUI sift-watch (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: watch-gui
+
+      - name: Run watch-gui tests
+        working-directory: watch-gui
+        run: cargo test --locked
