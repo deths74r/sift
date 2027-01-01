@@ -239,24 +239,54 @@ if [[ "$SHOULD_INSTALL_HOOKS" == "1" ]]; then
   run_cmd "$SIFT_BIN" install-hooks --client claude --apply
 fi
 
-# Install global agent rule files if missing (never overwrites existing user rules)
-install_rule_if_missing() {
+# Upsert Sift collaboration rule block into global agent instruction files
+# (creates if missing, appends if custom instructions exist, updates only the
+#  <!-- sift:start --> ... <!-- sift:end --> block on subsequent runs).
+upsert_sift_rule() {
   local src="$1" dst="$2"
   [[ -f "$src" ]] || return 0
-  if [[ -f "$dst" ]]; then
+  if [[ "$DRY_RUN" == "1" ]]; then
+    if [[ -f "$dst" ]]; then
+      echo "[dry-run] upsert Sift rule block into existing $dst (with backup, preserving custom rules)"
+    else
+      echo "[dry-run] write Sift rule block to $dst"
+    fi
     return 0
   fi
-  echo "==> Installing default Sift collaboration rule: $dst"
-  if [[ "$DRY_RUN" == "1" ]]; then
-    echo "[dry-run] cp $src $dst"
-  else
-    mkdir -p "$(dirname "$dst")"
-    cp "$src" "$dst"
-  fi
+  echo "==> Syncing Sift collaboration rules into $dst"
+  mkdir -p "$(dirname "$dst")"
+  python3 - "$src" "$dst" <<'PYEOF'
+import re, shutil, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+body = src.read_text(encoding="utf-8").replace("\r\n", "\n")
+# Strip optional YAML frontmatter so appending into an existing file stays valid Markdown
+body = re.sub(r"\A---\n.*?\n---\n+", "", body, count=1, flags=re.S).strip()
+block = f"<!-- sift:start -->\n{body}\n<!-- sift:end -->\n"
+
+if not dst.exists():
+    dst.write_text(block, encoding="utf-8", newline="\n")
+    sys.exit(0)
+
+existing = dst.read_text(encoding="utf-8").replace("\r\n", "\n")
+pattern = re.compile(r"<!-- sift:start -->.*?<!-- sift:end -->\n?", re.S)
+if pattern.search(existing):
+    updated = pattern.sub(lambda _m: block, existing, count=1)
+else:
+    sep = "\n\n" if existing.strip() else ""
+    updated = existing.rstrip() + sep + block
+
+if updated != existing:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    shutil.copy2(dst, dst.with_name(f"{dst.name}.sift-backup.{stamp}"))
+    dst.write_text(updated, encoding="utf-8", newline="\n")
+PYEOF
 }
-[[ -d "$HOME/.claude" ]] && install_rule_if_missing "$REPO_ROOT/templates/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
-[[ -d "$HOME/.codex" ]] && install_rule_if_missing "$REPO_ROOT/templates/AGENTS.md" "$HOME/.codex/AGENTS.md"
-[[ -d "$HOME/.gemini" ]] && install_rule_if_missing "$REPO_ROOT/templates/antigravity-sift-rule.md" "$HOME/.gemini/config/GEMINI.md"
+[[ -d "$HOME/.claude" ]] && upsert_sift_rule "$REPO_ROOT/templates/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+[[ -d "$HOME/.codex" ]] && upsert_sift_rule "$REPO_ROOT/templates/AGENTS.md" "$HOME/.codex/AGENTS.md"
+[[ -d "$HOME/.gemini" ]] && upsert_sift_rule "$REPO_ROOT/templates/antigravity-sift-rule.md" "$HOME/.gemini/config/GEMINI.md"
 
 echo "==> Syncing locally installed model catalogs"
 run_cmd "$SIFT_BIN" models sync

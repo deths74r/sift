@@ -150,21 +150,48 @@ if ($InstallClaudeHooks) {
   Invoke-Step $SiftBin @("install-hooks", "--client", "claude", "--apply")
 }
 
-# Install global agent rule files if missing (never overwrites existing user rules)
+# Upsert Sift collaboration rule block into global agent instruction files
+# (creates if missing, appends if custom instructions exist, updates only the
+#  <!-- sift:start --> ... <!-- sift:end --> block on subsequent runs).
 $rulePairs = @(
   @{ CheckDir = (Join-Path $HOME ".claude"); Src = (Join-Path $RepoRoot "templates\CLAUDE.md"); Dst = (Join-Path $HOME ".claude\CLAUDE.md") },
   @{ CheckDir = (Join-Path $HOME ".codex");  Src = (Join-Path $RepoRoot "templates\AGENTS.md"); Dst = (Join-Path $HOME ".codex\AGENTS.md") },
   @{ CheckDir = (Join-Path $HOME ".gemini"); Src = (Join-Path $RepoRoot "templates\antigravity-sift-rule.md"); Dst = (Join-Path $HOME ".gemini\config\GEMINI.md") }
 )
 foreach ($rp in $rulePairs) {
-  if ((Test-Path $rp.CheckDir) -and (Test-Path $rp.Src) -and (-not (Test-Path $rp.Dst))) {
-    Write-Host "==> Installing default Sift collaboration rule: $($rp.Dst)"
+  if ((Test-Path $rp.CheckDir) -and (Test-Path $rp.Src)) {
     if ($DryRun) {
-      Write-Host "[dry-run] Copy-Item $($rp.Src) $($rp.Dst)"
+      if (Test-Path $rp.Dst) {
+        Write-Host "[dry-run] upsert Sift rule block into existing $($rp.Dst) (with backup, preserving custom rules)"
+      } else {
+        Write-Host "[dry-run] write Sift rule block to $($rp.Dst)"
+      }
+      continue
+    }
+    Write-Host "==> Syncing Sift collaboration rules into $($rp.Dst)"
+    $dstDir = Split-Path -Parent $rp.Dst
+    if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+
+    $rawBody = [System.IO.File]::ReadAllText($rp.Src, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n"
+    $cleanBody = ([regex]::Replace($rawBody, "(?s)\A---\n.*?\n---\n+", "")).Trim()
+    $block = "<!-- sift:start -->`n$cleanBody`n<!-- sift:end -->`n"
+
+    if (-not (Test-Path $rp.Dst)) {
+      [System.IO.File]::WriteAllText($rp.Dst, $block, (New-Object System.Text.UTF8Encoding($false)))
     } else {
-      $dstDir = Split-Path -Parent $rp.Dst
-      if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
-      Copy-Item -Path $rp.Src -Destination $rp.Dst
+      $existing = [System.IO.File]::ReadAllText($rp.Dst, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n"
+      $re = [regex]"(?s)<!-- sift:start -->.*?<!-- sift:end -->\n?"
+      if ($re.IsMatch($existing)) {
+        $updated = $re.Replace($existing, { param($m) $block }, 1)
+      } else {
+        $sep = if ($existing.Trim()) { "`n`n" } else { "" }
+        $updated = $existing.TrimEnd() + $sep + $block
+      }
+      if ($updated -ne $existing) {
+        $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+        Copy-Item -Path $rp.Dst -Destination ("$($rp.Dst).sift-backup.$stamp") -Force
+        [System.IO.File]::WriteAllText($rp.Dst, $updated, (New-Object System.Text.UTF8Encoding($false)))
+      }
     }
   }
 }
