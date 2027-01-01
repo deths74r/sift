@@ -191,7 +191,18 @@ def render_watch_dashboard(snap: dict[str, Any]) -> RenderableType:
         has_collab = True
         vis_col = "yellow" if rev.visibility_state == "sealed" else "green"
         pending_str = f"pending:{','.join(rev.pending_reviewers)}" if rev.pending_reviewers else "all in"
-        collab_table.add_row("REVIEW", rev.id, rev.title[:48], f"[{vis_col}]{rev.visibility_state}[/{vis_col}] ({pending_str})")
+        digest_tag = ""
+        if rev.digest:
+            if rev.digest.get("is_split"):
+                digest_tag = " [bold red]SPLIT[/bold red]"
+            elif rev.digest.get("has_high_severity"):
+                digest_tag = f" [red]{str(rev.digest.get('highest_severity')).upper()}[/red]"
+        collab_table.add_row(
+            "REVIEW",
+            rev.id,
+            rev.title[:48],
+            f"[{vis_col}]{rev.visibility_state}[/{vis_col}] ({pending_str}){digest_tag}",
+        )
     for obj in snap["objections"]:
         has_collab = True
         collab_table.add_row("OBJECTION", obj.id, obj.summary[:48], f"[yellow]{obj.severity}[/yellow]")

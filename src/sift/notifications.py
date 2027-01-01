@@ -119,3 +119,35 @@ def notify_dispatch_job_finished(job: DispatchJobRecord, enabled: bool = True) -
         return False
     title, body = format_job_notification(job)
     return send_desktop_notification(title, body)
+
+
+def format_review_reveal_notification(
+    review_id: str,
+    review_title: str,
+    digest: dict[str, object],
+) -> tuple[str, str]:
+    """Build desktop notification for a revealed blind review with split verdict or high severity."""
+    outcome = str(digest.get("outcome") or "revealed")
+    highest_sev = str(digest.get("highest_severity") or "info")
+    hotspots = digest.get("convergent_hotspots") or []
+    hotspot_part = f", {len(hotspots)} shared hotspot(s)" if isinstance(hotspots, list) and hotspots else ""
+    if digest.get("is_split"):
+        title = f"Sift: Split blind review ({review_id})"
+    else:
+        title = f"Sift: {highest_sev.upper()} finding in review ({review_id})"
+    body = f"{review_title[:90]} — outcome={outcome}, max_severity={highest_sev}{hotspot_part}. Run: sift reviews show {review_id}"
+    return title, body
+
+
+def notify_review_revealed(
+    review_id: str,
+    review_title: str,
+    digest: dict[str, object],
+    enabled: bool = True,
+) -> bool:
+    if not enabled:
+        return False
+    if not digest.get("is_split") and not digest.get("has_high_severity"):
+        return False
+    title, body = format_review_reveal_notification(review_id, review_title, digest)
+    return send_desktop_notification(title, body)

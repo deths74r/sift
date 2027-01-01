@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -22,6 +23,7 @@ from sift.models import (
     DecisionRecord,
     DispatchJobRecord,
     EscalationRecord,
+    EvidenceSnippetRecord,
     FileLeaseRecord,
     FindingRecord,
     HandoffRecord,
@@ -35,6 +37,7 @@ from sift.models import (
     TaskRecord,
     utc_now_iso,
 )
+from sift.notifications import notify_review_revealed
 from sift.paths import SiftPaths, atomic_write_text
 from sift.providers import ProviderAdapter, default_provider_registry
 from sift.workspace import (
@@ -62,6 +65,168 @@ VALID_VERDICTS = {
     "needs_discussion",
 }
 VALID_SEVERITIES = {"info", "minor", "major", "critical", "blocker"}
+SEVERITY_RANK = {"info": 0, "minor": 1, "major": 2, "critical": 3, "blocker": 4}
+APPROVE_VERDICTS = {"approve", "approve_with_comments"}
+CHANGE_VERDICTS = {"request_changes", "reject"}
+VALID_EVIDENCE_KINDS = {
+    "log",
+    "stack_trace",
+    "diff",
+    "benchmark",
+    "test_output",
+    "command_output",
+    "code_excerpt",
+    "note",
+}
+MAX_EVIDENCE_BYTES = 131_072  # 128 KiB UTF-8 cap so SQLite + Git sync stay fast and portable
+
+
+def compute_review_digest(submissions: list[ReviewSubmissionRecord]) -> dict[str, Any]:
+    """Deterministically summarize agreement, split verdicts, hotspots, and risk across revealed review submissions."""
+    if not submissions:
+        return {
+            "outcome": "no_submissions",
+            "is_split": False,
+            "has_high_severity": False,
+            "highest_severity": "info",
+            "severity_gap": False,
+            "confidence_min": None,
+            "confidence_max": None,
+            "confidence_spread": 0.0,
+            "verdict_counts": {},
+            "reviewer_matrix": [],
+            "convergent_hotspots": [],
+            "solo_file_refs": [],
+            "unresolved_concerns": [],
+            "alternative_implementations": [],
+            "summary_text": "No review submissions recorded.",
+        }
+
+    verdict_counts: dict[str, int] = {}
+    reviewer_matrix: list[dict[str, Any]] = []
+    sev_ranks: list[int] = []
+    confidences: list[float] = []
+    path_reviewers: dict[str, set[str]] = {}
+    path_lines: dict[str, list[str]] = {}
+    unresolved: list[dict[str, str]] = []
+    alternatives: list[dict[str, str]] = []
+
+    for sub in submissions:
+        verdict_counts[sub.verdict] = verdict_counts.get(sub.verdict, 0) + 1
+        sev_rank = SEVERITY_RANK.get(sub.severity, 0)
+        sev_ranks.append(sev_rank)
+        confidences.append(float(sub.confidence))
+        reviewer_matrix.append(
+            {
+                "reviewer": sub.reviewer,
+                "verdict": sub.verdict,
+                "severity": sub.severity,
+                "confidence": round(float(sub.confidence), 3),
+            }
+        )
+        for ref in sub.file_refs:
+            if not isinstance(ref, dict):
+                continue
+            raw_path = str(ref.get("path") or ref.get("file") or "").strip().replace("\\", "/")
+            if raw_path.startswith("./"):
+                raw_path = raw_path[2:]
+            if not raw_path:
+                continue
+            path_reviewers.setdefault(raw_path, set()).add(sub.reviewer)
+            line_val = ref.get("lines") or ref.get("line") or ref.get("start_line")
+            if line_val is not None:
+                path_lines.setdefault(raw_path, []).append(f"{sub.reviewer}:{line_val}")
+        for concern in sub.unresolved_concerns:
+            if concern and str(concern).strip():
+                unresolved.append({"reviewer": sub.reviewer, "concern": str(concern).strip()})
+        for alt in sub.alternative_implementations:
+            if alt and str(alt).strip():
+                alternatives.append({"reviewer": sub.reviewer, "alternative": str(alt).strip()})
+
+    max_sev_rank = max(sev_ranks)
+    min_sev_rank = min(sev_ranks)
+    highest_severity = next(
+        (name for name, rank in SEVERITY_RANK.items() if rank == max_sev_rank),
+        "info",
+    )
+    has_high_severity = max_sev_rank >= SEVERITY_RANK["critical"]
+
+    non_abstain = [s.verdict for s in submissions if s.verdict != "abstain"]
+    is_split = False
+    if len(submissions) == 1:
+        outcome = "single_submission"
+    elif not non_abstain:
+        outcome = "abstained"
+    elif all(v in APPROVE_VERDICTS for v in non_abstain):
+        outcome = "unanimous_approve"
+    elif all(v in CHANGE_VERDICTS for v in non_abstain):
+        outcome = "unanimous_changes"
+    elif all(v == "needs_discussion" for v in non_abstain):
+        outcome = "needs_discussion"
+    else:
+        outcome = "split_verdict"
+        is_split = True
+
+    severity_gap = len(submissions) >= 2 and (
+        (max_sev_rank - min_sev_rank >= 2) or (is_split and max_sev_rank >= SEVERITY_RANK["major"])
+    )
+
+    conf_min = round(min(confidences), 3)
+    conf_max = round(max(confidences), 3)
+    conf_spread = round(conf_max - conf_min, 3)
+
+    convergent_hotspots: list[dict[str, Any]] = []
+    solo_file_refs: list[dict[str, Any]] = []
+    for fpath, rev_set in sorted(path_reviewers.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        sorted_revs = sorted(rev_set)
+        if len(sorted_revs) >= 2:
+            convergent_hotspots.append(
+                {
+                    "path": fpath,
+                    "reviewers": sorted_revs,
+                    "count": len(sorted_revs),
+                    "lines": path_lines.get(fpath, []),
+                }
+            )
+        else:
+            solo_file_refs.append(
+                {
+                    "path": fpath,
+                    "reviewer": sorted_revs[0],
+                    "lines": path_lines.get(fpath, []),
+                }
+            )
+
+    matrix_str = ", ".join(
+        f"{m['reviewer']}={m['verdict']}({m['severity']}, conf={m['confidence']:.2f})"
+        for m in reviewer_matrix
+    )
+    summary_lines = [
+        f"Outcome: {outcome} | Max severity: {highest_severity} | Reviewers: {matrix_str}"
+    ]
+    if convergent_hotspots:
+        hs = ", ".join(f"{h['path']} ({','.join(h['reviewers'])})" for h in convergent_hotspots[:5])
+        summary_lines.append(f"Convergent hotspots (independently flagged by 2+ reviewers): {hs}")
+    if unresolved:
+        summary_lines.append(f"Unresolved concerns: {len(unresolved)}")
+
+    return {
+        "outcome": outcome,
+        "is_split": is_split,
+        "has_high_severity": has_high_severity,
+        "highest_severity": highest_severity,
+        "severity_gap": severity_gap,
+        "confidence_min": conf_min,
+        "confidence_max": conf_max,
+        "confidence_spread": conf_spread,
+        "verdict_counts": verdict_counts,
+        "reviewer_matrix": reviewer_matrix,
+        "convergent_hotspots": convergent_hotspots,
+        "solo_file_refs": solo_file_refs,
+        "unresolved_concerns": unresolved,
+        "alternative_implementations": alternatives,
+        "summary_text": "\n".join(summary_lines),
+    }
 VALID_VOTES = {"approve", "reject", "abstain", "approve_with_conditions"}
 TERMINAL_JOB_STATUSES = {
     "completed",
@@ -309,7 +474,13 @@ class SiftService:
         conn: sqlite3.Connection,
         review_id: str,
         revealed_by: str,
-    ) -> None:
+    ) -> dict[str, Any] | None:
+        req = conn.execute(
+            "SELECT * FROM review_requests WHERE id = ?",
+            (review_id,),
+        ).fetchone()
+        was_sealed = req is not None and req["visibility_state"] == "sealed"
+
         now = utc_now_iso()
         conn.execute(
             """
@@ -336,6 +507,66 @@ class SiftService:
             """,
             (review_id,),
         )
+
+        if not was_sealed or req is None:
+            return None
+
+        sub_rows = conn.execute(
+            "SELECT * FROM review_submissions WHERE review_request_id = ? ORDER BY created_at ASC",
+            (review_id,),
+        ).fetchall()
+        subs = [self._row_to_submission(sr) for sr in sub_rows]
+        digest = compute_review_digest(subs)
+
+        # Post idempotent reveal digest message into the review thread so peers & requester see divergences immediately
+        idemp = f"review_reveal_digest:{review_id}"
+        existing_msg = conn.execute(
+            "SELECT id FROM messages WHERE workspace_id = ? AND idempotency_key = ?",
+            (req["workspace_id"], idemp),
+        ).fetchone()
+        if existing_msg is None:
+            mid = _new_id("msg")
+            body_lines = [
+                f"Blind review `{review_id}` revealed ({revealed_by}).",
+                digest["summary_text"],
+            ]
+            if digest["unresolved_concerns"]:
+                body_lines.append("Unresolved concerns:")
+                for item in digest["unresolved_concerns"][:6]:
+                    body_lines.append(f"- [{item['reviewer']}] {item['concern']}")
+            if digest["is_split"] or digest["has_high_severity"]:
+                body_lines.append(
+                    "Note: Reviewers diverged or flagged critical/blocker issues. "
+                    "Address concrete evidence in-thread or escalate deadlocks via `escalate_to_human`."
+                )
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    id, workspace_id, thread_id, sender, priority, kind, subject, body,
+                    idempotency_key, visibility_state, review_request_id, created_at
+                ) VALUES (?, ?, ?, 'system', ?, 'review_digest', ?, ?, ?, 'visible', ?, ?)
+                """,
+                (
+                    mid,
+                    req["workspace_id"],
+                    req["thread_id"],
+                    "high" if (digest["is_split"] or digest["has_high_severity"]) else "normal",
+                    f"Blind review revealed ({digest['outcome']}): {req['title']}",
+                    "\n".join(body_lines),
+                    idemp,
+                    review_id,
+                    now,
+                ),
+            )
+            reviewers = json.loads(req["reviewers_json"] or "[]")
+            recipients = sorted({req["requested_by"], *reviewers})
+            for rec in recipients:
+                conn.execute(
+                    "INSERT INTO message_recipients (message_id, recipient) VALUES (?, ?)",
+                    (mid, rec),
+                )
+
+        return {"review_id": review_id, "title": req["title"], "digest": digest}
 
     def _can_see_sealed(self, actor: str, owner: str) -> bool:
         return actor == owner or self.reload_config().is_human_admin(actor)
@@ -1615,8 +1846,11 @@ class SiftService:
             ).fetchall()
             submitted_set = {r["reviewer"] for r in submitted_rows}
             revealed_now = False
+            reveal_event: dict[str, Any] | None = None
             if vis == "sealed" and set(requested_reviewers).issubset(submitted_set):
-                self._reveal_review_tx(conn, review_request_id, revealed_by="system:all_submitted")
+                reveal_event = self._reveal_review_tx(
+                    conn, review_request_id, revealed_by="system:all_submitted"
+                )
                 revealed_now = True
 
             updated_req = conn.execute(
@@ -1625,13 +1859,25 @@ class SiftService:
             sub_row = conn.execute(
                 "SELECT * FROM review_submissions WHERE id = ?", (sub_id,)
             ).fetchone()
-            return {
-                "submission": self._row_to_submission(sub_row),
-                "review": self._row_to_review(conn, updated_req, viewer=reviewer),
-                "revealed_now": revealed_now,
-            }
+            return (
+                {
+                    "submission": self._row_to_submission(sub_row),
+                    "review": self._row_to_review(conn, updated_req, viewer=reviewer),
+                    "revealed_now": revealed_now,
+                },
+                reveal_event,
+            )
 
-        return self._run_durable_write(_tx)
+        result, reveal_event = self._run_durable_write(_tx)
+        if reveal_event is not None:
+            cfg = self.reload_config()
+            notify_review_revealed(
+                review_id=reveal_event["review_id"],
+                review_title=reveal_event["title"],
+                digest=reveal_event["digest"],
+                enabled=cfg.worker.desktop_notifications,
+            )
+        return result
 
     def get_review(
         self,
@@ -1693,7 +1939,7 @@ class SiftService:
                 "Only the human administrator can reveal a sealed review early.",
             )
 
-        def _tx(conn: sqlite3.Connection) -> ReviewRequestRecord:
+        def _tx(conn: sqlite3.Connection) -> tuple[ReviewRequestRecord, dict[str, Any] | None]:
             row = conn.execute(
                 "SELECT * FROM review_requests WHERE id = ? AND workspace_id = ?",
                 (review_request_id, ws.workspace_id),
@@ -1702,13 +1948,22 @@ class SiftService:
                 raise SiftError(
                     ErrorCode.NOT_FOUND, f"Review request '{review_request_id}' not found."
                 )
-            self._reveal_review_tx(conn, review_request_id, revealed_by=actor)
+            reveal_event = self._reveal_review_tx(conn, review_request_id, revealed_by=actor)
             updated = conn.execute(
                 "SELECT * FROM review_requests WHERE id = ?", (review_request_id,)
             ).fetchone()
-            return self._row_to_review(conn, updated, viewer=actor)
+            return self._row_to_review(conn, updated, viewer=actor), reveal_event
 
-        return self._run_durable_write(_tx)
+        review, reveal_event = self._run_durable_write(_tx)
+        if reveal_event is not None:
+            cfg = self.reload_config()
+            notify_review_revealed(
+                review_id=reveal_event["review_id"],
+                review_title=reveal_event["title"],
+                digest=reveal_event["digest"],
+                enabled=cfg.worker.desktop_notifications,
+            )
+        return review
 
     def _row_to_submission(self, row: sqlite3.Row) -> ReviewSubmissionRecord:
         return ReviewSubmissionRecord(
@@ -1751,6 +2006,12 @@ class SiftService:
                 continue
             visible_subs.append(self._row_to_submission(sr))
 
+        digest = (
+            compute_review_digest(visible_subs)
+            if row["visibility_state"] == "visible" and visible_subs
+            else None
+        )
+
         return ReviewRequestRecord(
             id=row["id"],
             workspace_id=row["workspace_id"],
@@ -1771,6 +2032,7 @@ class SiftService:
             submissions=visible_subs,
             submitted_reviewers=submitted,
             pending_reviewers=pending,
+            digest=digest,
         )
 
     # ---- Objections ----
@@ -3212,6 +3474,244 @@ class SiftService:
             "unacknowledged_messages": messages,
             "notable_jobs": jobs,
         }
+
+    # ---- Reusable Evidence Snippets ----
+
+    def attach_evidence(
+        self,
+        ws: ResolvedWorkspace,
+        actor: str,
+        kind: str,
+        title: str,
+        content: str,
+        command: str | None = None,
+        exit_code: int | None = None,
+        file_refs: list[dict[str, Any]] | None = None,
+        tags: list[str] | None = None,
+        thread_id: str | None = None,
+        review_request_id: str | None = None,
+        task_id: str | None = None,
+        deduplicate: bool = True,
+    ) -> dict[str, Any]:
+        norm_kind = (kind or "").strip().lower()
+        if norm_kind not in VALID_EVIDENCE_KINDS:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Invalid evidence kind '{kind}'. Allowed: {sorted(VALID_EVIDENCE_KINDS)}.",
+            )
+        if not title or not title.strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Evidence title cannot be empty.")
+        if content is None or not str(content).strip():
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Evidence content cannot be empty.")
+
+        # Normalize CRLF -> LF for consistent cross-OS SHA-256 deduplication
+        norm_content = str(content).replace("\r\n", "\n").replace("\r", "\n")
+        encoded = norm_content.encode("utf-8")
+        byte_size = len(encoded)
+        if byte_size > MAX_EVIDENCE_BYTES:
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Evidence content exceeds the {MAX_EVIDENCE_BYTES} byte (128 KiB) limit ({byte_size} bytes). Trim or excerpt before attaching.",
+                {"byte_size": byte_size, "max_bytes": MAX_EVIDENCE_BYTES},
+            )
+
+        digest_hex = hashlib.sha256(encoded).hexdigest()
+        line_count = norm_content.count("\n") + (0 if norm_content.endswith("\n") else 1)
+        cfg = self.reload_config()
+        source_os = platform.system().lower()
+        machine_label = cfg.sync.machine_label
+
+        def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
+            self.ensure_workspace(conn, ws)
+            if deduplicate:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM evidence_snippets
+                    WHERE workspace_id = ? AND sha256 = ?
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (ws.workspace_id, digest_hex),
+                ).fetchone()
+                if existing is not None:
+                    return {
+                        "evidence": self._row_to_evidence(existing),
+                        "deduplicated": True,
+                    }
+
+            ev_id = _new_id("ev")
+            now = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO evidence_snippets (
+                    id, workspace_id, author, kind, title, content, sha256,
+                    byte_size, line_count, command, exit_code, file_refs_json,
+                    tags_json, source_os, machine_label, thread_id,
+                    review_request_id, task_id, created_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?
+                )
+                """,
+                (
+                    ev_id,
+                    ws.workspace_id,
+                    actor,
+                    norm_kind,
+                    title.strip(),
+                    norm_content,
+                    digest_hex,
+                    byte_size,
+                    line_count,
+                    command.strip() if command else None,
+                    int(exit_code) if exit_code is not None else None,
+                    json.dumps(file_refs or []),
+                    json.dumps([t.strip() for t in (tags or []) if t and t.strip()]),
+                    source_os,
+                    machine_label,
+                    thread_id,
+                    review_request_id,
+                    task_id,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM evidence_snippets WHERE id = ?", (ev_id,)).fetchone()
+            return {"evidence": self._row_to_evidence(row), "deduplicated": False}
+
+        return self._run_durable_write(_tx)
+
+    def get_evidence(
+        self,
+        ws: ResolvedWorkspace,
+        evidence_id: str,
+        start_line: int = 1,
+        max_lines: int = 200,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM evidence_snippets WHERE id = ? AND workspace_id = ?",
+                (evidence_id, ws.workspace_id),
+            ).fetchone()
+        if row is None:
+            raise SiftError(ErrorCode.NOT_FOUND, f"Evidence snippet '{evidence_id}' not found.")
+
+        summary = self._row_to_evidence(row)
+        all_lines = str(row["content"]).splitlines()
+        total_lines = len(all_lines)
+        clamped_max = max(1, min(int(max_lines), 500))
+        clamped_start = max(1, int(start_line))
+        clean_query = (query or "").strip()
+
+        if clean_query:
+            needle = clean_query.lower()
+            matched = [
+                (idx + 1, line)
+                for idx, line in enumerate(all_lines)
+                if needle in line.lower() and (idx + 1) >= clamped_start
+            ]
+            selected = matched[:clamped_max]
+            truncated = len(matched) > clamped_max
+            rendered = "\n".join(f"{ln}: {txt}" for ln, txt in selected)
+            slice_info = {
+                "start_line": selected[0][0] if selected else clamped_start,
+                "end_line": selected[-1][0] if selected else clamped_start - 1,
+                "total_lines": total_lines,
+                "matched_lines": len(matched),
+                "truncated": truncated,
+                "query": clean_query,
+                "content": rendered,
+            }
+        else:
+            start_idx = clamped_start - 1
+            selected_lines = all_lines[start_idx : start_idx + clamped_max]
+            end_line = start_idx + len(selected_lines)
+            truncated = end_line < total_lines
+            slice_info = {
+                "start_line": clamped_start if selected_lines else start_idx + 1,
+                "end_line": end_line,
+                "total_lines": total_lines,
+                "matched_lines": len(selected_lines),
+                "truncated": truncated,
+                "query": None,
+                "content": "\n".join(selected_lines),
+            }
+
+        return {"evidence": summary, "slice": slice_info}
+
+    def list_evidence(
+        self,
+        ws: ResolvedWorkspace,
+        kind: str | None = None,
+        author: str | None = None,
+        tag: str | None = None,
+        thread_id: str | None = None,
+        review_request_id: str | None = None,
+        task_id: str | None = None,
+        query: str | None = None,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        clauses = ["workspace_id = ?"]
+        params: list[Any] = [ws.workspace_id]
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
+        if author:
+            clauses.append("author = ?")
+            params.append(author)
+        if thread_id:
+            clauses.append("thread_id = ?")
+            params.append(thread_id)
+        if review_request_id:
+            clauses.append("review_request_id = ?")
+            params.append(review_request_id)
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if query and query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(title LIKE ? OR content LIKE ? OR command LIKE ?)")
+            params.extend([like, like, like])
+        where = " AND ".join(clauses)
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM evidence_snippets WHERE {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                [*params, limit if not tag else 500, offset if not tag else 0],
+            ).fetchall()
+
+        records = [self._row_to_evidence(r) for r in rows]
+        if tag and tag.strip():
+            target_tag = tag.strip().lower()
+            records = [r for r in records if any(t.lower() == target_tag for t in r.tags)]
+            records = records[offset : offset + limit]
+
+        return {"evidence": records, "limit": limit, "offset": offset}
+
+    @staticmethod
+    def _row_to_evidence(row: sqlite3.Row) -> EvidenceSnippetRecord:
+        return EvidenceSnippetRecord(
+            id=row["id"],
+            workspace_id=row["workspace_id"],
+            author=row["author"],
+            kind=row["kind"],
+            title=row["title"],
+            sha256=row["sha256"],
+            byte_size=int(row["byte_size"]),
+            line_count=int(row["line_count"]),
+            command=row["command"],
+            exit_code=row["exit_code"],
+            file_refs=json.loads(row["file_refs_json"] or "[]"),
+            tags=json.loads(row["tags_json"] or "[]"),
+            source_os=row["source_os"],
+            machine_label=row["machine_label"],
+            thread_id=row["thread_id"],
+            review_request_id=row["review_request_id"],
+            task_id=row["task_id"],
+            created_at=row["created_at"],
+        )
 
     # ---- Structured Handoffs & One-Call Briefing ----
 

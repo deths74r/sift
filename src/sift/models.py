@@ -147,6 +147,7 @@ class ReviewRequestRecord(BaseModel):
     submissions: list[ReviewSubmissionRecord] = Field(default_factory=list)
     submitted_reviewers: list[str] = Field(default_factory=list)
     pending_reviewers: list[str] = Field(default_factory=list)
+    digest: dict[str, Any] | None = None
 
 
 class ObjectionRecord(BaseModel):
@@ -377,4 +378,25 @@ class HandoffRecord(BaseModel):
     status: str = "open"
     picked_up_by: str | None = None
     picked_up_at: str | None = None
+    created_at: str
+
+
+class EvidenceSnippetRecord(BaseModel):
+    id: str
+    workspace_id: str
+    author: str
+    kind: str
+    title: str
+    sha256: str
+    byte_size: int
+    line_count: int
+    command: str | None = None
+    exit_code: int | None = None
+    file_refs: list[dict[str, Any]] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    source_os: str | None = None
+    machine_label: str | None = None
+    thread_id: str | None = None
+    review_request_id: str | None = None
+    task_id: str | None = None
     created_at: str

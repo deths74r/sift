@@ -341,7 +341,7 @@ def test_verified_worktree_edit_and_automated_peer_review(sift_env):
     assert failed_verify_job.verify_exit_code != 0
 
 
-def test_mcp_server_exposes_56_tools_including_briefing_and_handoffs(sift_env):
+def test_mcp_server_exposes_59_tools_including_briefing_handoffs_and_evidence(sift_env):
     paths = sift_env["paths"]
     ws_dir = sift_env["ws_dir"]
     mcp, _svc, _resolver = create_mcp_server(
@@ -353,5 +353,13 @@ def test_mcp_server_exposes_56_tools_including_briefing_and_handoffs(sift_env):
     )
     tools = mcp._tool_manager.list_tools()
     names = {t.name for t in tools}
-    assert len(names) == 56
-    assert {"get_briefing", "create_handoff", "get_latest_handoff", "list_handoffs"}.issubset(names)
+    assert len(names) == 59
+    assert {
+        "get_briefing",
+        "create_handoff",
+        "get_latest_handoff",
+        "list_handoffs",
+        "attach_evidence",
+        "get_evidence",
+        "list_evidence",
+    }.issubset(names)

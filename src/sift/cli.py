@@ -63,6 +63,7 @@ models_app = typer.Typer(help="Discover, sync, and profile local models across p
 worker_app = typer.Typer(help="Manage the background dispatch worker and isolated worktree edits.")
 sync_app = typer.Typer(help="Sync Sift SQLite state across OS boots or machines via a private Git repo.")
 handoffs_app = typer.Typer(help="Create, inspect, and pick up structured cross-agent / cross-OS handoffs.")
+evidence_app = typer.Typer(help="Attach, list, and inspect reusable text evidence snippets (logs, diffs, benchmarks).")
 
 app.add_typer(tasks_app, name="tasks")
 app.add_typer(reviews_app, name="reviews")
@@ -73,6 +74,7 @@ app.add_typer(models_app, name="models")
 app.add_typer(worker_app, name="worker")
 app.add_typer(sync_app, name="sync")
 app.add_typer(handoffs_app, name="handoffs")
+app.add_typer(evidence_app, name="evidence")
 
 
 @dataclass
@@ -351,6 +353,126 @@ def cmd_handoffs_create(
         _handle_error(cli, exc)
         return
     _emit(cli, ho, lambda h: console.print(f"[green]Created handoff[/green] {h.id} ({h.title})"))
+
+
+@evidence_app.command("list")
+def cmd_evidence_list(
+    ctx: typer.Context,
+    kind: str | None = typer.Option(None, "--kind", help="log|stack_trace|diff|benchmark|test_output|command_output|code_excerpt|note"),
+    tag: str | None = typer.Option(None, "--tag"),
+    query: str | None = typer.Option(None, "--query", "-q"),
+    limit: int = typer.Option(30, "--limit"),
+) -> None:
+    """List reusable evidence snippets in this workspace."""
+    cli = _get_cli_ctx(ctx)
+    svc = cli.make_service()
+    data = svc.list_evidence(cli.resolved_workspace(), kind=kind, tag=tag, query=query, limit=limit)
+
+    def _render(d: dict[str, Any]) -> None:
+        t = Table(title="Evidence Snippets")
+        t.add_column("ID", style="dim")
+        t.add_column("Kind", style="cyan")
+        t.add_column("Author")
+        t.add_column("OS / Label")
+        t.add_column("Lines / Size")
+        t.add_column("Title")
+        for ev in d["evidence"]:
+            t.add_row(
+                ev.id,
+                ev.kind,
+                ev.author,
+                ev.machine_label or ev.source_os or "-",
+                f"{ev.line_count}L / {ev.byte_size}B",
+                ev.title,
+            )
+        console.print(t)
+
+    _emit(cli, data, _render)
+
+
+@evidence_app.command("show")
+def cmd_evidence_show(
+    ctx: typer.Context,
+    evidence_id: str,
+    start_line: int = typer.Option(1, "--start-line"),
+    max_lines: int = typer.Option(200, "--max-lines"),
+    query: str | None = typer.Option(None, "--query", "-q"),
+) -> None:
+    """Inspect a reusable evidence snippet (with optional line range or substring filter)."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        svc = cli.make_service()
+        data = svc.get_evidence(
+            cli.resolved_workspace(),
+            evidence_id=evidence_id,
+            start_line=start_line,
+            max_lines=max_lines,
+            query=query,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+
+    def _render(d: dict[str, Any]) -> None:
+        ev = d["evidence"]
+        sl = d["slice"]
+        meta = (
+            f"Kind: [cyan]{ev.kind}[/cyan] | Author: {ev.author} | Origin: {ev.machine_label or ev.source_os or '-'}\n"
+            f"Lines: {sl['start_line']}-{sl['end_line']} of {sl['total_lines']} (truncated={sl['truncated']}) | SHA-256: {ev.sha256[:12]}"
+        )
+        if ev.command:
+            meta += f"\nCommand: `{ev.command}` (exit={ev.exit_code})"
+        if ev.tags:
+            meta += f"\nTags: {', '.join(ev.tags)}"
+        console.print(Panel(meta, title=f"Evidence {ev.id} — {ev.title}"))
+        if sl["content"]:
+            typer.echo(sl["content"])
+
+    _emit(cli, data, _render)
+
+
+@evidence_app.command("add")
+def cmd_evidence_add(
+    ctx: typer.Context,
+    kind: str = typer.Option("log", "--kind", "-k"),
+    title: str = typer.Option(..., "--title", "-t"),
+    content: str | None = typer.Option(None, "--content", "-c", help="Inline text content."),
+    file: Path | None = typer.Option(None, "--file", "-f", help="Read snippet content from a local text file."),
+    command: str | None = typer.Option(None, "--command"),
+    exit_code: int | None = typer.Option(None, "--exit-code"),
+    tag: list[str] = typer.Option([], "--tag", help="Repeatable tag."),
+) -> None:
+    """Attach a reusable text evidence snippet (up to 128 KiB, SHA-256 deduplicated)."""
+    cli = _get_cli_ctx(ctx)
+    try:
+        if file is not None:
+            raw_content = file.expanduser().read_text(encoding="utf-8", errors="replace")
+        elif content is not None:
+            raw_content = content
+        else:
+            raise SiftError(ErrorCode.VALIDATION_ERROR, "Provide either --content or --file.")
+        svc = cli.make_service()
+        data = svc.attach_evidence(
+            ws=cli.resolved_workspace(),
+            actor=svc.config.human_admin_id,
+            kind=kind,
+            title=title,
+            content=raw_content,
+            command=command,
+            exit_code=exit_code,
+            tags=tag or None,
+        )
+    except SiftError as exc:
+        _handle_error(cli, exc)
+        return
+    _emit(
+        cli,
+        data,
+        lambda d: console.print(
+            f"[green]{'Deduplicated' if d['deduplicated'] else 'Attached'} evidence[/green] "
+            f"{d['evidence'].id} ({d['evidence'].line_count}L / {d['evidence'].byte_size}B)"
+        ),
+    )
 
 
 @app.command("agents")
@@ -794,7 +916,44 @@ def cmd_reviews_show(ctx: typer.Context, review_id: str) -> None:
     except SiftError as exc:
         _handle_error(cli, exc)
         return
-    _emit(cli, data)
+
+    def _render(r: Any) -> None:
+        header = (
+            f"Title: [bold]{r.title}[/bold]\n"
+            f"Requested by: [cyan]{r.requested_by}[/cyan] | Independent: {r.independent} | "
+            f"Visibility: {r.visibility_state} | Status: {r.status}\n"
+            f"Submitted: {', '.join(r.submitted_reviewers) or 'none'} | Pending: {', '.join(r.pending_reviewers) or 'none'}"
+        )
+        console.print(Panel(header, title=f"Review {r.id}"))
+        if r.digest:
+            d = r.digest
+            badge = "[bold red]SPLIT VERDICT[/bold red]" if d["is_split"] else f"[green]{d['outcome']}[/green]"
+            d_lines = [
+                f"Outcome: {badge} | Max severity: {d['highest_severity']} | Confidence spread: {d['confidence_spread']:.2f}",
+            ]
+            for m in d["reviewer_matrix"]:
+                d_lines.append(
+                    f"  - [cyan]{m['reviewer']}[/cyan]: {m['verdict']} (severity={m['severity']}, conf={m['confidence']:.2f})"
+                )
+            if d["convergent_hotspots"]:
+                d_lines.append("Convergent hotspots (2+ reviewers):")
+                for h in d["convergent_hotspots"]:
+                    lines_str = f" [{', '.join(h['lines'])}]" if h.get("lines") else ""
+                    d_lines.append(f"  - [yellow]{h['path']}[/yellow] ({', '.join(h['reviewers'])}){lines_str}")
+            if d["unresolved_concerns"]:
+                d_lines.append("Unresolved concerns:")
+                for c in d["unresolved_concerns"]:
+                    d_lines.append(f"  - [{c['reviewer']}] {c['concern']}")
+            console.print(Panel("\n".join(d_lines), title="Disagreement Digest", border_style="yellow" if d["is_split"] else "cyan"))
+        for sub in r.submissions:
+            console.print(
+                Panel(
+                    f"Verdict: [bold]{sub.verdict}[/bold] | Severity: {sub.severity} | Confidence: {sub.confidence:.2f}\n\n{sub.summary}",
+                    title=f"Submission by {sub.reviewer} ({sub.id})",
+                )
+            )
+
+    _emit(cli, data, _render)
 
 
 @reviews_app.command("reveal")

@@ -1,4 +1,4 @@
-"""Stdio MCP server (`sift-mcp`) exposing all 56 Sift tools with strict identity & workspace isolation."""
+"""Stdio MCP server (`sift-mcp`) exposing all 59 Sift tools with strict identity & workspace isolation."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ def _build_server_instructions(service: SiftService, agent_id: str) -> str:
         "- Use `create_handoff` when pausing, handing off to another agent, or switching OSes (e.g. Windows <-> Fedora), and `get_latest_handoff(mark_picked_up=True)` when taking over.",
         "- Claim tasks atomically via `claim_task` and acquire advisory leases via `acquire_file_lease` before editing shared files.",
         "- Prefer blind independent reviews (`request_review(..., independent=True)`) and evidence-based disagreement; never optimize for agreement.",
+        "- Store large logs, stack traces, diffs, or benchmarks once via `attach_evidence` (up to 128 KiB, SHA-256 deduplicated, synced across OSes) and cite the `ev_...` ID in messages/reviews; use `get_evidence(id, start_line=..., max_lines=..., query=...)` to read only the lines you need.",
         "- When delegating code edits with `request_edit`, optionally pass `verify_command` (auto-run tests inside the isolated worktree) and `review_by` (auto-dispatch a peer agent to review the resulting diff).",
         "- Escalate deadlocks or binding architecture choices to the human admin via `escalate_to_human`.",
         "- Non-hanging dispatch protocol: pass `wait_seconds=60` on `dispatch_agent` / `request_edit` for quick jobs; if still `queued`/`running`, re-check with `get_dispatch_job(job_id, wait_seconds=60)` at most 2-3 times (never hang indefinitely). For longer jobs, report the `job_id` to the user or continue parallel work, and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` before wrapping up.",
@@ -154,6 +155,8 @@ def create_mcp_server(
         "list_decisions",
         "search_knowledge",
         "get_project_context",
+        "get_evidence",
+        "list_evidence",
         "list_active_agents",
         "list_file_leases",
         "get_project_status",
@@ -1029,6 +1032,97 @@ def create_mcp_server(
                 conventions=conventions,
                 active_priorities=active_priorities,
                 metadata=metadata,
+            ),
+        )
+
+    @_sift_tool()
+    async def attach_evidence(
+        kind: str,
+        title: str,
+        content: str,
+        command: str | None = None,
+        exit_code: int | None = None,
+        file_refs: list[dict[str, Any]] | None = None,
+        tags: list[str] | None = None,
+        thread_id: str | None = None,
+        review_request_id: str | None = None,
+        task_id: str | None = None,
+        deduplicate: bool = True,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Attach a reusable text evidence snippet (log, stack_trace, diff, benchmark, test_output, command_output, code_excerpt, note; up to 128 KiB, SHA-256 deduplicated, synced across OSes)."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.attach_evidence(
+                ws=ws,
+                actor=agent_id,
+                kind=kind,
+                title=title,
+                content=content,
+                command=command,
+                exit_code=exit_code,
+                file_refs=file_refs,
+                tags=tags,
+                thread_id=thread_id,
+                review_request_id=review_request_id,
+                task_id=task_id,
+                deduplicate=deduplicate,
+            ),
+        )
+
+    @_sift_tool()
+    async def get_evidence(
+        evidence_id: str,
+        start_line: int = 1,
+        max_lines: int = 200,
+        query: str | None = None,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read a reusable evidence snippet by ID with optional line windowing (start_line, max_lines) and substring query filter."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.get_evidence(
+                ws=ws,
+                evidence_id=evidence_id,
+                start_line=start_line,
+                max_lines=max_lines,
+                query=query,
+            ),
+        )
+
+    @_sift_tool()
+    async def list_evidence(
+        kind: str | None = None,
+        author: str | None = None,
+        tag: str | None = None,
+        thread_id: str | None = None,
+        review_request_id: str | None = None,
+        task_id: str | None = None,
+        query: str | None = None,
+        limit: int = 30,
+        offset: int = 0,
+        workspace: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """List reusable evidence snippet metadata (without full content blobs) for this workspace."""
+        return await _run_tool(
+            workspace,
+            ctx,
+            lambda ws: service.list_evidence(
+                ws=ws,
+                kind=kind,
+                author=author,
+                tag=tag,
+                thread_id=thread_id,
+                review_request_id=review_request_id,
+                task_id=task_id,
+                query=query,
+                limit=limit,
+                offset=offset,
             ),
         )
 

@@ -1,4 +1,4 @@
-# Sift MCP Tool Reference (56 Tools)
+# Sift MCP Tool Reference (59 Tools)
 
 Every `sift-mcp` tool accepts an optional `workspace: str | None = None` parameter and returns a uniform JSON envelope:
 
@@ -19,15 +19,18 @@ Every `sift-mcp` tool accepts an optional `workspace: str | None = None` paramet
 - `create_task`, `assign_task`, `claim_task` (atomic), `update_task`, `list_tasks`, `complete_task`, `block_task`, `reopen_task`, `get_task_history`.
 
 ## 3. Engineering Review, Objections, Consensus & Escalation (12)
-- `request_review` (supports `independent=True` blind sealing, `reveal_deadline`, `auto_dispatch=True`, and per-agent `model_selections`), `submit_review`, `get_review`, `list_reviews`.
+- `request_review` (supports `independent=True` blind sealing, `reveal_deadline`, `auto_dispatch=True`, and per-agent `model_selections`), `submit_review`, `get_review` (includes deterministic **Disagreement Digest** once revealed: agreement vs. split verdict, reviewer matrix, convergent file hotspots, confidence spread, unresolved concerns, and alternative implementations), `list_reviews`.
 - `raise_objection`, `respond_to_objection`, `resolve_objection`, `list_objections`.
 - `request_consensus`, `submit_vote`, `get_consensus_status`.
 - `escalate_to_human`.
 
-## 4. Persistent Knowledge (8)
+## 4. Persistent Knowledge & Reusable Evidence (11)
 - `record_decision`, `get_decision`, `list_decisions`, `supersede_decision` (append-only).
 - `record_finding` (`observation` | `verified_fact` | `assumption` | `hypothesis`), `search_knowledge`.
 - `get_project_context`, `update_project_context`.
+- `attach_evidence`: Store reusable text evidence (`log`, `stack_trace`, `diff`, `benchmark`, `test_output`, `command_output`, `code_excerpt`, `note`; up to 128 KiB, cross-OS CRLF/LF normalized SHA-256 deduplication, auto-tagged with `source_os` and `machine_label`) and cite by `ev_...` ID.
+- `get_evidence`: Read an evidence snippet with line windowing (`start_line`, `max_lines`) and optional substring `query` filter.
+- `list_evidence`: List evidence snippet metadata filtered by `kind`, `author`, `tag`, `thread_id`, `review_request_id`, `task_id`, or `query`.
 
 ## 5. Coordination, Briefings & Structured Handoffs (12)
 - `register_session`, `heartbeat`, `list_active_agents`.

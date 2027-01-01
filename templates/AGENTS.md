@@ -12,7 +12,7 @@ When working in this repository with the `sift` MCP server connected:
    - Communicate blockers immediately via `block_task` and `send_message` / `broadcast_message`.
 3. **Independent Peer Review & Evidence**
    - Prefer blind independent reviews (`request_review(..., independent=True)`) so reviewers evaluate without anchoring bias.
-   - Never optimize for agreement. Challenge flawed designs or patches with concrete evidence (file/line references, reproduction steps, test outputs) via `submit_review` or `raise_objection`.
+   - Never optimize for agreement. Challenge flawed designs or patches with concrete evidence (file/line references, reproduction steps, test outputs) via `submit_review` or `raise_objection`. Store large logs, diffs, or benchmarks once with `attach_evidence` (`ev_...`) and cite the ID in messages/reviews, reading slices on demand via `get_evidence(id, start_line=..., max_lines=..., query=...)`.
    - Preserve dissenting opinions in `record_decision` and escalate deadlocks to the human admin via `escalate_to_human`.
 4. **Model-Aware Dispatch & Isolated Worktree Edits**
    - Call `list_available_models` to inspect locally installed models and capability profiles before dispatching peers. If main models lack capability profiles, research them and save profiles via `upsert_model_profile`.

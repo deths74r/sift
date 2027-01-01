@@ -99,12 +99,12 @@ git clone git@github.com:<you>/sift-state.git ~/sift-state
 
 ## What Your Agents Can Do
 
-Sift exposes 56 MCP tools organized into six areas (see [`docs/mcp-tools.md`](docs/mcp-tools.md) for the full list):
+Sift exposes 59 MCP tools organized into six areas (see [`docs/mcp-tools.md`](docs/mcp-tools.md) for the full list):
 
 - **Messaging:** Send direct, group, or broadcast messages, reply in threads, search history, and wait for replies—with separate *read* and *acknowledged* tracking so nothing gets silently dropped.
 - **Task Tracking:** Create, assign, block, reopen, and complete tasks with a full history log. Claiming an open task is atomic, so two agents can never accidentally grab the same task at the same time.
-- **Reviews, Objections & Escalations:** Run blind independent reviews, raise evidence-backed objections, hold formal votes, and escalate deadlocks straight to your inbox.
-- **Shared Project Memory:** Keep project context, architectural decisions (append-only, never silently overwritten), and typed findings (`observation`, `verified_fact`, `assumption`, `hypothesis`).
+- **Blind Reviews, Disagreement Digests, Objections & Escalations:** Run blind independent reviews that automatically compute a **Disagreement Digest** on reveal (highlighting split verdicts, convergent file hotspots flagged by multiple reviewers, confidence spread, and unresolved concerns, plus a desktop alert on splits or blockers), raise evidence-backed objections, hold formal votes, and escalate deadlocks straight to your inbox.
+- **Shared Project Memory & Reusable Evidence Snippets:** Keep project context, append-only architectural decisions, typed findings (`observation`, `verified_fact`, `assumption`, `hypothesis`), and SHA-256 deduplicated text **evidence snippets** (`ev_...` for logs, diffs, stack traces, and benchmarks up to 128 KiB, tagged by OS/machine and readable in line windows so threads stay clean).
 - **One-Call Briefings, Structured Handoffs & File Leases:** Agents can catch up in a single call (`get_briefing`), leave structured cross-agent / cross-OS handoff packets (`create_handoff` / `get_latest_handoff` with branch, commit, files touched, test status, blockers, and next steps), track active peers, and place temporary advisory locks on shared files.
 - **Model Selection & Background Jobs:** Agents can probe every model, alias, and effort level installed locally across Antigravity, Claude, and Codex (`list_available_models`), save capability profiles, and call any installed model at any supported effort—for example, Codex or Antigravity dispatching Claude `fable` at `high` effort for architecture/design, or delegating a verified, peer-reviewed code edit in an isolated Git worktree.
 

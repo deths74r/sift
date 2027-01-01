@@ -71,7 +71,7 @@ Each MCP client launches its own lightweight `sift-mcp` stdio server process. Al
   - Windows: `%LOCALAPPDATA%\sift\` (data & state) and `%APPDATA%\sift\` (config)
 - Restrictive permissions enforced everywhere: `0700` directories and `0600` files on POSIX (per-user profile NTFS ACLs on Windows), with jittered `PermissionError` retry on atomic `os.replace` writes for Windows multi-process concurrency
 - SQLite `PRAGMA busy_timeout` (default `5000ms`, always set **before** `PRAGMA journal_mode = WAL` with retry so concurrent cold-start processes never fail with `database is locked`), `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and transactional `BEGIN IMMEDIATE` writes with jittered retry on lock contention
-- Versioned, transactional SQL schema migrations (`001_initial.sql` through `005_handoffs_and_edit_verification.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
+- Versioned, transactional SQL schema migrations (`001_initial.sql` through `006_evidence_snippets.sql`, tracking `schema_migrations` and `PRAGMA user_version`)
 - Online SQLite backup with SHA-256 manifest + verified atomic restore
 - Structured JSON logging strictly to `stderr` and/or log files — **never** write non-JSON-RPC output to `stdout` in `sift-mcp`
 - No Docker, Redis, PostgreSQL, cloud infrastructure, or network listener required
@@ -107,7 +107,7 @@ Support dual-boot and multi-machine workflows (e.g., Windows 11 + Linux/Fedora o
 
 ---
 
-## 5. Complete MCP Tool Surface (56 Tools)
+## 5. Complete MCP Tool Surface (59 Tools)
 
 Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accurate MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` — marking read-only tools `readOnlyHint=true, destructiveHint=false, openWorldHint=false`, local DB writes `destructiveHint=false, openWorldHint=false`, and external dispatch tools `openWorldHint=true` so clients like Codex/ChatGPT Desktop and Claude don't treat local Sift tools as destructive/external), consistent JSON envelopes (`{"ok": true, "data": ...}` / `{"ok": false, "error": {"code", "message", "details"}}` with recursive Pydantic-to-JSON serialization), predictable domain error codes, and pagination where applicable.
 
@@ -130,13 +130,14 @@ Implement all MCP tools with Pydantic-validated inputs, clear descriptions, accu
   1. Reviewers receive the identical problem statement.
   2. Submitted assessments remain sealed (`visibility_state = 'sealed'`) until **all** requested reviewers submit, a `reveal_deadline` expires, or the human admin reveals early.
   3. Prevent premature disclosure across **all** MCP retrieval tools (`get_review`, `read_thread`, `search_messages`, etc.) while sealed.
-  4. Once revealed, peers can inspect all assessments, raise objections, and escalate deadlocks to the human admin.
+  4. Once revealed, compute a deterministic **Disagreement Digest** (attached to `get_review` / `sift reviews show` and posted as an idempotent `review_digest` thread message — strictly `None` while sealed so zero data leaks): verdict agreement vs. `split_verdict`, reviewer matrix, convergent file hotspots flagged independently by 2+ reviewers vs. solo catches, highest severity & confidence spread, and rolled-up `unresolved_concerns` + `alternative_implementations`. Fire a best-effort desktop notification on `split_verdict` or `critical`/`blocker` severity (without auto-creating human escalations, keeping `escalate_to_human` explicit and high-signal).
 - `request_review` also supports optional `auto_dispatch: bool = False` and per-agent `model_selections: dict[str, dict[str, str]]` (e.g. `{"claude": {"model": "...", "effort": "...", "rationale": "..."}}`) to automatically enqueue background review jobs for allowlisted peer reviewers (skipping self).
 
-### Persistent Knowledge (8)
+### Persistent Knowledge & Reusable Evidence (11)
 - `record_decision`, `get_decision`, `list_decisions`, `supersede_decision`
 - `record_finding`, `search_knowledge`
 - `get_project_context`, `update_project_context`
+- `attach_evidence`, `get_evidence`, `list_evidence` (reusable text evidence snippets `ev_...` in SQLite for `log` | `stack_trace` | `diff` | `benchmark` | `test_output` | `command_output` | `code_excerpt` | `note`; 128 KiB UTF-8 cap, CRLF/LF normalized SHA-256 deduplication per workspace, auto-tagged with `source_os` + `machine_label` so `sift sync` carries them seamlessly across OSes, and line-windowed + substring-filtered reads via `get_evidence(id, start_line, max_lines, query)` so agents never dump huge logs into context)
 - Decisions capture rationale, alternatives, tradeoffs, evidence, participants, dissenting opinions, and date; never silently overwrite historical decisions (append-only supersession). Only the human admin approves binding `human_approved_decision` records via CLI.
 - Findings explicitly distinguish `observation`, `verified_fact`, `assumption`, and `hypothesis`.
 
@@ -249,6 +250,7 @@ Provide readable terminal output (Rich tables/panels) AND `--json` output across
 
 - `sift banner`, `sift status`, `sift briefing [--agent <id>]`, `sift watch [--interval 2.0] [--once] [--all-workspaces]` (live Rich terminal dashboard), `sift agents`, `sift inbox`, `sift inbox-brief --agent <id> [--quiet-if-empty]`, `sift send`, `sift threads`, `sift thread <id>`
 - `sift handoffs` (`list`, `latest [--pickup]`, `create`)
+- `sift evidence` (`list`, `show <id> [--start-line] [--max-lines] [--query]`, `add --kind ... --title ... [--file|--content]`)
 - `sift tasks` (list/create/assign/update/complete/block/reopen/history)
 - `sift reviews` (list/show/reveal), `sift objections` (list/resolve), `sift decisions` (list/show/record/approve/supersede), `sift escalations` (list/resolve), `sift history`
 - `sift models` (`list`, `sync`, `profile`)
@@ -293,7 +295,7 @@ Implement automated unit, concurrency, multiprocess MCP, mock-worker, worktree, 
 10. Model catalog discovery/sync (Claude, Codex, Antigravity), profile preservation across re-sync, alias/effort validation, and effort-cap/model-allowlist enforcement.
 11. Mock-CLI isolation tests for all 3 providers (`claude`, `codex`, `agy`) in both `read_only` and `workspace_edit` modes (zero shell interpolation, prompt on stdin, exact sandbox/deny settings).
 12. Isolated Git-worktree edit lifecycle: rejected before `--allow-edits`, rejected on non-git dirs, isolated edits leave main checkout untouched, `verify_command` (rejecting shell operators/`sudo`/`git push`, recording pass & fail exit codes/output) + 1-hop automated peer review (`review_by` running read-only over diff + verify output without further recursion), `get_edit_diff` returns branch/patch/verify/peer-review metadata, `merge` refuses dirty trees and cleanly aborts merge conflicts, clean merge updates main and cleans up worktree/branch, `discard` removes worktree/branch.
-13. One-call `get_briefing` (including sealed-review non-disclosure), structured handoffs (`create_handoff` / `get_latest_handoff` / `list_handoffs` with Git branch/SHA auto-detection, supersession, notification, pickup), and live terminal monitor (`sift watch --once` Rich & `--json`).
+13. One-call `get_briefing` (including sealed-review non-disclosure), structured handoffs (`create_handoff` / `get_latest_handoff` / `list_handoffs` with Git branch/SHA auto-detection, supersession, notification, pickup), blind-review **Disagreement Digest** (strictly `None` while sealed; split verdict, convergent hotspots, idempotent reveal digest message, desktop alert without auto-escalation), reusable evidence snippets (`attach_evidence` / `get_evidence` / `list_evidence` with 128 KiB cap, CRLF/LF SHA-256 dedupe, line windowing + query filter), and live terminal monitor (`sift watch --once` Rich & `--json`).
 14. Cross-OS portable workspace IDs (normalized SSH/HTTPS remotes, root-commit fallback, monorepo subpaths, `.sift-workspace` override, legacy path-ID migration), dual-boot private Git sync round-trips (`init`, `status`, `push --if-changed`, `pull --if-newer`, push/pull conflict guards, pre-pull safety backup, Linux & Windows auto-sync hook generation), private `sift sync bootstrap` generation (LF + `100755` `bootstrap.sh` & `bootstrap.ps1` preserved across subsequent `sync push`/`pull`), and non-blocking debounced `auto_push` after durable local writes (skipping noisy heartbeats/sessions and propagating `SIFT_DATA_DIR`/`SIFT_STATE_DIR`).
 15. Optional opt-in live test (`SIFT_RUN_LIVE=1`) clearly separated from simulated tests.
 
