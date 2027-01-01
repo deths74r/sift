@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Sift Exact-Version Installer for Windows (PowerShell 5.1+ / PowerShell 7+).
 
@@ -26,6 +26,8 @@ param(
   [switch]$AllowEdits,
   [string[]]$Agent = @(),
   [string]$WorkspaceBase = "",
+  [ValidateSet("auto", "yes", "no")]
+  [string]$WatchGui = "auto",
   [switch]$SkipService,
   [switch]$DryRun
 )
@@ -63,8 +65,12 @@ if ($userPath) {
   $env:PATH = "$userPath;$env:PATH"
 }
 $localBin = Join-Path $HOME ".local\bin"
+$cargoBin = Join-Path $HOME ".cargo\bin"
 if ($env:PATH -notlike "*$localBin*") {
   $env:PATH = "$localBin;$env:PATH"
+}
+if ($env:PATH -notlike "*$cargoBin*") {
+  $env:PATH = "$cargoBin;$env:PATH"
 }
 
 Write-Host "==> Installing exact Sift build from $RepoRoot"
@@ -198,6 +204,41 @@ if ($EnableWorker) {
   }
 }
 
+# Optional native Rust + GPUI desktop watcher (`sift-watch`)
+$watchManifest = Join-Path $RepoRoot "watch-gui\Cargo.toml"
+$hasCargo = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
+$InstallWatchGui = (Test-Path $watchManifest) -and (
+  ($WatchGui -eq "yes") -or (($WatchGui -eq "auto") -and $hasCargo)
+)
+if ($InstallWatchGui) {
+  if (-not $hasCargo) {
+    Write-Warning "'cargo' not found; skipping native Rust + GPUI sift-watch build. Install Rust (https://rustup.rs) and run: cargo install --path `"$RepoRoot\watch-gui`" --locked"
+  } else {
+    Write-Host "==> Building & installing native Rust + GPUI desktop watcher (sift-watch)"
+    Invoke-Step "cargo" @("install", "--path", (Join-Path $RepoRoot "watch-gui"), "--locked", "--force")
+
+    $watchExe = Join-Path $cargoBin "sift-watch.exe"
+    $iconPath = Join-Path $RepoRoot "assets\sift-watch.ico"
+    $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Sift Watch.lnk"
+    if ($DryRun) {
+      Write-Host "[dry-run] create Desktop shortcut $desktopLnk -> $watchExe"
+    } elseif (Test-Path $watchExe) {
+      try {
+        $wshell = New-Object -ComObject WScript.Shell
+        $sc = $wshell.CreateShortcut($desktopLnk)
+        $sc.TargetPath = $watchExe
+        $sc.WorkingDirectory = $HOME
+        $sc.Description = "Sift Watch — Read-only multi-agent collaboration monitor"
+        if (Test-Path $iconPath) { $sc.IconLocation = $iconPath }
+        $sc.Save()
+        Write-Host "==> Created Desktop shortcut: $desktopLnk"
+      } catch {
+        Write-Warning "Could not create Desktop shortcut: $_"
+      }
+    }
+  }
+}
+
 Write-Host "==> Running sift doctor"
 Invoke-Step $SiftBin @("doctor")
 
@@ -206,6 +247,7 @@ Write-Host "Done! Sift is installed from this exact repository ($RepoRoot)."
 Write-Host ""
 Write-Host "Helpful commands:"
 Write-Host "  sift doctor"
+Write-Host "  sift watch"
 Write-Host "  sift models list"
 Write-Host "  sift worker status"
 Write-Host "  sift sync status"

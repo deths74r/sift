@@ -19,6 +19,7 @@ ENABLE_WORKER="0"
 ALLOW_EDITS="0"
 WORKSPACE_BASE=""
 SKIP_SERVICE="0"
+INSTALL_WATCH_GUI="auto"
 DRY_RUN="0"
 WORKER_AGENTS=()
 
@@ -43,6 +44,8 @@ Options:
   --agent <id>              Allowlisted worker agent (repeatable: antigravity|claude|codex)
   --workspace-base <dir>    Allowed base directory for worker jobs (default: ~/repos or ~)
   --skip-service            Configure worker without enabling/starting systemd --user service
+  --watch-gui               Build & install native Rust + GPUI `sift-watch` desktop app + launcher (default: auto when cargo is present)
+  --no-watch-gui            Skip building/installing the native Rust + GPUI `sift-watch` desktop app
   --dry-run                 Preview actions without making changes
   -h, --help                Show this help message
 
@@ -109,6 +112,14 @@ while [[ $# -gt 0 ]]; do
       SKIP_SERVICE="1"
       shift
       ;;
+    --watch-gui)
+      INSTALL_WATCH_GUI="yes"
+      shift
+      ;;
+    --no-watch-gui)
+      INSTALL_WATCH_GUI="no"
+      shift
+      ;;
     --dry-run)
       DRY_RUN="1"
       shift
@@ -155,7 +166,7 @@ if [[ ! -f "$REPO_ROOT/pyproject.toml" ]]; then
   exit 1
 fi
 
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 echo "==> Installing exact Sift build from $REPO_ROOT"
 
@@ -165,7 +176,7 @@ if ! command -v uv >/dev/null 2>&1; then
     echo "[dry-run] curl -LsSf https://astral.sh/uv/install.sh | sh"
   else
     curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$PATH"
+    export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
   fi
 fi
 
@@ -292,6 +303,69 @@ if [[ "$ENABLE_WORKER" == "1" ]]; then
   fi
 fi
 
+# Optional native Rust + GPUI desktop watcher (`sift-watch`)
+SHOULD_INSTALL_WATCH="0"
+if [[ "$INSTALL_WATCH_GUI" == "yes" ]]; then
+  SHOULD_INSTALL_WATCH="1"
+elif [[ "$INSTALL_WATCH_GUI" == "auto" ]] && [[ -f "$REPO_ROOT/watch-gui/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  SHOULD_INSTALL_WATCH="1"
+fi
+
+if [[ "$SHOULD_INSTALL_WATCH" == "1" ]] && [[ -f "$REPO_ROOT/watch-gui/Cargo.toml" ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "Warning: 'cargo' not found; skipping native Rust + GPUI sift-watch build. Install Rust (https://rustup.rs) and run: cd \"$REPO_ROOT/watch-gui\" && cargo install --path . --locked" >&2
+  else
+    if [[ "$(uname -s)" == "Linux" ]] && command -v pkg-config >/dev/null 2>&1; then
+      MISSING_PC=()
+      for pc in wayland-client xkbcommon xkbcommon-x11 xcb fontconfig vulkan; do
+        pkg-config --exists "$pc" 2>/dev/null || MISSING_PC+=("$pc")
+      done
+      if [[ ${#MISSING_PC[@]} -gt 0 ]]; then
+        echo "Warning: Missing Linux GPUI build libraries (${MISSING_PC[*]})." >&2
+        if command -v dnf >/dev/null 2>&1; then
+          echo "  Fedora: sudo dnf install -y wayland-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel xcb-util-devel fontconfig-devel vulkan-loader-devel clang pkg-config" >&2
+        elif command -v apt-get >/dev/null 2>&1; then
+          echo "  Debian/Ubuntu: sudo apt-get install -y libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev clang pkg-config" >&2
+        fi
+      fi
+    fi
+
+    echo "==> Building & installing native Rust + GPUI desktop watcher (sift-watch)"
+    run_cmd cargo install --path "$REPO_ROOT/watch-gui" --locked --force
+
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      WATCH_BIN="$(command -v sift-watch || printf '%s' "$HOME/.cargo/bin/sift-watch")"
+      ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
+      APP_DIR="$HOME/.local/share/applications"
+      DESKTOP_FILE="$APP_DIR/sift-watch.desktop"
+      echo "==> Installing Linux desktop launcher ($DESKTOP_FILE)"
+      if [[ "$DRY_RUN" == "1" ]]; then
+        echo "[dry-run] install $REPO_ROOT/assets/sift-watch.png -> $ICON_DIR/sift-watch.png"
+        echo "[dry-run] write $DESKTOP_FILE (Exec=$WATCH_BIN)"
+      else
+        mkdir -p "$ICON_DIR" "$APP_DIR"
+        if [[ -f "$REPO_ROOT/assets/sift-watch.png" ]]; then
+          cp "$REPO_ROOT/assets/sift-watch.png" "$ICON_DIR/sift-watch.png"
+        fi
+        cat > "$DESKTOP_FILE" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Sift Watch
+Comment=Read-only multi-agent collaboration monitor for Sift
+Exec=$WATCH_BIN
+Icon=sift-watch
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=sift-watch
+DESKTOP
+        chmod 644 "$DESKTOP_FILE"
+        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+        command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+fi
+
 echo "==> Running sift doctor"
 run_cmd "$SIFT_BIN" doctor
 
@@ -301,10 +375,11 @@ Done! Sift is installed from this exact repository ($REPO_ROOT).
 
 Helpful commands:
   sift doctor
+  sift watch
   sift models list
   sift worker status
   sift sync status
 
-Note: Make sure "$HOME/.local/bin" is in your shell PATH, then restart any open
+Note: Make sure "$HOME/.local/bin" and "$HOME/.cargo/bin" are in your shell PATH, then restart any open
 desktop apps or terminal agent sessions so they pick up the Sift MCP server.
 EOF

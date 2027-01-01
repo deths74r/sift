@@ -64,12 +64,16 @@ Sift includes **`sift-watch`** (also launchable via `sift watch`), a fast, **str
 - **8 WCAG colour-blind-safe Clarity themes:** Ships exclusively with high-contrast Light & Dark Clarity palettes (Universal, Protan, Deutan, and Tritan) plus bundled Inter & Fira Code fonts and UI zoom (`90%`–`120%`).
 
 ```bash
-# Build & install the native Rust + GPUI desktop app (requires Rust / Cargo)
+# Built automatically by ./scripts/install.sh and .\scripts\install.ps1 when Cargo is installed
+# (On Fedora, install GPUI's Wayland/X11/Vulkan dev libraries first if needed:
+#  sudo dnf install -y wayland-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel xcb-util-devel fontconfig-devel vulkan-loader-devel clang pkg-config)
+
+# Or build & install manually anytime:
 cd watch-gui
-cargo install --path .
+cargo install --path . --locked
 
 # Launch live monitor (all workspaces, a single repo, or rich offline demo preview)
-sift-watch
+sift watch
 sift-watch --workspace my-project
 sift-watch --demo --theme ClarityDark
 ```

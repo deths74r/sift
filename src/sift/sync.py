@@ -753,6 +753,10 @@ class GitSyncService:
         resolved_ref = (sift_ref or detected.get("commit_sha") or "main").strip()
 
         cfg = load_config(self.paths.config_path, create_if_missing=True)
+        has_watch_gui = bool(
+            shutil.which("sift-watch")
+            or (Path.home() / ".cargo" / "bin" / ("sift-watch.exe" if os.name == "nt" else "sift-watch")).is_file()
+        )
         sh_content = render_private_bootstrap_sh(
             sift_repo_url=resolved_repo_url,
             sift_ref=resolved_ref,
@@ -762,6 +766,7 @@ class GitSyncService:
             worker_enabled=cfg.worker.enabled,
             allow_edits="workspace_edit" in cfg.worker.allowed_job_types,
             worker_agents=list(cfg.worker.allowed_agents),
+            install_watch_gui=has_watch_gui,
             install_dir=linux_install_dir,
         )
         ps1_content = render_private_bootstrap_ps1(
@@ -773,6 +778,7 @@ class GitSyncService:
             worker_enabled=cfg.worker.enabled,
             allow_edits="workspace_edit" in cfg.worker.allowed_job_types,
             worker_agents=list(cfg.worker.allowed_agents),
+            install_watch_gui=has_watch_gui,
             install_dir=windows_install_dir,
         )
 
@@ -892,6 +898,7 @@ def render_private_bootstrap_sh(
     worker_enabled: bool,
     allow_edits: bool,
     worker_agents: list[str],
+    install_watch_gui: bool = True,
     install_dir: str = "$HOME/repos/sift",
 ) -> str:
     """Render a personal Linux/macOS bootstrap script stored inside the user's private sync repo."""
@@ -946,6 +953,8 @@ def render_private_bootstrap_sh(
         for agent in worker_agents:
             lines.append(f"  --agent {_sh_single_quote(agent)}")
         lines.append("  --workspace-base \"$SIFT_WORKSPACE_BASE\"")
+    if install_watch_gui:
+        lines.append("  --watch-gui")
     lines.extend(
         [
             ")",
@@ -967,6 +976,7 @@ def render_private_bootstrap_ps1(
     worker_enabled: bool,
     allow_edits: bool,
     worker_agents: list[str],
+    install_watch_gui: bool = True,
     install_dir: str = "$HOME\\Documents\\repos\\sift",
 ) -> str:
     """Render a personal Windows PowerShell bootstrap script stored inside the user's private sync repo."""
@@ -1033,6 +1043,8 @@ def render_private_bootstrap_ps1(
             agents_ps = ", ".join(_ps_single_quote(a) for a in worker_agents)
             lines.append(f"  Agent = @({agents_ps})")
         lines.append("  WorkspaceBase = $WorkspaceBase")
+    if install_watch_gui:
+        lines.append("  WatchGui = 'yes'")
     lines.extend(
         [
             "}",
