@@ -146,6 +146,7 @@ impl TransitLoomApp {
         demo_mode: bool,
         classic_mode: bool,
         theme_override: Option<String>,
+        initial_view: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -210,7 +211,7 @@ impl TransitLoomApp {
             None
         };
 
-        let view = Self {
+        let mut view = Self {
             paths,
             workspace_filter,
             snapshot,
@@ -264,6 +265,70 @@ impl TransitLoomApp {
             toast: None,
             focus_handle,
         };
+        if let Some(ref preset) = initial_view {
+            match preset.to_ascii_lowercase().as_str() {
+                "meso" => {
+                    view.level = ZoomLevel::Meso;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                }
+                "focus" => {
+                    view.level = ZoomLevel::Meso;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    view.focus = FocusTarget::NeedsYou;
+                }
+                "vault" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                }
+                "adr" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    if view.graph.note("Plan-Rev-2-ADR").is_some() {
+                        view.active_note_id = "Plan-Rev-2-ADR".into();
+                    }
+                }
+                "compare" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    view.compare_mode = true;
+                    view.active_note_id = "V3-Master-Roadmap".into();
+                    view.split_note_id = Some("V3-Master-Roadmap".into());
+                }
+                "explorer" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    view.explorer_open = true;
+                }
+                "strip" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    view.strip_detent = StripDetent::Expanded;
+                }
+                "edit" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    view.edit_mode = true;
+                    let ed_focus = view.md_editor.read(cx).focus_handle(cx);
+                    ed_focus.focus(window, cx);
+                }
+                "switcher" => {
+                    view.level = ZoomLevel::Vault;
+                    view.morph_t = 1.0;
+                    view.morph_target = 1.0;
+                    view.switcher_open = true;
+                    view.switcher_query = "hand".into();
+                }
+                _ => {}
+            }
+        }
         view.start_polling(cx);
         view
     }
@@ -939,9 +1004,13 @@ impl TransitLoomApp {
             );
         right = right.child(seg);
 
-        // Needs Merge pill (only when >0)
+        // Needs Merge / Needs You pill (only when >0)
         if self.graph.needs_merge_count > 0 {
-            let lbl = format!("◇ {} Needs Merge", self.graph.needs_merge_count);
+            let lbl = if self.demo_mode {
+                format!("◇ {} Needs Merge", self.graph.needs_merge_count)
+            } else {
+                format!("◇ {} Needs You", self.graph.needs_merge_count)
+            };
             right = right.child(
                 div()
                     .id("btn-needs-merge")
@@ -1076,9 +1145,11 @@ impl TransitLoomApp {
 
         if show_rail {
             let mut rail = div()
+                .id("meso-rail-scroll")
                 .w(px(244.0))
                 .h_full()
                 .flex_none()
+                .overflow_y_scroll()
                 .bg(hex(pal.drawer))
                 .border_r_1()
                 .border_color(hex(pal.border))
@@ -1362,7 +1433,7 @@ impl TransitLoomApp {
                 .absolute()
                 .left(px(18.0))
                 .bottom(px(14.0))
-                .w(px(390.0))
+                .w(px(430.0))
                 .p(px(14.0))
                 .rounded(px(10.0))
                 .bg(hex(pal.panel))
@@ -1407,7 +1478,7 @@ impl TransitLoomApp {
                                 .flex_none()
                                 .child(SharedString::from(format!("{}", idx + 1))),
                         )
-                        .child(SharedString::from(step.clone())),
+                        .child(div().flex_1().min_w_0().child(SharedString::from(step.clone()))),
                 );
             }
             card = card.child(
@@ -1718,21 +1789,23 @@ impl TransitLoomApp {
                 }
             }))
             .child(strip_canvas)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(5.0))
-                    .left(px(14.0))
-                    .px(px(9.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(hex(pal.panel))
-                    .border_1()
-                    .border_color(hex(pal.border))
-                    .text_size(px(12.0))
-                    .text_color(hex(pal.dim))
-                    .child(SharedString::from(readout_label)),
-            )
+            .when(self.strip_detent != StripDetent::Expanded, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(5.0))
+                        .left(px(14.0))
+                        .px(px(9.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(hex(pal.panel))
+                        .border_1()
+                        .border_color(hex(pal.border))
+                        .text_size(px(12.0))
+                        .text_color(hex(pal.dim))
+                        .child(SharedString::from(readout_label)),
+                )
+            })
             .child(
                 div()
                     .id("strip-detent-handle")
@@ -3269,6 +3342,7 @@ impl TransitLoomApp {
             );
             scroll = scroll.child(
                 div()
+                    .flex_none()
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .border_1()
@@ -3293,6 +3367,9 @@ impl TransitLoomApp {
                     .child(
                         div()
                             .id("star-graph-host")
+                            .w_full()
+                            .h(px(144.0))
+                            .flex_none()
                             .cursor_pointer()
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                                 let px_x = f32::from(ev.position.x);
@@ -3336,7 +3413,7 @@ impl TransitLoomApp {
                 .push(b);
         }
         for (_, (rel, items)) in grouped {
-            let mut gbox = div().flex().flex_col().gap(px(6.0)).child(
+            let mut gbox = div().flex_none().flex().flex_col().gap(px(6.0)).child(
                 div()
                     .id(SharedString::from(format!("bl-grp-{:?}", rel)))
                     .flex()
@@ -3392,6 +3469,7 @@ impl TransitLoomApp {
         // 1-Line Clipped Outgoing Links
         if !outgoing.is_empty() {
             let mut obox = div()
+                .flex_none()
                 .pt(px(8.0))
                 .border_t_1()
                 .border_color(hex(pal.border_dim))

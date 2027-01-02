@@ -50,6 +50,10 @@ struct Args {
     /// Optional starting Clarity theme override (e.g. ClarityDark, ClarityLight, ClarityDarkProtan).
     #[arg(long)]
     theme: Option<String>,
+
+    /// Optional initial view preset (macro, meso, focus, vault, adr, compare, edit, explorer, strip).
+    #[arg(long)]
+    view: Option<String>,
 }
 
 fn main() {
@@ -59,6 +63,7 @@ fn main() {
     let demo_mode = args.demo;
     let classic_mode = args.classic;
     let theme_override = args.theme;
+    let initial_view = args.view;
 
     application().run(move |cx: &mut App| {
         gpui_component::init(cx);
@@ -85,6 +90,7 @@ fn main() {
         let paths_clone = paths.clone();
         let ws_clone = workspace_filter.clone();
         let theme_clone = theme_override.clone();
+        let view_clone = initial_view.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -104,6 +110,7 @@ fn main() {
                         demo_mode,
                         classic_mode,
                         theme_clone,
+                        view_clone,
                         window,
                         cx,
                     )

@@ -451,7 +451,7 @@ fn paint_demo_transit_loom(
     let meso_y = |lane: usize| -> f32 { meso_top + (lane as f32) * lane_gap };
 
     // Monotone interpolated lane Y positions between Macro and Meso
-    let y_wg = lerp(macro_v2 + 34.0, meso_y(0), s);
+    let y_wg = lerp(macro_v2 + 44.0, meso_y(0), s);
     let y_core = lerp(macro_v1, meso_y(1), s);
     let y_rt2x = lerp(macro_v2, meso_y(2), s);
     let y_qa = lerp(macro_v2, meso_y(3), s);
@@ -459,20 +459,20 @@ fn paint_demo_transit_loom(
 
     // Key horizontal coordinates
     let x_shape = ux(46.0);
-    let x_simd0 = ux(118.0);
-    let x_simd1 = ux(158.0);
-    let x_run_l = ux(190.0);
-    let x_run_r = ux(288.0);
-    let x_4cb = ux(322.0);
-    let x_ef62 = ux(342.0);
-    let x_rev = ux(398.0);
-    let x_d9a6 = ux(440.0);
-    let x_weir_l = ux(460.0);
+    let x_simd0 = ux(138.0);
+    let x_simd1 = ux(178.0);
+    let x_run_l = ux(202.0);
+    let x_run_r = ux(296.0);
+    let x_4cb = ux(324.0);
+    let x_ef62 = ux(346.0);
+    let x_rev = ux(402.0);
+    let x_d9a6 = ux(442.0);
+    let x_weir_l = ux(462.0);
     let x_weir_c = ux(520.0);
-    let x_weir_r = ux(580.0);
-    let x_e559 = ux(602.0);
-    let x_clasp = ux(650.0);
-    let x_gate = ux(706.0);
+    let x_weir_r = ux(578.0);
+    let x_e559 = ux(600.0);
+    let x_clasp = ux(642.0);
+    let x_gate = ux(758.0);
     let x_now = ux(918.0);
     let x_tag = ux(974.0);
 
@@ -776,19 +776,19 @@ fn paint_demo_transit_loom(
 
     // 7. True Git Worktree Fork: Waveguide Clamp (±0.98) forks in SOLID COPPER off ◆ 9917a64 → ◇ awaiting merge!
     if s < 0.35 {
-        // Macro clean lower siding off 9917a64 terminating at its own ◇ (NEVER joining NOW!)
-        let x_wg_macro = x_now - 46.0;
+        // Macro clean lower siding off 9917a64 terminating at its own ◇ (cleanly left of NOW!)
+        let x_wg_macro = x_now - 96.0;
         let mut b = PathBuilder::stroke(px(2.4));
         b.move_to(point(px(x_clasp), px(y_rt2x)));
-        b.line_to(point(px(x_clasp + 26.0), px(y_wg)));
+        b.line_to(point(px(x_clasp + 30.0), px(y_wg)));
         b.line_to(point(px(x_wg_macro - 8.0), px(y_wg)));
         if let Ok(p) = b.build() {
             window.paint_path(p, with_alpha(roles.worktree, a_wg));
         }
         paint_diamond(window, x_wg_macro, y_wg, 7.5, Some(hex(pal.chassis).into()), Some((with_alpha(roles.needs_you, a_wg), 2.2)));
         paint_diamond(window, x_wg_macro, y_wg, 3.0, Some(with_alpha(roles.needs_you, a_wg)), None);
-        paint_label(window, cx, "Waveguide Clamp", x_wg_macro - 6.0, y_wg + 14.0, 12.5, with_alpha(pal.fg, a_wg), FontWeight::SEMIBOLD, false, TextAlign::Right);
-        paint_label(window, cx, "Claude awaiting merge · 42/42", x_wg_macro - 6.0, y_wg + 30.0, 12.0, with_alpha(pal.ink(roles.needs_you), a_wg), FontWeight::MEDIUM, false, TextAlign::Right);
+        paint_label(window, cx, "Waveguide Clamp", x_wg_macro - 8.0, y_wg + 14.0, 12.5, with_alpha(pal.fg, a_wg), FontWeight::SEMIBOLD, false, TextAlign::Right);
+        paint_label(window, cx, "Claude awaiting merge · 42/42", x_wg_macro - 8.0, y_wg + 30.0, 12.0, with_alpha(pal.ink(roles.needs_you), a_wg), FontWeight::MEDIUM, false, TextAlign::Right);
         hits.push(HitTarget {
             id: "wg".into(),
             note_id: "Waveguide-Clamp".into(),
@@ -848,17 +848,22 @@ fn paint_demo_transit_loom(
     paint_line_stroke(window, x_now + 9.0, y_qa, x_tag - 6.0, y_qa, 1.5, with_alpha(roles.forecast, a_qa * 0.55), Some(&[3.0, 5.0]));
     paint_circle(window, x_tag, y_qa, 5.0, None, Some((with_alpha(roles.forecast, a_qa * 0.65), 1.4)));
     if s < 0.35 {
-        paint_label(window, cx, "Stage 3 · M7 Tag", x_tag - 22.0, y_qa - 26.0, 12.0, with_alpha(pal.fg, a_qa * 0.85), FontWeight::MEDIUM, false, TextAlign::Center);
-        paint_label(window, cx, "NOW · Fedora QA", x_now, y_qa + 14.0, 12.0, with_alpha(pal.ink(roles.now), a_qa), FontWeight::SEMIBOLD, false, TextAlign::Center);
-        paint_label(window, cx, "Codex qualifying", x_now, y_qa + 30.0, 12.0, with_alpha(pal.dim, a_qa), FontWeight::NORMAL, false, TextAlign::Center);
+        paint_label(window, cx, "Stage 3 · M7 Tag", x_tag - 18.0, y_qa - 28.0, 12.0, with_alpha(pal.fg, a_qa * 0.85), FontWeight::MEDIUM, false, TextAlign::Center);
+        paint_label(window, cx, "NOW · Fedora QA", x_now + 6.0, y_qa + 16.0, 12.0, with_alpha(pal.ink(roles.now), a_qa), FontWeight::SEMIBOLD, false, TextAlign::Center);
+        paint_label(window, cx, "Codex qualifying", x_now + 6.0, y_qa + 32.0, 12.0, with_alpha(pal.dim, a_qa), FontWeight::NORMAL, false, TextAlign::Center);
     }
 
     // 9. Station Glyphs & Labels + Hit Registration
     // Shaping ○
     paint_circle(window, x_shape, y_core, 6.0, Some(hex(pal.chassis).into()), Some((with_alpha(roles.mainline, a_core), 2.4)));
-    paint_label(window, cx, if s < 0.5 { "Shaping · 8d99b3c" } else { "f71cc0c" }, x_shape, y_core + 12.0, 12.0, with_alpha(pal.dim, a_core), FontWeight::NORMAL, true, TextAlign::Left);
+    if s < 0.5 {
+        paint_label(window, cx, "Shaping", x_shape, y_core + 12.0, 12.0, with_alpha(pal.fg, a_core), FontWeight::SEMIBOLD, false, TextAlign::Left);
+        paint_label(window, cx, "8d99b3c", x_shape, y_core + 28.0, 12.0, with_alpha(pal.faint, a_core), FontWeight::NORMAL, true, TextAlign::Left);
+    } else {
+        paint_label(window, cx, "f71cc0c", x_shape, y_core + 12.0, 12.0, with_alpha(pal.dim, a_core), FontWeight::NORMAL, true, TextAlign::Left);
+    }
     paint_label(window, cx, "2 consults", (x_shape + x_simd0) * 0.5, y_core - 38.0, 12.0, with_alpha(pal.ink(roles.consult), a_core), FontWeight::MEDIUM, false, TextAlign::Center);
-    paint_label(window, cx, "SIMD filter · 18/18", (x_simd0 + x_simd1) * 0.5 + 14.0, y_core + 24.0, 12.0, with_alpha(pal.ink(roles.worktree), a_core), FontWeight::MEDIUM, false, TextAlign::Center);
+    paint_label(window, cx, "SIMD filter · 18/18", (x_simd0 + x_simd1) * 0.5 + 16.0, y_core + 24.0, 12.0, with_alpha(pal.ink(roles.worktree), a_core), FontWeight::MEDIUM, false, TextAlign::Center);
     hits.push(HitTarget { id: "shape".into(), note_id: "V3-Master-Roadmap".into(), label: "Shaping · 8d99b3c".into(), citation: "Recorded · plan v1 locked".into(), center: point(px(x_shape), px(y_core)), radius: 16.0, is_folded_run: false });
 
     // 4cb4f85 & d9a6ec1
@@ -902,8 +907,8 @@ fn paint_demo_transit_loom(
     // OS Handoff chevron ≫
     paint_label(window, cx, "»", x_gate, y_rt2x - 9.0, 16.0, with_alpha(pal.ink(roles.mainline), a_qa), FontWeight::BOLD, false, TextAlign::Center);
     if s < 0.35 {
-        paint_label(window, cx, "Win 11 → Fedora 45", x_gate + 28.0, y_rt2x - 36.0, 12.5, with_alpha(pal.fg, a_qa), FontWeight::SEMIBOLD, false, TextAlign::Center);
-        paint_label(window, cx, "OS handoff · 14m ago", x_gate + 28.0, y_rt2x - 20.0, 12.0, with_alpha(pal.faint, a_qa), FontWeight::NORMAL, false, TextAlign::Center);
+        paint_label(window, cx, "Win 11 → Fedora 45", x_gate + 6.0, y_rt2x - 36.0, 12.5, with_alpha(pal.fg, a_qa), FontWeight::SEMIBOLD, false, TextAlign::Center);
+        paint_label(window, cx, "OS handoff · 14m ago", x_gate + 6.0, y_rt2x - 20.0, 12.0, with_alpha(pal.faint, a_qa), FontWeight::NORMAL, false, TextAlign::Center);
     }
     hits.push(HitTarget { id: "handoff".into(), note_id: "Handoff-Win11-Fedora45".into(), label: "Handoff · Win 11 → Fedora 45".into(), citation: "Recorded · handoffs hnd_win11_f45".into(), center: point(px(x_gate), px(y_rt2x)), radius: 18.0, is_folded_run: false });
 
@@ -1000,7 +1005,14 @@ fn paint_live_transit_loom(
                 paint_circle(window, sx, ly, 5.0, Some(with_alpha(roles.mainline, alpha)), None);
             }
         }
-        paint_label(window, cx, &st.label, sx, ly + 12.0, 12.0, with_alpha(pal.dim, alpha), FontWeight::NORMAL, false, TextAlign::Center);
+        let lbl_align = if st.u < 160.0 {
+            TextAlign::Left
+        } else if st.u > 840.0 {
+            TextAlign::Right
+        } else {
+            TextAlign::Center
+        };
+        paint_label(window, cx, &st.label, sx, ly + 12.0, 12.0, with_alpha(pal.dim, alpha), FontWeight::NORMAL, false, lbl_align);
         hits.push(HitTarget {
             id: st.id.clone(),
             note_id: st.note_id.clone(),
@@ -1056,7 +1068,7 @@ pub fn render_transit_strip_canvas(params: StripRenderParams) -> AnyElement {
 
             if params.detent == StripDetent::Expanded && params.graph.is_demo {
                 // 168px expanded 5-lane mini-Meso neighbourhood right above the Obsidian note!
-                let lane_y = |l: usize| -> f32 { oy + 34.0 + (l as f32) * 26.0 };
+                let lane_y = |l: usize| -> f32 { oy + 36.0 + (l as f32) * 26.0 };
                 let labels = ["Waveguide Clamp", "Core DSP", "2× RT Lock", "Audio QA", "4× Retired"];
                 let active_lane = params
                     .graph
@@ -1072,6 +1084,7 @@ pub fn render_transit_strip_canvas(params: StripRenderParams) -> AnyElement {
                 ));
 
                 // Mini column headers
+                paint_label(window, cx, "COMMITMENTS", ox + 12.0, oy + 5.0, 11.5, with_alpha(pal.faint, 0.9), FontWeight::BOLD, false, TextAlign::Left);
                 paint_label(window, cx, "PLAN REV 2", ux(520.0), oy + 5.0, 12.0, with_alpha(pal.ink(roles.pivot), 0.9), FontWeight::SEMIBOLD, false, TextAlign::Center);
                 paint_label(window, cx, "WIN 11 → FEDORA 45", ux(706.0), oy + 5.0, 12.0, with_alpha(pal.faint, 0.9), FontWeight::SEMIBOLD, false, TextAlign::Center);
                 paint_label(window, cx, "NOW", ux(918.0), oy + 5.0, 12.0, with_alpha(pal.ink(roles.now), 0.95), FontWeight::BOLD, false, TextAlign::Center);
@@ -1226,7 +1239,7 @@ pub fn render_transit_strip_canvas(params: StripRenderParams) -> AnyElement {
                         paint_arch(window, ax, ay + 4.0, bx, by + 4.0, 18.0, 1.4, with_alpha(roles.mainline, 0.85), Some(&[4.0, 4.0]));
                         paint_circle(window, bx, by, 7.5, None, Some((hex(pal.fg).into(), 1.8)));
                         if !is_compact {
-                            paint_label(window, cx, "A", ax + 12.0, ay - 7.0, 12.0, hex(pal.ink(roles.mainline)).into(), FontWeight::BOLD, false, TextAlign::Left);
+                            paint_label(window, cx, "A", ax, ay + 12.0, 12.0, hex(pal.ink(roles.mainline)).into(), FontWeight::BOLD, false, TextAlign::Center);
                             paint_label(window, cx, "B", bx, by - 22.0, 12.0, hex(pal.fg).into(), FontWeight::BOLD, false, TextAlign::Center);
                         }
                     }
@@ -1306,9 +1319,9 @@ pub fn render_star_graph_canvas(
             window.paint_quad(fill(bounds, hex(pal.well)));
 
             let cx_p = ox + w * 0.5;
-            let cy_p = oy + h * 0.52;
-            let rx = (w * 0.34).min(86.0);
-            let ry = (h * 0.33).min(44.0);
+            let cy_p = oy + h * 0.50;
+            let rx = (w * 0.31).min(76.0);
+            let ry = (h * 0.31).min(40.0);
             let n = neighbors.len();
 
             for (i, nb) in neighbors.iter().enumerate() {
@@ -1346,9 +1359,9 @@ pub fn render_star_graph_canvas(
                     Some(hex(pal.panel).into()),
                     Some((with_alpha(edge_col, alpha), 1.8)),
                 );
-                // Centered orbit label (never off-center!)
-                let ly = if angle.sin() > 0.35 { ny + 8.0 } else { ny - 19.0 };
-                let clamped_x = nx.clamp(ox + 34.0, ox + w - 34.0);
+                // Centered orbit label (never off-center or clipped!)
+                let ly = if angle.sin() > 0.35 { ny + 7.0 } else { ny - 18.0 };
+                let clamped_x = nx.clamp(ox + 44.0, ox + w - 44.0);
                 paint_label(
                     window,
                     cx,

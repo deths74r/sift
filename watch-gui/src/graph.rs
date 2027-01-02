@@ -101,12 +101,11 @@ impl NoteKind {
         match self {
             Self::Plan => 0,
             Self::Decision => 1,
-            Self::Review => 2,
-            Self::Consult => 3,
-            Self::Worktree => 4,
-            Self::Handoff => 5,
-            Self::Evidence => 6,
-            Self::RepoDoc => 7,
+            Self::Review | Self::Consult => 2,
+            Self::Worktree => 3,
+            Self::Handoff => 4,
+            Self::Evidence => 5,
+            Self::RepoDoc => 6,
         }
     }
 }
@@ -1038,7 +1037,7 @@ impl ProjectGraph {
                     merge: "awaiting you".into(),
                     cli_command: "sift edit merge job_d385d261 --workspace ~/repos/tecton07-plugin".into(),
                 }),
-                markdown: "## Change\n\nClamp the waveguide reflection coefficient to ==|r| ≤ 0.98== so loop gain can never exceed unity under extreme drive.\n\n## Tests\n\n- [x] `waveguide::clamp_bounds` — `r` saturates cleanly at ±0.98 and guards NaN\n- [x] `waveguide::passive_sweep` — `|Loss| ≤ 1` across `0…π` at 48 kHz\n- [x] 40 existing DSP tests unchanged and passing on base `9917a64`\n- [ ] Fedora PipeWire `q256` soak after merge — tracked in [[M7-Stage-2-Evidence]]\n\n## Context\n\nCo-triggered at [[Plan-Rev-2-ADR]] alongside [[M7-Stage-2-Plan]]. Forked cleanly from merge clasp `9917a64` on Windows before [[Handoff-Win11-Fedora45]] and referenced in [[Live-Consult-Jitter-38s]].".into(),
+                markdown: "## Change\n\nClamp the waveguide reflection coefficient to `|r| ≤ 0.98` so loop gain can never exceed unity under extreme drive.\n\n## Tests\n\n- [x] `waveguide::clamp_bounds` — `r` saturates cleanly at ±0.98 and guards NaN\n- [x] `waveguide::passive_sweep` — `|Loss| ≤ 1` across `0…π` at 48 kHz\n- [x] 40 existing DSP tests unchanged and passing on base `9917a64`\n- [ ] Fedora PipeWire `q256` soak after merge — tracked in [[M7-Stage-2-Evidence]]\n\n## Context\n\nCo-triggered at [[Plan-Rev-2-ADR]] alongside [[M7-Stage-2-Plan]]. Forked cleanly from merge clasp `9917a64` on Windows before [[Handoff-Win11-Fedora45]] and referenced in [[Live-Consult-Jitter-38s]].".into(),
                 diff_header: Some("crates/dsp/src/waveguide.rs".into()),
                 diff_stats: Some((14, 3)),
                 diff_lines: wg_diff,
@@ -1082,7 +1081,7 @@ impl ProjectGraph {
                 ),
                 callout_tone: Tone::Warn,
                 readiness: None,
-                markdown: "## Context\n\nStage 2 of [[V3-Master-Roadmap]] committed to 4× polyphase oversampling for all physical-mode voices, inside a hard ==1.50 ms p99== callback ceiling at 48 kHz / 128 frames. The prototype at `ef62a29` was measured before any more work was stacked on it.\n\n## Options Considered\n\n1. **Tune 4× polyphase** — rejected: filter bank alone consumes 1.62 ms before waveguide modulation.\n2. **2× Real-Time Lock + Waveguide Clamp** — accepted: lands at ==1.18 ms p99 · 0 xruns== while bounding high-frequency loop gain.\n3. **Hybrid dynamic oversampling** — deferred post-M7 due to phase discontinuity on voice steal.\n\n## Consequences\n\n- Retired `4× Oversampling Path` (deferred post-M7).\n- Spawned [[M7-Stage-2-Plan]] (`2× Real-Time Lock`, merged in `9917a64`).\n- Co-triggered [[Waveguide-Clamp]] (inferred rationale link; Git worktree forked from `9917a64`).".into(),
+                markdown: "## Context\n\nStage 2 of [[V3-Master-Roadmap]] committed to 4× polyphase oversampling for all physical-mode voices, inside a hard **1.50 ms p99** callback ceiling at 48 kHz / 128 frames. The prototype at `ef62a29` was measured before any more work was stacked on it.\n\n## Options Considered\n\n1. **Tune 4× polyphase** — rejected: filter bank alone consumes 1.62 ms before waveguide modulation.\n2. **2× Real-Time Lock + Waveguide Clamp** — accepted: lands at **1.18 ms p99 · 0 xruns** while bounding high-frequency loop gain.\n3. **Hybrid dynamic oversampling** — deferred post-M7 due to phase discontinuity on voice steal.\n\n## Consequences\n\n- Retired `4× Oversampling Path` (deferred post-M7).\n- Spawned [[M7-Stage-2-Plan]] (`2× Real-Time Lock`, merged in `9917a64`).\n- Co-triggered [[Waveguide-Clamp]] (inferred rationale link; Git worktree forked from `9917a64`).".into(),
                 diff_header: None,
                 diff_stats: None,
                 diff_lines: vec![],
@@ -1615,8 +1614,8 @@ impl ProjectGraph {
 
             strands.push(Strand {
                 id: st.id.clone(),
-                title: st.title.clone(),
-                subtitle: format!("{} · {}", st.status_badge, st.plain_status),
+                title: trunc_ellipsis(&st.title, 54),
+                subtitle: trunc_ellipsis(&format!("{} · {}", st.status_badge, st.plain_status), 48),
                 owner,
                 status,
                 lane,
@@ -1658,7 +1657,7 @@ impl ProjectGraph {
                     },
                     u,
                     kind,
-                    label: node.headline.chars().take(28).collect(),
+                    label: trunc_ellipsis(&node.headline, 24),
                     sublabel: format!("{} · {}", node.actor, node.ts),
                     sha: st.branch.clone(),
                     actor: node.actor_key,
@@ -2019,6 +2018,17 @@ impl ProjectGraph {
             entry.1.push(note);
         }
         by_order.into_values().collect()
+    }
+}
+
+fn trunc_ellipsis(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let take = max_chars.saturating_sub(1);
+        let prefix: String = trimmed.chars().take(take).collect();
+        format!("{}…", prefix.trim_end())
     }
 }
 
