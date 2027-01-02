@@ -24,8 +24,8 @@
 
 ### 4. Land `feat/transit-loom-vault` onto `main`
 - **What gets better:** Makes the Transit-Loom × Obsidian Vault monitor, OpenCode support, and Phase 1 fixes the default Sift build.
-- **Progress:** In progress
-- **Proof:** Local Linux tests pass on the branch; full Windows verification and visual polish check remain open.
+- **Progress:** Built
+- **Proof:** Fast-forward merged onto `main` with Linux Python tests (55 passed, 3 live smoke skipped) and Rust `watch-gui` tests (29 passed) passing. Not checked yet: Windows test run and live interactive visual check.
 
 ## Agent details
 - See [[Home]] and [[Decisions]]. Live task ownership and worktree jobs live in Sift.

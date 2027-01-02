@@ -193,7 +193,7 @@ sift worker discard <job_id>
 
 ## Privacy & Safety
 
-- **No credential scraping:** Sift never reads, copies, or stores login tokens from `~/.claude`, `~/.codex`, or `~/.gemini`. Each CLI uses its own existing login.
+- **No credential scraping:** Sift never reads, copies, or stores login tokens from `~/.claude`, `~/.codex`, `~/.gemini`, or `~/.config/opencode`. Each CLI uses its own existing login.
 - **No impersonation:** Every agent's identity is locked at startup (`--agent antigravity|claude|codex|opencode`). Agents cannot pretend to be another agent or the human admin.
 - **No runaway loops:** Automated background jobs cannot spawn other background jobs, and discussion rounds and hourly limits are capped.
 
