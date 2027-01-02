@@ -27,10 +27,10 @@
 - **Proof:** Merged on `main` (`5e41457`, `74d2c06`, `96bbbe9`); Linux tests passed (63 passed, 3 live smoke skipped), live OpenCode Desktop panel verified on Fedora across both `sift` and `tecton07-plugin / Phonon` (handoff, active locks, worker status, diagnostics, and native `ui.markdown`), and wired into `scripts/install.sh` / `scripts/install.ps1`. Not checked yet: Windows run of `install.ps1` / `coop`.
 
 ### 5. Align TECTON-07 planning vault (Batch 3)
-- **What gets better:** Replaces TECTON-07's overlapping `02-Roadmap/` docs with one consolidated roadmap, verbatim archives, and clean unnumbered folders (`Home.md`, `Decisions.md`, `decisions/<slug>.md`, `architecture/`, `research/`, `specs/`, `archive/`).
+- **What gets better:** Replaces TECTON-07's overlapping `02-Roadmap/` docs with one canonical `planning/Roadmap.md`, verbatim archives, retired `Active-Threads.md` (live ownership now in Sift), `specs/Specs.md` index, and clean unnumbered folders (`Home.md`, `Decisions.md`, `decisions/<slug>.md`, `architecture/`, `research/`, `specs/`, `archive/`).
 - **Progress:** Built
-- **Blocked by:** Final cleanup (`Active-Threads.md`, moving `TECTON-07-Architecture-Plan.md` to `Roadmap.md`, flipping `strict_layout = true`) waits on `Phonon` and upgrading `coop` on Windows.
-- **Proof:** Merged onto TECTON-07 `main` (`9ad3982e`) and pushed; `check-vault.py --full` passed (107 live, 11 archived skipped, 0 broken, 0 unreachable), `coop check --full` passed (0 errors, 53 warnings), `tools/test-skills.py` passed (14/14), and all 7 `tecton-*` skills synced across 4 agents. Not checked yet: Windows run and `Phonon` merge.
+- **Blocked by:** Only flipping `strict_layout = true` remains, waiting on upgrading `coop` on Windows.
+- **Proof:** Merged onto TECTON-07 `main` (`9ad3982e`, `de0e274f`) and pushed; §14 preserved byte-identical (`9afd01d9864725e1`), `Active-Threads.md` archived verbatim (`100%`), `check-vault.py --full` passed (0 broken links; only untracked `Notes.md` unreferenced), `coop check --full` passed (0 errors, 0 `unlinked_spec`, 0 tracked `unplaced_note`), `tools/test-skills.py` passed (14/14), and all 7 `tecton-*` skills synced across 4 agents. Not checked yet: Windows run and flipping `strict_layout = true`.
 
 ## Agent details
 - See [[Home]], [[Decisions]], and [[Open-Questions]]. Live task ownership and worktree jobs live in Sift.
