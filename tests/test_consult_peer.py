@@ -348,6 +348,7 @@ async def test_mcp_live_peer_hints_briefing_and_server_instructions(sift_env):
     assert "consult_peer" in instructions
     assert "2-strike rule" in instructions
     assert "claude-opus-5-6" in instructions
+    assert "interactive question prompt" in instructions
 
     # 2. get_briefing includes live peer_consultation block
     brief_raw = await mcp.call_tool("get_briefing", {})

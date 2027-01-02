@@ -2,6 +2,8 @@
 
 When the `sift` MCP server is connected (skip Sift MCP calls when executing inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`, or when the repository's `.coop.toml` sets `sift = false`):
 
+- **Human Communication:** Lead with a concise plain-English summary. Whenever you need the human to pick between options, approve something, or answer questions, immediately invoke your client's interactive question prompt instead of listing questions in prose (fall back to short numbered choices only if your client has no question tool).
+
 1. **Workspace Scoping & Session Start**
    - Always pass the active repository root path in `workspace` (e.g. `workspace="/path/to/repo"`) so Sift state stays cleanly isolated to the active project across both OpenCode CLI and OpenCode Desktop.
    - At session start (or after context compaction), call `get_briefing(workspace=...)` first to orient in one call (project context, latest open handoff, unread inbox messages, active tasks, approved decisions, pending reviews, active file leases, and live `peer_consultation` options).

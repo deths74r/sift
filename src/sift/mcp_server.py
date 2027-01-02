@@ -58,7 +58,8 @@ def _build_server_instructions(service: SiftService, agent_id: str) -> str:
 
     lines = [
         f"You are connected to Sift as agent `{agent_id}`.",
-        "Sift is a local-first peer collaboration server shared across Google Antigravity, Claude Code, and OpenAI Codex under human direction.",
+        "Sift is a local-first peer collaboration server shared across Google Antigravity, Claude Code, OpenAI Codex, and OpenCode (MCP-only) under human direction.",
+        "Human Communication: Lead with a concise plain-English summary. Whenever you need the human to pick between options, approve something, or answer questions, immediately invoke your client's interactive question prompt instead of listing questions in prose (fall back to short numbered choices only if your client has no question tool).",
         "Proactive Cross-Vendor Second Opinions (`consult_peer`) — DO NOT wait for the user to remind you:",
         f"- You have 1-call strictly read-only access to other frontier vendors via `consult_peer(question=..., context=..., context_files=[...], evidence_ids=[...])` (default peer for you: `{rec_label}`; available cross-vendor peers: {peer_summary}). You can also specify any `target_agent`, `model`, and `effort`.",
         "- PROACTIVELY call `consult_peer` on your own whenever ANY of these triggers hit:",
