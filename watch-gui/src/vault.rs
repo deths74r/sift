@@ -816,6 +816,23 @@ impl TransitLoomApp {
             "1" => self.set_level(ZoomLevel::Macro, cx),
             "2" => self.set_level(ZoomLevel::Meso, cx),
             "3" => self.set_level(ZoomLevel::Vault, cx),
+            "=" | "+" => {
+                self.zoom_x = (self.zoom_x * 1.25).clamp(1.0, 3.5);
+                cx.notify();
+            }
+            "-" => {
+                self.zoom_x = (self.zoom_x / 1.25).clamp(1.0, 3.5);
+                if self.zoom_x <= 1.02 {
+                    self.zoom_x = 1.0;
+                    self.pan_x = 0.0;
+                }
+                cx.notify();
+            }
+            "0" => {
+                self.zoom_x = 1.0;
+                self.pan_x = 0.0;
+                cx.notify();
+            }
             "t" => self.cycle_theme(cx),
             "y" => {
                 if let Some(n) = self.graph.note(&self.active_note_id) {
@@ -1370,7 +1387,15 @@ impl TransitLoomApp {
                     if hit.is_folded_run {
                         this.run_expanded = !this.run_expanded;
                         cx.notify();
-                    } else if this.level == ZoomLevel::Macro && hit.id != "weir" && hit.id != "wg" {
+                    } else if this.level == ZoomLevel::Macro
+                        && ev.click_count < 2
+                        && hit.id != "weir"
+                        && hit.id != "wg"
+                        && !hit.id.starts_with("run:")
+                        && !hit.id.starts_with("arch:")
+                        && !hit.id.starts_with("st:")
+                        && !hit.id.starts_with("esc:")
+                    {
                         this.set_level(ZoomLevel::Meso, cx);
                     } else {
                         this.open_note(&hit.note_id, false, cx);
@@ -1382,9 +1407,19 @@ impl TransitLoomApp {
             }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let delta = ev.delta.pixel_delta(px(20.0));
-                if ev.modifiers.shift {
+                if ev.modifiers.control || ev.modifiers.platform {
+                    let dy = f32::from(delta.y);
+                    let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    this.zoom_x = (this.zoom_x * factor).clamp(1.0, 3.5);
+                    if this.zoom_x <= 1.02 {
+                        this.zoom_x = 1.0;
+                        this.pan_x = 0.0;
+                    }
+                    cx.notify();
+                } else if ev.modifiers.shift || f32::from(delta.x).abs() > f32::from(delta.y).abs() {
+                    let max_pan = (1100.0 * (this.zoom_x - 1.0)).max(240.0);
                     this.pan_x = (this.pan_x + f32::from(delta.y) * 0.8 + f32::from(delta.x) * 0.8)
-                        .clamp(-320.0, 320.0);
+                        .clamp(-max_pan, 240.0);
                     cx.notify();
                 } else {
                     let dy = f32::from(delta.y);

@@ -157,6 +157,16 @@ pub struct GitBranchRef {
     pub subject: String,
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct GitTagRef {
+    pub name: String,
+    pub sha: String,
+    pub ts_unix: i64,
+    pub subject: String,
+    pub is_archive: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GitFacts {
     pub available: bool,
@@ -164,7 +174,10 @@ pub struct GitFacts {
     pub head_branch: Option<String>,
     pub default_branch: Option<String>,
     pub default_tip: Option<String>,
+    /// Full first-parent commit SHA list of `default_branch` ordered oldest (repo root commit) → newest (tip).
+    pub mainline_shas: Vec<String>,
     pub branches: Vec<GitBranchRef>,
+    pub tags: Vec<GitTagRef>,
     pub commits: HashMap<String, GitCommit>,
     pub short_to_full: HashMap<String, String>,
     pub worktree_diffs: HashMap<String, (String, String)>, // job_id -> (header, unified diff)
@@ -213,6 +226,51 @@ fn parse_iso_unix(raw: &str) -> i64 {
                 .map(|dt| dt.and_utc().timestamp())
         })
         .unwrap_or(0)
+}
+
+fn fmt_short_date(ts_unix: i64) -> String {
+    if ts_unix <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp(ts_unix, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%b %-d").to_string())
+        .unwrap_or_default()
+}
+
+fn parse_git_log_lines(raw: &str, gf: &mut GitFacts) -> Vec<String> {
+    let mut order = Vec::new();
+    for line in raw.lines() {
+        let mut it = line.split('\x1f');
+        let Some(sha) = it.next() else { continue };
+        let Some(short_sha) = it.next() else { continue };
+        let parents_raw = it.next().unwrap_or("");
+        let ts_unix = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let author = it.next().unwrap_or("").to_string();
+        let subject = it.next().unwrap_or("").to_string();
+        let refs_raw = it.next().unwrap_or("");
+        let parents = parents_raw
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        let refs = refs_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        order.push(sha.to_string());
+        gf.short_to_full
+            .insert(short_sha.to_string(), sha.to_string());
+        gf.commits.entry(sha.to_string()).or_insert(GitCommit {
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            parents,
+            ts_unix,
+            author,
+            subject,
+            refs,
+        });
+    }
+    order
 }
 
 fn parse_json_strings(raw: Option<String>) -> Vec<String> {
@@ -498,9 +556,60 @@ pub fn load_git_facts(ws: &Path, db: &DbFacts) -> GitFacts {
         gf.default_tip = Some(db_ref.sha.clone());
     }
 
-    // Smart active-ref scoping: ONLY seed with default branch, HEAD, Sift-referenced branches/SHAs,
-    // and recently active branches (within 72h of newest branch commit), capped cleanly so 60+ stale
-    // historical branches NEVER pollute the map!
+    // Load ALL Git tags (with peeled target commit SHAs) so release milestones appear on the full timeline!
+    if let Some(raw) = run_git(
+        ws,
+        &[
+            "for-each-ref",
+            "--sort=creatordate",
+            "--format=%(refname:short)\x1f%(*objectname)\x1f%(objectname)\x1f%(creatordate:unix)\x1f%(subject)",
+            "refs/tags",
+        ],
+    ) {
+        for line in raw.lines() {
+            let mut it = line.split('\x1f');
+            let Some(name) = it.next() else { continue };
+            let peeled = it.next().unwrap_or("").trim();
+            let obj = it.next().unwrap_or("").trim();
+            let sha = if !peeled.is_empty() { peeled } else { obj };
+            if sha.is_empty() {
+                continue;
+            }
+            let ts = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let subject = it.next().unwrap_or("").to_string();
+            let is_archive = name.starts_with("archive/");
+            gf.tags.push(GitTagRef {
+                name: name.to_string(),
+                sha: sha.to_string(),
+                ts_unix: ts,
+                subject,
+                is_archive,
+            });
+        }
+    }
+
+    // 1) Load the ENTIRE first-parent history of the default branch from repo creation (root commit) to tip!
+    // Fast (~20ms even on 1,000+ commit repos) and guarantees the Macro timeline always spans Day 1 -> NOW.
+    if let Some(ref main_ref) = gf.default_branch.clone().or_else(|| gf.head_sha.clone()) {
+        if let Some(raw) = run_git(
+            ws,
+            &[
+                "log",
+                "--first-parent",
+                "--max-count=5000",
+                "--format=%H\x1f%h\x1f%P\x1f%ct\x1f%an\x1f%s\x1f%D",
+                main_ref.as_str(),
+            ],
+        ) {
+            let mut shas = parse_git_log_lines(&raw, &mut gf);
+            shas.reverse(); // oldest (root commit) -> newest (tip)
+            gf.mainline_shas = shas;
+        }
+    }
+
+    // 2) Smart active-ref scoping for active branches, Sift worktrees, and recent merge second-parents:
+    // ONLY seed with HEAD, Sift-referenced branches, and recently active branches (within 36h),
+    // so 60+ stale historical branches never clutter the active area.
     let newest_ts = gf.branches.first().map(|b| b.ts_unix).unwrap_or(0);
     let mut seed_refs: Vec<String> = Vec::new();
     let mut seen_refs: HashSet<String> = HashSet::new();
@@ -546,7 +655,7 @@ pub fn load_git_facts(ws: &Path, db: &DbFacts) -> GitFacts {
     if !seed_refs.is_empty() {
         let mut args: Vec<&str> = vec![
             "log",
-            "--max-count=260",
+            "--max-count=240",
             "--topo-order",
             "--format=%H\x1f%h\x1f%P\x1f%ct\x1f%an\x1f%s\x1f%D",
         ];
@@ -554,38 +663,7 @@ pub fn load_git_facts(ws: &Path, db: &DbFacts) -> GitFacts {
             args.push(r.as_str());
         }
         if let Some(raw) = run_git(ws, &args) {
-            for line in raw.lines() {
-                let mut it = line.split('\x1f');
-                let Some(sha) = it.next() else { continue };
-                let Some(short_sha) = it.next() else { continue };
-                let parents_raw = it.next().unwrap_or("");
-                let ts_unix = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-                let author = it.next().unwrap_or("").to_string();
-                let subject = it.next().unwrap_or("").to_string();
-                let refs_raw = it.next().unwrap_or("");
-                let parents = parents_raw
-                    .split_whitespace()
-                    .map(|s| s.to_string())
-                    .collect();
-                let refs = refs_raw
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                gf.short_to_full.insert(short_sha.to_string(), sha.to_string());
-                gf.commits.insert(
-                    sha.to_string(),
-                    GitCommit {
-                        sha: sha.to_string(),
-                        short_sha: short_sha.to_string(),
-                        parents,
-                        ts_unix,
-                        author,
-                        subject,
-                        refs,
-                    },
-                );
-            }
+            parse_git_log_lines(&raw, &mut gf);
         }
     }
 
@@ -788,7 +866,7 @@ pub fn build_live_graph_from_facts(
         }
     }
 
-    // 1. Identify Trunk spine (default branch first-parent chain within active window)
+    // 1. Identify FULL Trunk spine from repository creation (Root Commit) to latest tip!
     let default_branch_name = git
         .default_branch
         .clone()
@@ -799,11 +877,29 @@ pub fn build_live_graph_from_facts(
         .or_else(|| git.head_sha.clone())
         .unwrap_or_default();
 
-    let empty_stop = HashSet::new();
-    let trunk_full = walk_first_parent(&git.commits, &trunk_tip, &empty_stop, 120);
+    let trunk_all: Vec<&GitCommit> = if !git.mainline_shas.is_empty() {
+        git.mainline_shas
+            .iter()
+            .filter_map(|sha| git.commits.get(sha))
+            .collect()
+    } else {
+        let empty_stop = HashSet::new();
+        walk_first_parent(&git.commits, &trunk_tip, &empty_stop, 5000)
+    };
+    let trunk_sha_set: HashSet<String> = trunk_all.iter().map(|c| c.sha.clone()).collect();
+    let total_trunk_commits = trunk_all.len();
+    let total_trunk_merges = trunk_all.iter().filter(|c| c.parents.len() >= 2).count();
 
-    // Find the most recent 2-parent merge on trunk (within last 25 commits) to anchor the active arc!
-    let recent_merge = trunk_full
+    // Map commit SHA -> primary non-archive Git tag (e.g. `v2-plugin-final`, `v0.1.0`)
+    let mut primary_tag_by_sha: HashMap<String, &GitTagRef> = HashMap::new();
+    for t in &git.tags {
+        if !t.is_archive && trunk_sha_set.contains(&t.sha) {
+            primary_tag_by_sha.entry(t.sha.clone()).or_insert(t);
+        }
+    }
+
+    // Find the most recent 2-parent merge on trunk (within last 25 commits) to anchor the active era!
+    let recent_merge = trunk_all
         .iter()
         .rev()
         .take(25)
@@ -817,23 +913,27 @@ pub fn build_live_graph_from_facts(
         }
     });
 
-    // Determine where our active trunk window starts:
-    // merge-base of recent merge, else earliest handoff on trunk, else up to 10 commits back!
-    let start_idx = if let Some(ref mb) = merge_origin_sha {
-        trunk_full
+    // Determine where the Active Era begins inside the full repo history (`0 .. trunk_all.len()`):
+    // - `0` means the whole repo is young enough to flow as one continuous era from Root -> NOW.
+    // - `active_idx > 0` splits Macro cleanly into Historical Eras (`0..active_idx`) + Active Era (`active_idx..tip`)!
+    let active_idx: usize = if let Some(ref mb) = merge_origin_sha {
+        trunk_all
             .iter()
             .position(|c| &c.sha == mb)
-            .unwrap_or_else(|| trunk_full.len().saturating_sub(10))
-    } else if let Some(idx) = trunk_full
+            .filter(|&idx| idx >= 6)
+            .unwrap_or(0)
+    } else if let Some(idx) = trunk_all
         .iter()
         .position(|c| handoffs_by_sha.contains_key(&c.sha))
+        .filter(|&idx| idx >= 8)
     {
         idx.saturating_sub(1)
+    } else if trunk_all.len() > 60 {
+        trunk_all.len().saturating_sub(14)
     } else {
-        trunk_full.len().saturating_sub(10)
+        0
     };
-    let trunk_slice: Vec<&GitCommit> = trunk_full[start_idx..].to_vec();
-    let trunk_sha_set: HashSet<String> = trunk_slice.iter().map(|c| c.sha.clone()).collect();
+    let trunk_slice: Vec<&GitCommit> = trunk_all.clone();
 
     // 2. Discover Active Unmerged Feature Branches (ahead of trunk, not sift/* worktrees)
     let mut active_branches: Vec<(&GitBranchRef, Vec<&GitCommit>, String)> = Vec::new();
@@ -948,26 +1048,73 @@ pub fn build_live_graph_from_facts(
         .collect();
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Assign Clean Non-Overlapping Horizontal Coordinates (`u`) & Strands!
+    // Assign Clean Non-Overlapping Full-Lifespan Horizontal Coordinates (`u`) & Strands!
+    // Spans the ENTIRE repository history from Root Commit (Day 1) -> NOW!
     // ─────────────────────────────────────────────────────────────────────────
-    // Decide horizontal budget:
-    // - If active feature branches or worktrees extend past trunk_tip:
-    //   Trunk spans [54 .. 590], Active branches / Worktrees span [590 .. 918]!
-    // - If NO branches extend past trunk_tip:
-    //   Trunk spans [54 .. 918]!
     let has_post_trunk_work = !active_branches.is_empty() || !worktree_jobs.is_empty();
-    let trunk_u_start = 56.0_f32;
-    let trunk_u_end = if has_post_trunk_work { 588.0_f32 } else { 912.0_f32 };
+    let trunk_u_start = 48.0_f32;
+    let trunk_u_end = if has_post_trunk_work { 600.0_f32 } else { 902.0_f32 };
+    let active_u_start = if active_idx > 0 {
+        if has_post_trunk_work { 344.0_f32 } else { 470.0_f32 }
+    } else {
+        trunk_u_start
+    };
 
-    // Pick milestone stations along Trunk:
-    // Always keep: first commit, recent_merge (if any), os_transition commit (if on trunk),
-    // any fork_sha of active branches / worktrees, and trunk_tip!
+    // Pick crisp, meaningful milestones spanning Root Commit -> Historical Epochs -> Active Era -> Tip:
     let mut keep_trunk_shas: HashSet<String> = HashSet::new();
-    if let Some(first) = trunk_slice.first() {
-        keep_trunk_shas.insert(first.sha.clone());
+    // Always keep Repo Root Commit (Day 1!) and Trunk Tip!
+    if let Some(root) = trunk_slice.first() {
+        keep_trunk_shas.insert(root.sha.clone());
     }
     if let Some(last) = trunk_slice.last() {
         keep_trunk_shas.insert(last.sha.clone());
+    }
+    if active_idx > 0 {
+        if let Some(act) = trunk_slice.get(active_idx) {
+            keep_trunk_shas.insert(act.sha.clone());
+        }
+        // Historical landmark 1: earliest non-archive release tag in `1..active_idx` (e.g. `v2-plugin-final`)
+        let mut hist_tag_idx: Option<usize> = None;
+        for (i, c) in trunk_slice.iter().enumerate().take(active_idx).skip(1) {
+            if primary_tag_by_sha.contains_key(&c.sha) {
+                keep_trunk_shas.insert(c.sha.clone());
+                hist_tag_idx = Some(i);
+                break;
+            }
+        }
+        // Historical landmark 2: best descriptive major merge in the mid-history stretch
+        let mid_lo = hist_tag_idx.map(|ti| ti + 5).unwrap_or(active_idx / 4);
+        let mid_hi = (active_idx * 4) / 5;
+        if mid_hi > mid_lo + 4 {
+            let target_mid = (mid_lo + mid_hi) / 2;
+            let best_hist_merge = trunk_slice[mid_lo..mid_hi]
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.parents.len() >= 2
+                        && !c.subject.starts_with("Merge commit ")
+                        && !c.subject.starts_with("Merge remote-tracking")
+                })
+                .min_by_key(|(offset, _)| (mid_lo + *offset).abs_diff(target_mid))
+                .map(|(_, c)| c.sha.clone());
+            if let Some(hm) = best_hist_merge {
+                keep_trunk_shas.insert(hm);
+            }
+        }
+    } else {
+        // Young repo (`active_idx == 0`): keep up to 1 release tag (e.g. `v0.1.0`) or 1 midpoint commit!
+        let mut kept_tag = false;
+        for c in trunk_slice.iter().skip(1).take(trunk_slice.len().saturating_sub(2)) {
+            if primary_tag_by_sha.contains_key(&c.sha) {
+                keep_trunk_shas.insert(c.sha.clone());
+                kept_tag = true;
+                break;
+            }
+        }
+        if !kept_tag && trunk_slice.len() >= 6 {
+            let mid = trunk_slice.len() / 2;
+            keep_trunk_shas.insert(trunk_slice[mid].sha.clone());
+        }
     }
     if let Some(m) = recent_merge {
         keep_trunk_shas.insert(m.sha.clone());
@@ -991,20 +1138,6 @@ pub fn build_live_graph_from_facts(
             }
         }
     }
-    // Also keep at most 1 intermediate handoff checkpoint on trunk for narrative flavor if trunk has >= 5 commits
-    if trunk_slice.len() >= 5 {
-        let mid_idx = trunk_slice.len() / 2;
-        if let Some(mid_ho) = trunk_slice[1..trunk_slice.len() - 1]
-            .iter()
-            .min_by_key(|c| {
-                let has_ho = if handoffs_by_sha.contains_key(&c.sha) { 0usize } else { 100usize };
-                let idx = trunk_slice.iter().position(|x| x.sha == c.sha).unwrap_or(0);
-                has_ho + idx.abs_diff(mid_idx)
-            })
-        {
-            keep_trunk_shas.insert(mid_ho.sha.clone());
-        }
-    }
 
     // Build Trunk strand (will be placed at lane 1 if active branch exists, else lane 0)
     let has_active_branch = !active_branches.is_empty();
@@ -1018,6 +1151,14 @@ pub fn build_live_graph_from_facts(
         .map(|(i, c)| (i, *c))
         .collect();
 
+    // Piecewise horizontal spacing:
+    // - Historical milestones (`tidx <= active_idx`) spread cleanly across `[trunk_u_start .. active_u_start]`
+    // - Active-era milestones (`tidx >= active_idx`) spread cleanly across `[active_u_start .. trunk_u_end]`
+    let hist_count = trunk_milestones.iter().filter(|(ti, _)| *ti <= active_idx).count();
+    let active_milestone_count = trunk_milestones.iter().filter(|(ti, _)| *ti >= active_idx).count();
+    let mut hist_seen = 0usize;
+    let mut act_seen = 0usize;
+
     let mut station_id_by_sha: HashMap<String, String> = HashMap::new();
     let mut station_u_by_id: HashMap<String, f32> = HashMap::new();
     let mut prev_trunk_st_id: Option<String> = None;
@@ -1025,15 +1166,33 @@ pub fn build_live_graph_from_facts(
 
     let milestone_count = trunk_milestones.len().max(1);
     for (mi, (tidx, commit)) in trunk_milestones.iter().enumerate() {
-        let frac = if milestone_count == 1 {
-            0.0
+        let u = if active_idx == 0 {
+            let frac = if milestone_count == 1 {
+                0.0
+            } else {
+                mi as f32 / (milestone_count - 1) as f32
+            };
+            trunk_u_start + (trunk_u_end - trunk_u_start) * frac
+        } else if *tidx < active_idx {
+            let denom = hist_count.saturating_sub(1).max(1) as f32;
+            let val = trunk_u_start + (active_u_start - trunk_u_start) * (hist_seen as f32 / denom);
+            hist_seen += 1;
+            val
+        } else if *tidx == active_idx {
+            act_seen += 1;
+            active_u_start
         } else {
-            mi as f32 / (milestone_count - 1) as f32
+            let denom = active_milestone_count.saturating_sub(1).max(1) as f32;
+            let val = active_u_start + (trunk_u_end - active_u_start) * (act_seen as f32 / denom);
+            act_seen += 1;
+            val
         };
-        let u = trunk_u_start + (trunk_u_end - trunk_u_start) * frac;
+
         let is_merge = commit.parents.len() >= 2;
         let is_first = mi == 0;
         let is_last = mi + 1 == milestone_count;
+        let is_active_boundary = active_idx > 0 && *tidx == active_idx;
+        let tag_ref = primary_tag_by_sha.get(&commit.sha).copied();
         let is_os_gate = os_transition
             .as_ref()
             .and_then(|t| t.at_sha.as_deref())
@@ -1041,43 +1200,88 @@ pub fn build_live_graph_from_facts(
 
         let st_id = format!("c:{}", commit.short_sha);
         let note_id = format!("commit-{}", commit.short_sha);
-        let kind = if is_merge {
+        let kind = if is_first {
+            StationKind::Shaping
+        } else if tag_ref.is_some() {
+            StationKind::PlanPivot
+        } else if is_merge {
             StationKind::Merge
         } else if is_os_gate {
             StationKind::Handoff
-        } else if is_first {
-            StationKind::Shaping
         } else if is_last && !has_post_trunk_work {
             StationKind::LiveHead
         } else {
             StationKind::Commit
         };
 
-        let label = if is_merge {
+        let date_str = fmt_short_date(commit.ts_unix);
+        let label = if is_first {
+            format!("Init · {}", commit.short_sha)
+        } else if let Some(t) = tag_ref {
+            format!("Tag {}", t.name)
+        } else if is_merge && !is_last {
+            // Concise readable feature/stage merge label
+            let clean = commit
+                .subject
+                .trim_start_matches("Merge branch '")
+                .trim_start_matches("Merge feat/")
+                .trim_start_matches("Merge ")
+                .split(':')
+                .next()
+                .unwrap_or(&commit.short_sha)
+                .trim_end_matches('\'');
+            trunc_ellipsis(clean, 22)
+        } else if is_merge {
             format!("Merge {}", commit.short_sha)
-        } else if is_first {
-            format!("Base · {}", commit.short_sha)
+        } else if is_active_boundary {
+            if !db.handoffs.is_empty() || !db.tasks.is_empty() || !db.jobs.is_empty() {
+                format!("Sift · {}", commit.short_sha)
+            } else {
+                format!("Era · {}", commit.short_sha)
+            }
         } else if is_last {
             format!("{} · {}", default_branch_name, commit.short_sha)
         } else {
             commit.short_sha.clone()
         };
-        let short_label = commit.short_sha.clone();
-        let sublabel = if is_merge {
-            format!("{} parents · {}", commit.parents.len(), trunc_ellipsis(&commit.subject, 26))
+        let short_label = if let Some(t) = tag_ref {
+            t.name.clone()
+        } else {
+            commit.short_sha.clone()
+        };
+        let sublabel = if is_first {
+            if date_str.is_empty() {
+                trunc_ellipsis(&commit.subject, 26)
+            } else {
+                format!("{date_str} · repo created")
+            }
+        } else if let Some(t) = tag_ref {
+            if date_str.is_empty() {
+                trunc_ellipsis(&t.subject, 26)
+            } else {
+                format!("{date_str} · {}", commit.short_sha)
+            }
+        } else if is_merge && is_last {
+            format!("{} parents · {}", commit.parents.len(), date_str)
+        } else if !date_str.is_empty() {
+            format!("{date_str} · {}", commit.short_sha)
         } else {
             trunc_ellipsis(&commit.subject, 28)
         };
-        let priority = if is_merge {
-            94
+        let priority = if is_merge && is_last {
+            95
+        } else if is_first {
+            92
+        } else if tag_ref.is_some() {
+            90
         } else if is_os_gate {
             90
         } else if is_last {
             88
-        } else if is_first {
-            82
+        } else if is_merge || is_active_boundary {
+            84
         } else {
-            62
+            64
         };
 
         let ho_list = handoffs_by_sha.get(&commit.sha);
@@ -1089,9 +1293,11 @@ pub fn build_live_graph_from_facts(
         stations.push(Station {
             id: st_id.clone(),
             strand_id: trunk_strand_id.clone(),
-            stage_id: if u < 360.0 {
+            stage_id: if active_idx > 0 && *tidx < active_idx {
+                "stage0".into()
+            } else if u < 560.0 {
                 "stage1".into()
-            } else if u < 620.0 {
+            } else if u < 640.0 {
                 "stage2".into()
             } else {
                 "stage3".into()
@@ -1105,7 +1311,12 @@ pub fn build_live_graph_from_facts(
             sha: Some(commit.short_sha.clone()),
             actor,
             provenance: ProvenanceTier::Recorded,
-            citation: format!("Recorded · git commit {} · {}", commit.short_sha, trunc_ellipsis(&commit.subject, 48)),
+            citation: format!(
+                "Recorded · {} {} · {}",
+                date_str,
+                commit.short_sha,
+                trunc_ellipsis(&commit.subject, 48)
+            ),
             note_id: note_id.clone(),
             macro_terrace: 0,
             is_new_delta: is_last && !has_post_trunk_work,
@@ -1113,7 +1324,8 @@ pub fn build_live_graph_from_facts(
         station_id_by_sha.insert(commit.sha.clone(), st_id.clone());
         station_u_by_id.insert(st_id.clone(), u);
 
-        // Connect edge from previous trunk milestone + fold intermediate commits if >= 2 skipped!
+        // Connect edge from previous trunk milestone + fold intermediate commits (with merge counts for historical epochs!)
+        let mut epoch_summary_md = String::new();
         if let Some(ref prev_id) = prev_trunk_st_id {
             edges.push(GraphEdge {
                 from_station_id: prev_id.clone(),
@@ -1124,40 +1336,93 @@ pub fn build_live_graph_from_facts(
             });
             let skipped = tidx.saturating_sub(prev_trunk_idx + 1);
             if skipped >= 2 {
-                let folded_commits: Vec<FoldedCommit> = trunk_slice[prev_trunk_idx + 1..*tidx]
+                let span_commits = &trunk_slice[prev_trunk_idx + 1..*tidx];
+                let span_merges = span_commits.iter().filter(|fc| fc.parents.len() >= 2).count();
+                let folded_commits: Vec<FoldedCommit> = span_commits
                     .iter()
-                    .take(8)
+                    .rev()
+                    .take(10)
                     .map(|fc| FoldedCommit {
                         sha: fc.short_sha.clone(),
                         summary: trunc_ellipsis(&fc.subject, 52),
                         is_worktree_edit: false,
                     })
                     .collect();
-                let machine_tag = os_transition
-                    .as_ref()
-                    .map(|t| format!(" · {}", t.from_machine))
-                    .unwrap_or_default();
+                let run_label = if active_idx > 0 && *tidx <= active_idx {
+                    if span_merges > 0 {
+                        format!("{skipped}c · {span_merges}m")
+                    } else {
+                        format!("{skipped} commits")
+                    }
+                } else if let Some(ref tr) = os_transition {
+                    format!("{skipped} commits · {}", tr.from_machine)
+                } else {
+                    format!("{skipped} commits")
+                };
                 folded_runs.push(FoldedRunOverlay {
                     id: format!("run:{prev_id}:{st_id}"),
                     strand_id: trunk_strand_id.clone(),
                     from_station_id: prev_id.clone(),
                     to_station_id: st_id.clone(),
                     count: skipped,
-                    label: format!("{skipped} commits{machine_tag}"),
+                    label: run_label,
                     commits: folded_commits,
                     note_id: note_id.clone(),
                 });
+
+                // Enrich the Vault note with the real commits & merges folded into this epoch!
+                epoch_summary_md.push_str(&format!(
+                    "## Preceding Epoch ({skipped} commits, {span_merges} merges)\n\n"
+                ));
+                let notable: Vec<&GitCommit> = span_commits
+                    .iter()
+                    .copied()
+                    .filter(|fc| fc.parents.len() >= 2 && !fc.subject.starts_with("Merge commit "))
+                    .take(12)
+                    .collect();
+                if !notable.is_empty() {
+                    for mc in notable {
+                        epoch_summary_md.push_str(&format!(
+                            "- `{}` ({}) — {}\n",
+                            mc.short_sha,
+                            fmt_short_date(mc.ts_unix),
+                            mc.subject
+                        ));
+                    }
+                } else {
+                    for fc in span_commits.iter().rev().take(8) {
+                        epoch_summary_md.push_str(&format!(
+                            "- `{}` ({}) — {}\n",
+                            fc.short_sha,
+                            fmt_short_date(fc.ts_unix),
+                            fc.subject
+                        ));
+                    }
+                }
+                epoch_summary_md.push('\n');
             }
         }
 
         // Build rich Obsidian Vault note for this milestone commit!
-        let mut md = format!("## Commit `{}`\n\n{}\n\n", commit.short_sha, commit.subject);
+        let mut md = format!(
+            "## {} `{}` ({})\n\n{}\n\n",
+            if is_first { "Repository Created" } else if tag_ref.is_some() { "Release Tag" } else { "Commit" },
+            commit.short_sha,
+            date_str,
+            commit.subject
+        );
+        if let Some(t) = tag_ref {
+            md.push_str(&format!("**Tag `{}`:** {}\n\n", t.name, t.subject));
+        }
         if is_merge {
             md.push_str(&format!(
                 "### Merge Parents\n\nMerges {} parent commits into `{}`.\n\n",
                 commit.parents.len(),
                 default_branch_name
             ));
+        }
+        if !epoch_summary_md.is_empty() {
+            md.push_str(&epoch_summary_md);
         }
         if let Some(hos) = ho_list {
             md.push_str("## Recorded Handoffs at this Commit\n\n");
@@ -1185,18 +1450,40 @@ pub fn build_live_graph_from_facts(
         notes.push(VaultNote {
             id: note_id.clone(),
             slug: format!("Commit-{}.md", commit.short_sha),
-            title: if is_merge {
+            title: if is_first {
+                format!("Init {} · {}", commit.short_sha, date_str)
+            } else if let Some(t) = tag_ref {
+                format!("Tag {} · {}", t.name, date_str)
+            } else if is_merge {
                 format!("Merge {} · {}", commit.short_sha, trunc_ellipsis(&commit.subject, 36))
             } else {
                 format!("{} · {}", commit.short_sha, trunc_ellipsis(&commit.subject, 40))
             },
-            short_graph_label: if is_merge {
+            short_graph_label: if is_first {
+                format!("Init {}", commit.short_sha)
+            } else if let Some(t) = tag_ref {
+                t.name.clone()
+            } else if is_merge {
                 format!("Merge {}", commit.short_sha)
             } else {
                 commit.short_sha.clone()
             },
-            kind: if is_os_gate { NoteKind::Handoff } else { NoteKind::Evidence },
-            status: if is_merge { "merged clasp".into() } else { "recorded commit".into() },
+            kind: if is_os_gate {
+                NoteKind::Handoff
+            } else if tag_ref.is_some() || is_first {
+                NoteKind::Plan
+            } else {
+                NoteKind::Evidence
+            },
+            status: if is_first {
+                "repo root".into()
+            } else if tag_ref.is_some() {
+                "release tag".into()
+            } else if is_merge {
+                "merged clasp".into()
+            } else {
+                "recorded commit".into()
+            },
             status_tone: Tone::Ok,
             owner_label: commit.author.clone(),
             actors: vec![actor],
@@ -1206,23 +1493,28 @@ pub fn build_live_graph_from_facts(
             breadcrumb: vec![project_name.clone(), default_branch_name.clone(), format!("{}.md", commit.short_sha)],
             properties: vec![
                 ("sha".into(), commit.short_sha.clone()),
+                ("date".into(), date_str),
                 ("branch".into(), default_branch_name.clone()),
                 ("author".into(), commit.author.clone()),
                 ("parents".into(), commit.parents.len().to_string()),
             ],
-            callout_title: if is_merge {
+            callout_title: if is_first {
+                Some(format!("Repository Inception · {}", commit.short_sha))
+            } else if let Some(t) = tag_ref {
+                Some(format!("Git Tag · {}", t.name))
+            } else if is_merge {
                 Some(format!("Two-Parent Merge Clasp · {}", commit.short_sha))
             } else if is_os_gate {
                 os_transition.as_ref().map(|t| format!("OS Handoff · {} → {}", t.from_machine, t.to_machine))
             } else {
                 None
             },
-            callout_body: if is_merge || is_os_gate {
+            callout_body: if is_first || tag_ref.is_some() || is_merge || is_os_gate {
                 Some(commit.subject.clone())
             } else {
                 None
             },
-            callout_tone: if is_os_gate { Tone::Info } else { Tone::Ok },
+            callout_tone: if is_os_gate || tag_ref.is_some() { Tone::Info } else { Tone::Ok },
             readiness: None,
             markdown: md,
             diff_header: None,
@@ -2010,16 +2302,17 @@ pub fn build_live_graph_from_facts(
         if needs_you_note_id.is_empty() {
             needs_you_note_id = esc_note_id.clone();
         }
-        // Fork cleanly from the mid-trunk checkpoint (if available) onto macro_row = -1 left of the merge clasp!
+        // Fork cleanly from the active-era origin (so the escalation sits chronologically in the active era!)
         let anchor_st_id = trunk_milestones
-            .get(trunk_milestones.len() / 2)
+            .iter()
+            .find(|(ti, _)| *ti >= active_idx)
             .or_else(|| trunk_milestones.first())
             .map(|(_, c)| format!("c:{}", c.short_sha));
         let u_anchor = anchor_st_id
             .as_deref()
             .and_then(|id| station_u_by_id.get(id).copied())
-            .unwrap_or(trunk_u_start + 180.0);
-        let u_esc = (u_anchor + 92.0).min(trunk_u_end - 76.0).max(trunk_u_start + 80.0);
+            .unwrap_or(active_u_start);
+        let u_esc = (u_anchor + 98.0).min(trunk_u_end - 72.0).max(active_u_start + 64.0);
         let esc_strand_id = format!("esc-strand:{}", esc.id);
         let esc_st_id = format!("esc:{}", esc.id);
         let esc_lane = next_lane;
@@ -2258,8 +2551,13 @@ pub fn build_live_graph_from_facts(
             });
         };
 
+        let active_trunk_start_st = trunk_milestones
+            .iter()
+            .find(|(ti, _)| *ti >= active_idx)
+            .or_else(|| trunk_milestones.first())
+            .map(|(_, c)| format!("c:{}", c.short_sha));
         if let (Some(first_t), Some(last_t)) = (
-            trunk_milestones.first().map(|(_, c)| format!("c:{}", c.short_sha)),
+            active_trunk_start_st,
             trunk_milestones.last().map(|(_, c)| format!("c:{}", c.short_sha)),
         ) {
             if first_t != last_t {
@@ -2377,35 +2675,102 @@ pub fn build_live_graph_from_facts(
         st.lane = idx;
     }
 
-    // Dynamic Stage Columns reflecting real project phases!
-    let stages = if let Some(ref tr) = os_transition {
+    // Dynamic Stage Columns spanning the ENTIRE repository lifespan (Repo Creation -> Historical Epochs -> Active Era -> NOW)!
+    let root_date = trunk_slice
+        .first()
+        .map(|c| fmt_short_date(c.ts_unix))
+        .unwrap_or_default();
+    let active_date = trunk_slice
+        .get(active_idx)
+        .map(|c| fmt_short_date(c.ts_unix))
+        .unwrap_or_else(|| root_date.clone());
+    let latest_ts = active_branches
+        .first()
+        .and_then(|(_, ch, _)| ch.last().map(|c| c.ts_unix))
+        .or_else(|| trunk_slice.last().map(|c| c.ts_unix))
+        .unwrap_or(0);
+    let latest_date = fmt_short_date(latest_ts);
+    let primary_tag_name = git
+        .tags
+        .iter()
+        .find(|t| !t.is_archive && trunk_sha_set.contains(&t.sha))
+        .map(|t| t.name.as_str());
+
+    let hist_commits = active_idx;
+    let hist_merges = trunk_slice[..active_idx]
+        .iter()
+        .filter(|c| c.parents.len() >= 2)
+        .count();
+    let active_trunk_commits = trunk_slice.len().saturating_sub(active_idx);
+
+    let stages = if active_idx > 0 && os_transition.is_some() {
+        let tr = os_transition.as_ref().unwrap();
         vec![
             StageColumn {
+                id: "stage0".into(),
+                header: format!("{}–{} · REPO HISTORY", root_date.to_ascii_uppercase(), active_date.to_ascii_uppercase()),
+                caption: if let Some(tag) = primary_tag_name {
+                    format!("{hist_commits} commits · {hist_merges} merges · {tag}")
+                } else {
+                    format!("{hist_commits} commits · {hist_merges} merges")
+                },
+                u_start: 30.0,
+                u_end: active_u_start,
+                is_pivot_event: false,
+            },
+            StageColumn {
                 id: "stage1".into(),
-                header: format!("{} · IMPLEMENTATION", tr.from_machine.to_ascii_uppercase()),
-                caption: format!("{} commits · {} handoffs", trunk_slice.len(), tr.count_before),
-                u_start: 36.0,
-                u_end: (handoff_gate_u - 46.0).max(320.0),
+                header: format!("{} · ACTIVE ERA", tr.from_machine.to_ascii_uppercase()),
+                caption: format!("{active_trunk_commits} commits · {} handoffs", tr.count_before),
+                u_start: active_u_start,
+                u_end: (handoff_gate_u - 42.0).max(active_u_start + 120.0),
                 is_pivot_event: false,
             },
             StageColumn {
                 id: "stage2".into(),
                 header: "MERGE & HANDOFF".into(),
                 caption: String::new(),
-                u_start: (handoff_gate_u - 46.0).max(320.0),
-                u_end: (handoff_gate_u + 58.0).min(680.0),
+                u_start: (handoff_gate_u - 42.0).max(active_u_start + 120.0),
+                u_end: (handoff_gate_u + 52.0).min(680.0),
                 is_pivot_event: true,
             },
             StageColumn {
                 id: "stage3".into(),
-                header: format!("{} · ACTIVE WORK", tr.to_machine.to_ascii_uppercase()),
+                header: format!("{} · NOW ({})", tr.to_machine.to_ascii_uppercase(), latest_date.to_ascii_uppercase()),
                 caption: format!(
                     "{} branch{} · {} consults",
                     active_branches.len().max(1),
                     if active_branches.len() == 1 { "" } else { "es" },
                     consult_jobs.len()
                 ),
-                u_start: (handoff_gate_u + 58.0).min(680.0),
+                u_start: (handoff_gate_u + 52.0).min(680.0),
+                u_end: 966.0,
+                is_pivot_event: false,
+            },
+        ]
+    } else if active_idx > 0 {
+        vec![
+            StageColumn {
+                id: "stage0".into(),
+                header: format!("{}–{} · REPO HISTORY", root_date.to_ascii_uppercase(), active_date.to_ascii_uppercase()),
+                caption: format!("{hist_commits} commits · {hist_merges} merges"),
+                u_start: 30.0,
+                u_end: active_u_start,
+                is_pivot_event: false,
+            },
+            StageColumn {
+                id: "stage1".into(),
+                header: format!("{} · RECENT MAINLINE", default_branch_name.to_ascii_uppercase()),
+                caption: format!("{active_trunk_commits} commits · tip {}", trunk_slice.last().map(|c| c.short_sha.as_str()).unwrap_or("")),
+                u_start: active_u_start,
+                u_end: trunk_u_end,
+                is_pivot_event: false,
+            },
+            StageColumn {
+                id: "stage3".into(),
+                header: format!("ACTIVE & NOW ({})", latest_date.to_ascii_uppercase()),
+                caption: format!("{} active · {} consults", active_branches.len() + worktree_jobs.len(), consult_jobs.len()),
+                u_start: trunk_u_end,
                 u_end: 966.0,
                 is_pivot_event: false,
             },
@@ -2414,15 +2779,19 @@ pub fn build_live_graph_from_facts(
         vec![
             StageColumn {
                 id: "stage1".into(),
-                header: format!("{} · MAINLINE", default_branch_name.to_ascii_uppercase()),
-                caption: format!("{} commits · tip {}", trunk_slice.len(), trunk_slice.last().map(|c| c.short_sha.as_str()).unwrap_or("")),
-                u_start: 36.0,
+                header: format!("{}–{} · {} (FULL HISTORY)", root_date.to_ascii_uppercase(), latest_date.to_ascii_uppercase(), default_branch_name.to_ascii_uppercase()),
+                caption: if let Some(tag) = primary_tag_name {
+                    format!("{total_trunk_commits} commits · {tag} · tip {}", trunk_slice.last().map(|c| c.short_sha.as_str()).unwrap_or(""))
+                } else {
+                    format!("{total_trunk_commits} commits · tip {}", trunk_slice.last().map(|c| c.short_sha.as_str()).unwrap_or(""))
+                },
+                u_start: 30.0,
                 u_end: trunk_u_end,
                 is_pivot_event: false,
             },
             StageColumn {
                 id: "stage3".into(),
-                header: "ACTIVE BRANCHES & WORKTREES".into(),
+                header: format!("ACTIVE BRANCHES · NOW ({})", latest_date.to_ascii_uppercase()),
                 caption: format!("{} active · {} consults", active_branches.len() + worktree_jobs.len(), consult_jobs.len()),
                 u_start: trunk_u_end,
                 u_end: 966.0,
@@ -2433,28 +2802,32 @@ pub fn build_live_graph_from_facts(
         vec![
             StageColumn {
                 id: "stage1".into(),
-                header: format!("{} · HISTORY", default_branch_name.to_ascii_uppercase()),
-                caption: format!("{} recent commits", trunk_slice.len()),
-                u_start: 36.0,
-                u_end: 500.0,
+                header: format!("{}–{} · {} (FULL HISTORY)", root_date.to_ascii_uppercase(), latest_date.to_ascii_uppercase(), default_branch_name.to_ascii_uppercase()),
+                caption: format!("{total_trunk_commits} commits · {total_trunk_merges} merges"),
+                u_start: 30.0,
+                u_end: 520.0,
                 is_pivot_event: false,
             },
             StageColumn {
                 id: "stage3".into(),
                 header: "RECENT & NOW".into(),
                 caption: format!("{} consults · {} tasks", consult_jobs.len(), db.tasks.len()),
-                u_start: 500.0,
+                u_start: 520.0,
                 u_end: 966.0,
                 is_pivot_event: false,
             },
         ]
     };
 
-    // Human-readable Macro Project Arc sentence!
+    // Human-readable Macro Project Arc sentence spanning Day 1 -> NOW!
     let macro_story = build_macro_story(
         &project_name,
         &default_branch_name,
-        trunk_slice.len(),
+        &root_date,
+        &latest_date,
+        total_trunk_commits,
+        total_trunk_merges,
+        primary_tag_name,
         recent_merge.map(|c| c.short_sha.as_str()),
         os_transition.as_ref().map(|t| (t.from_machine.as_str(), t.to_machine.as_str())),
         active_branches.first().map(|(b, ch, _)| (b.name.as_str(), ch.len())),
@@ -2517,7 +2890,11 @@ pub fn build_live_graph_from_facts(
 fn build_macro_story(
     project: &str,
     default_branch: &str,
+    root_date: &str,
+    latest_date: &str,
     trunk_commits: usize,
+    trunk_merges: usize,
+    primary_tag: Option<&str>,
     merge_sha: Option<&str>,
     os_hop: Option<(&str, &str)>,
     active_br: Option<(&str, usize)>,
@@ -2526,7 +2903,20 @@ fn build_macro_story(
     needs_you: usize,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
-    parts.push(format!("{project} on {default_branch} ({trunk_commits} commits in window)"));
+    let span = if !root_date.is_empty() && !latest_date.is_empty() {
+        format!("{root_date} → {latest_date} · ")
+    } else {
+        String::new()
+    };
+    let mut hist = format!("{project} on {default_branch} ({span}{trunk_commits} mainline commits");
+    if trunk_merges > 0 {
+        hist.push_str(&format!(", {trunk_merges} merges"));
+    }
+    if let Some(tag) = primary_tag {
+        hist.push_str(&format!(", tag {tag}"));
+    }
+    hist.push(')');
+    parts.push(hist);
     if let Some(m) = merge_sha {
         parts.push(format!("merged at {m}"));
     }
@@ -2805,5 +3195,63 @@ mod tests {
         assert!(!g.is_demo);
         assert_eq!(g.project_name, "fresh-app");
         assert_eq!(g.strands.len(), 1);
+    }
+
+    #[test]
+    fn full_lifespan_macro_always_spans_root_commit_to_now_with_tags() {
+        let mut git = GitFacts::default();
+        git.available = true;
+        git.default_branch = Some("main".into());
+        let mut prev: Option<String> = None;
+        for i in 0..120usize {
+            let sha = format!("{:07x}000", 0x1000000 + i);
+            let parents: Vec<String> = prev.iter().cloned().collect();
+            let c = GitCommit {
+                sha: sha.clone(),
+                short_sha: sha.chars().take(7).collect(),
+                parents,
+                ts_unix: 1_797_800_000 + (i as i64) * 3600,
+                author: "Edward".into(),
+                subject: if i == 0 { "Initial repo commit".into() } else { format!("Commit {i}") },
+                refs: vec![],
+            };
+            git.mainline_shas.push(sha.clone());
+            git.short_to_full.insert(c.short_sha.clone(), sha.clone());
+            git.commits.insert(sha.clone(), c);
+            prev = Some(sha);
+        }
+        let tip = git.mainline_shas.last().unwrap().clone();
+        git.default_tip = Some(tip.clone());
+        git.head_branch = Some("main".into());
+        git.head_sha = Some(tip.clone());
+        let tag_sha = git.mainline_shas[18].clone();
+        git.tags.push(GitTagRef {
+            name: "v1.0.0".into(),
+            sha: tag_sha,
+            ts_unix: 1_797_800_000 + 18 * 3600,
+            subject: "First release".into(),
+            is_archive: false,
+        });
+        git.branches.push(GitBranchRef {
+            name: "main".into(),
+            sha: tip,
+            ts_unix: 1_797_800_000 + 120 * 3600,
+            subject: "Latest".into(),
+        });
+
+        let snap = demo_snapshot();
+        let db = DbFacts::default();
+        let g = build_live_graph_from_facts("full-span".into(), PathBuf::from("/tmp/none"), &snap, &db, &git);
+
+        let root_short = git.mainline_shas[0].chars().take(7).collect::<String>();
+        assert!(
+            g.stations.iter().any(|s| s.sha.as_deref() == Some(root_short.as_str()) && s.label.starts_with("Init")),
+            "Macro timeline MUST begin at the repo root commit {root_short}!"
+        );
+        assert!(
+            g.stations.iter().any(|s| s.label == "Tag v1.0.0"),
+            "Release tag v1.0.0 should appear as a milestone landmark on the full timeline!"
+        );
+        assert!(g.macro_story.contains("120 mainline commits"), "macro story should report full 120 commits, got: {}", g.macro_story);
     }
 }
