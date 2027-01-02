@@ -22,9 +22,9 @@
 - **Proof:** Committed and pushed on `feat/coop-anti-debris` (`35d7ed2`); Linux Python tests passed (62 passed, 3 live smoke skipped), `coop check --full` passed (0 errors, 0 warnings, `strict_layout = true`), and read-only `--triage` verified on TECTON-07 (caught 3 competing plans, 9 `E01..E09`/`E1..E9` collisions, 21 decision refs, 4 `AGENTS.md` traps, 80 sections, 85 commits). Not checked yet: Windows `install.ps1` / `coop` upgrade.
 
 ### 4. Safe mechanical rename, `canonical_docs` & OpenCode V2 plugin (Batch 2)
-- **What gets better:** Adds `coop migrate-layout` (reconcile/archive first, rename folders and strip `ADR-NNN-` second), returns `canonical_docs` in `get_briefing`, and adds a read-only OpenCode Desktop side panel + cache-friendly auto-brief hook in `opencode-plugin/`.
+- **What gets better:** Adds `coop migrate-layout` (reconcile/archive first, rename folders and strip `ADR-NNN-` second), returns `canonical_docs` in `get_briefing`, and adds a read-only OpenCode Desktop side panel (active locks, worker status, diagnostics, clickable wikilinks) + cache-friendly auto-brief hook in `opencode-plugin/`.
 - **Progress:** Built
-- **Proof:** Verified on Linux via `pytest` (including dirty-tree/collision guards, `git mv` link rewrites, YAML aliases, verbatim archive preservation, and `canonical_docs`). Not checked yet: live OpenCode Desktop load of the experimental `1.22` GUI panel and Windows run.
+- **Proof:** Verified on Linux via `pytest` (63 passed, 3 live smoke skipped), live render inside OpenCode Desktop on Fedora (`Vault health: PASS`, canonical doc buttons, native `ui.markdown`), and wired into `scripts/install.sh` / `scripts/install.ps1`. Not checked yet: Windows run of `install.ps1` / `coop` and live OpenCode Desktop test of the new diagnostics/locks section after reload.
 
 ### 5. Align TECTON-07 planning vault (Batch 3)
 - **What gets better:** Replaces TECTON-07's 237 KB of overlapping `02-Roadmap/` docs with one plain-English `Roadmap.md` while archiving every original byte-for-byte with a full coverage ledger.

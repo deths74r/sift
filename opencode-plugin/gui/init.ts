@@ -3,7 +3,17 @@ import ui from "@opencode/ui"
 
 type JsonRecord = Record<string, unknown>
 
+interface ProcessOutput {
+  ok: boolean
+  code?: number
+  stdout: string
+  stderr: string
+  error?: string
+  timedOut: boolean
+}
+
 const WIKILINK_RE = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g
+const VAULT_SUBDIRS = ["", "decisions/", "specs/", "research/", "architecture/", "handoffs/", "archive/"]
 
 /** Convert Obsidian `[[target|Label]]` wikilinks into normal links handled by `ui.markdown`'s `onLink`. */
 export function preprocessWikilinks(markdown: string): string {
@@ -15,18 +25,21 @@ export function preprocessWikilinks(markdown: string): string {
 }
 
 async function runReadOnlyJson(
-  Process: { Run?: (cmd: string, args: string[], opts?: JsonRecord) => Promise<{ stdout?: string }> },
-  cmd: string,
+  Process: { RunAsync: (spec: JsonRecord) => Promise<ProcessOutput> },
+  program: string,
   args: string[],
   cwd: string,
-): Promise<JsonRecord | null> {
-  if (!Process?.Run) return null
+): Promise<{ data: JsonRecord | null; err: string | null }> {
   try {
-    const res = await Process.Run(cmd, args, { cwd })
-    if (!res?.stdout) return null
-    return JSON.parse(res.stdout) as JsonRecord
-  } catch {
-    return null
+    const res = await Process.RunAsync({ program, args, cwd, timeout: 6 })
+    if (res.timedOut) return { data: null, err: `${program} timed out` }
+    if (!res.ok) {
+      return { data: null, err: `${program}: ${res.error ?? (res.stderr.trim() || `exit ${res.code}`)}` }
+    }
+    if (!res.stdout.trim()) return { data: null, err: `${program} returned empty output` }
+    return { data: JSON.parse(res.stdout) as JsonRecord, err: null }
+  } catch (e) {
+    return { data: null, err: `${program}: ${String(e)}` }
   }
 }
 
@@ -34,41 +47,86 @@ export default plugin.defineWindow((ctx) => {
   const Layout = ctx.GetService("Layout")
   const Process = ctx.GetService("Process")
   const Workspace = ctx.GetService("Workspace")
-  const Toast = ctx.GetService("Toast")
+  const changed = ctx.CreateSignal()
 
+  let lastCwd = ""
   let activeNotePath: string | null = null
-  let activeNoteTitle = "Home"
+  let activeNoteTitle = ""
   let activeNoteMarkdown = ""
   let lastBrief: JsonRecord | null = null
   let lastCheck: JsonRecord | null = null
+  let statusLine = "Click Refresh to load live Sift status and vault health."
+  let loading = false
 
   async function refresh(cwd: string): Promise<void> {
-    const [brief, check] = await Promise.all([
-      runReadOnlyJson(Process, "sift", ["--workspace", cwd, "--json", "briefing", "--agent", "opencode"], cwd),
-      runReadOnlyJson(Process, "coop", ["check", "--repo", cwd, "--json"], cwd),
-    ])
-    lastBrief = brief?.ok === true ? (brief.data as JsonRecord) : null
-    lastCheck = check
+    if (!cwd || loading) return
+    lastCwd = cwd
+    loading = true
+    statusLine = "Refreshing…"
+    changed.Fire()
+    try {
+      const [briefRes, checkRes] = await Promise.all([
+        runReadOnlyJson(Process, "sift", ["--workspace", cwd, "--json", "briefing", "--agent", "opencode"], cwd),
+        runReadOnlyJson(Process, "coop", ["check", "--repo", cwd, "--json"], cwd),
+      ])
+      lastBrief = briefRes.data?.ok === true ? (briefRes.data.data as JsonRecord) : null
+      lastCheck = checkRes.data
+      const errs = [briefRes.err, checkRes.err].filter(Boolean)
+      statusLine = errs.length > 0 ? errs.join(" · ") : `Updated ${new Date().toLocaleTimeString()}`
+    } finally {
+      loading = false
+      changed.Fire()
+    }
   }
 
-  async function openNote(cwd: string, relPath: string): Promise<void> {
-    const fullPath = relPath.startsWith("/") ? relPath : `${cwd}/${relPath}`
-    try {
-      const content = await Workspace.ReadFile?.(fullPath)
-      if (typeof content === "string") {
-        activeNotePath = fullPath
-        activeNoteTitle = relPath.split("/").pop() ?? relPath
-        activeNoteMarkdown = content
-        return
+  async function readFirstMatch(cwd: string, candidates: string[]): Promise<{ path: string; text: string } | null> {
+    for (const rel of candidates) {
+      const fullPath = rel.startsWith("/") ? rel : `${cwd}/${rel}`
+      try {
+        const res = await Workspace.ReadFileAsync(fullPath)
+        if (typeof res?.text === "string") {
+          return { path: fullPath, text: res.text }
+        }
+      } catch {
+        // Try next candidate
       }
-    } catch {
-      // Fall through to native OpenDocument
     }
-    try {
-      await Workspace.OpenDocument?.(fullPath)
-    } catch {
-      Toast?.Show?.({ message: `Could not open ${relPath}`, variant: "error" })
+    return null
+  }
+
+  async function openNote(cwd: string, sessionId: string, relOrStem: string, isWiki = false): Promise<void> {
+    const canonical = (lastBrief?.canonical_docs as JsonRecord | undefined) ?? {}
+    const vault = String(canonical.vault ?? "planning")
+    const candidates: string[] = []
+    if (isWiki && !relOrStem.includes("/")) {
+      const file = relOrStem.endsWith(".md") ? relOrStem : `${relOrStem}.md`
+      for (const sub of VAULT_SUBDIRS) {
+        candidates.push(`${vault}/${sub}${file}`)
+      }
+    } else {
+      candidates.push(relOrStem)
     }
+
+    const found = await readFirstMatch(cwd, candidates)
+    if (found) {
+      activeNotePath = found.path
+      activeNoteTitle = found.path.split("/").pop() ?? found.path
+      activeNoteMarkdown = found.text
+      changed.Fire()
+      return
+    }
+
+    const fallback = candidates[0] ?? relOrStem
+    statusLine = `Could not read ${fallback}`
+    if (sessionId && typeof Workspace.OpenFile === "function") {
+      try {
+        const abs = fallback.startsWith("/") ? fallback : `${cwd}/${fallback}`
+        Workspace.OpenFile(sessionId, abs)
+      } catch {
+        // Leave statusLine message visible
+      }
+    }
+    changed.Fire()
   }
 
   ctx.AddCommand({
@@ -97,81 +155,161 @@ export default plugin.defineWindow((ctx) => {
   ctx.AddPanel({
     id: "main",
     title: "Sift & Vault",
-    render: (_view, props) => {
-      const cwd = (props as JsonRecord & { directory?: string }).directory ?? ""
-      const canonical = (lastBrief?.canonical_docs as JsonRecord | undefined) ?? {}
-      const latestHo = lastBrief?.latest_handoff as JsonRecord | null | undefined
-      const errCount = Number(lastCheck?.error_count ?? 0)
-      const warnCount = Number(lastCheck?.warning_count ?? 0)
-      const children: unknown[] = []
-
-      children.push(
-        ui.button({
-          label: "Refresh (read-only)",
-          onClick: () => {
-            if (cwd) void refresh(cwd)
-          },
-        }),
-      )
-
-      if (latestHo) {
-        children.push(
-          ui.text(`Handoff: ${String(latestHo.title ?? "")}`, { weight: "semibold" }),
-          ui.text(String(latestHo.summary ?? ""), { color: "text-weak" }),
-        )
-        if (latestHo.needs_human) {
-          children.push(ui.text(`Needs from you: ${String(latestHo.needs_human)}`, { color: "status-warning" }))
-        }
-      } else {
-        children.push(ui.text("No open handoff.", { color: "text-weak" }))
+    render: (view, props) => {
+      const sessionId = String((props as JsonRecord)?.sessionId ?? "")
+      const cwd = String((props as JsonRecord)?.directory ?? "")
+      if (cwd && cwd !== lastCwd && !loading) {
+        void refresh(cwd)
       }
+      const key = `${sessionId}:${cwd}:${changed.Version()}`
 
-      if (lastCheck) {
+      return view.Memo("sift-vault-panel", key, () => {
+        const canonical = (lastBrief?.canonical_docs as JsonRecord | undefined) ?? {}
+        const latestHo = lastBrief?.latest_handoff as JsonRecord | null | undefined
+        const leases = Array.isArray(lastBrief?.active_file_leases)
+          ? (lastBrief.active_file_leases as JsonRecord[])
+          : []
+        const worker = (lastBrief?.worker as JsonRecord | undefined) ?? {}
+        const diags = Array.isArray(lastCheck?.diagnostics)
+          ? (lastCheck.diagnostics as JsonRecord[])
+          : []
+        const errCount = Number(lastCheck?.error_count ?? 0)
+        const warnCount = Number(lastCheck?.warning_count ?? 0)
+        const children: unknown[] = []
+
         children.push(
-          ui.text(`Vault health: ${String(lastCheck.status ?? "?")} (${errCount} err, ${warnCount} warn)`, {
-            color: errCount > 0 ? "status-danger" : warnCount > 0 ? "status-warning" : "status-success",
-          }),
-        )
-      }
-
-      for (const slot of ["home", "roadmap", "decisions_index", "open_questions"]) {
-        const entry = canonical[slot] as { path?: string; exists?: boolean } | undefined
-        if (entry?.path && entry.exists) {
-          const p = entry.path
-          children.push(
+          ui.row({ w: "full", gap: 8 }, [
             ui.button({
-              label: `Open ${p}`,
-              onClick: () => {
-                if (cwd) void openNote(cwd, p)
-              },
+              text: loading ? "Refreshing…" : "Refresh (read-only)",
+              size: "small",
+              disabled: loading || !cwd,
+              onPress: view.Handler(() => {
+                if (cwd) void refresh(cwd)
+              }),
+            }),
+            ui.text(statusLine, { size: 12, color: "text-weak" }),
+          ]),
+        )
+
+        if (latestHo) {
+          const hoChildren: unknown[] = [
+            ui.text(`Handoff: ${String(latestHo.title ?? "")}`, { weight: "semibold" }),
+            ui.text(String(latestHo.summary ?? ""), { size: 12, color: "text-weak" }),
+          ]
+          if (latestHo.needs_human) {
+            hoChildren.push(
+              ui.text(`Needs from you: ${String(latestHo.needs_human)}`, {
+                size: 12,
+                color: "status-warning",
+              }),
+            )
+          }
+          children.push(
+            ui.frame(
+              { direction: "col", w: "full", px: 10, py: 8, fill: "surface-1", border: "border-weak", borderWidth: 1 },
+              hoChildren,
+            ),
+          )
+        } else {
+          children.push(ui.text("No open handoff.", { size: 12, color: "text-weak" }))
+        }
+
+        // Active locks & worker status
+        const workerLabel = worker.running ? `worker running` : worker.enabled ? `worker stopped` : `worker off`
+        const activeLines: unknown[] = [
+          ui.text(`Active locks: ${leases.length} · ${workerLabel}`, { size: 12, color: "text-weak" }),
+        ]
+        for (const le of leases.slice(0, 6)) {
+          activeLines.push(
+            ui.text(`• ${String(le.owner ?? "?")} — ${String(le.file_path ?? "")}`, {
+              size: 12,
+              color: "text-weak",
             }),
           )
         }
-      }
+        if (leases.length > 6) {
+          activeLines.push(ui.text(`  +${leases.length - 6} more`, { size: 12, color: "text-weak" }))
+        }
+        children.push(ui.col({ w: "full", gap: 2 }, activeLines))
 
-      if (activeNotePath && activeNoteMarkdown) {
-        children.push(
-          ui.text(activeNoteTitle, { weight: "semibold" }),
-          ui.markdown({
-            content: preprocessWikilinks(activeNoteMarkdown),
-            selectable: true,
-            onLink: (href: string) => {
-              if (!cwd) return
-              if (href.startsWith("coop-wiki://")) {
-                const rawTarget = decodeURIComponent(href.slice("coop-wiki://".length))
-                const vault = String(canonical.vault ?? "planning")
-                const guess = rawTarget.endsWith(".md") ? `${vault}/${rawTarget}` : `${vault}/${rawTarget}.md`
-                void openNote(cwd, guess)
-              } else if (!href.includes("://")) {
-                const baseDir = activeNotePath ? activeNotePath.split("/").slice(0, -1).join("/") : cwd
-                void openNote(baseDir, href.split("#")[0])
-              }
-            },
-          }),
-        )
-      }
+        // Vault health & top diagnostics
+        if (lastCheck) {
+          const color =
+            errCount > 0 ? "status-danger" : warnCount > 0 ? "status-warning" : "status-success"
+          const healthChildren: unknown[] = [
+            ui.text(`Vault health: ${String(lastCheck.status ?? "?")} (${errCount} err, ${warnCount} warn)`, {
+              size: 12,
+              color,
+            }),
+          ]
+          for (const d of diags.slice(0, 5)) {
+            const sevColor = d.severity === "error" ? "status-danger" : "status-warning"
+            healthChildren.push(
+              ui.text(`• [${String(d.code ?? "")}] ${String(d.path ?? "")}: ${String(d.message ?? "")}`, {
+                size: 12,
+                color: sevColor,
+              }),
+            )
+          }
+          if (diags.length > 5) {
+            healthChildren.push(
+              ui.text(`  +${diags.length - 5} more (run coop check --full)`, { size: 12, color: "text-weak" }),
+            )
+          }
+          children.push(ui.col({ w: "full", gap: 2 }, healthChildren))
+        }
 
-      return ui.column({ gap: 8, children })
+        const docButtons: unknown[] = []
+        for (const slot of ["home", "roadmap", "decisions_index", "open_questions"]) {
+          const entry = canonical[slot] as { path?: string; exists?: boolean } | undefined
+          if (entry?.path && entry.exists) {
+            const targetPath = entry.path
+            docButtons.push(
+              ui.button({
+                text: targetPath.split("/").pop() ?? targetPath,
+                size: "small",
+                onPress: view.Handler(() => {
+                  if (cwd) void openNote(cwd, sessionId, targetPath)
+                }),
+              }),
+            )
+          }
+        }
+        if (docButtons.length > 0) {
+          children.push(ui.row({ w: "full", gap: 6 }, docButtons))
+        }
+
+        if (activeNotePath && activeNoteMarkdown) {
+          children.push(
+            ui.frame(
+              { direction: "col", w: "full", px: 12, py: 10, fill: "surface-1", border: "border-weak", borderWidth: 1 },
+              [
+                ui.text(activeNoteTitle, { weight: "semibold" }),
+                ui.markdown({
+                  source: preprocessWikilinks(activeNoteMarkdown),
+                  size: "small",
+                  selectable: true,
+                  onLink: view.Handler((ev: { href?: string; url?: string; value?: string } | string) => {
+                    if (!cwd) return
+                    const href =
+                      typeof ev === "string" ? ev : (ev?.href ?? ev?.url ?? ev?.value ?? "")
+                    if (!href) return
+                    if (href.startsWith("coop-wiki://")) {
+                      const rawTarget = decodeURIComponent(href.slice("coop-wiki://".length))
+                      void openNote(cwd, sessionId, rawTarget, true)
+                    } else if (!href.includes("://")) {
+                      const baseDir = activeNotePath ? activeNotePath.split("/").slice(0, -1).join("/") : cwd
+                      void openNote(baseDir, sessionId, href.split("#")[0])
+                    }
+                  }),
+                }),
+              ],
+            ),
+          )
+        }
+
+        return ui.col({ w: "full", pad: 14, gap: 10, fill: "bg-base" }, children)
+      })
     },
   })
 })

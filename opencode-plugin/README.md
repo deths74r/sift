@@ -18,4 +18,4 @@ Add the local directory to `plugins` in `~/.config/opencode/opencode.json`:
 ```
 
 OpenCode Desktop will prompt once to approve the plugin and its `process` capability before loading.
-*(Note: the Desktop GUI contract `1.22` is experimental in OpenCode V2 and has not yet been live-verified inside OpenCode Desktop; the server hook uses stable V2 APIs.)*
+*(Note: Verified live inside OpenCode Desktop on Fedora Linux on 2027-01-02; the GUI contract `1.22` remains experimental in OpenCode V2, and Windows has not yet been tested.)*

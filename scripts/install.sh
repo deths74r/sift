@@ -344,6 +344,28 @@ if [[ "$OPENCODE_SELECTED" == "1" ]] || [[ -d "$OPENCODE_CONFIG_DIR" ]] || [[ -d
     [[ -f "$cmd_file" ]] || continue
     sync_template_file "$cmd_file" "$OPENCODE_CONFIG_DIR/commands/$(basename "$cmd_file")"
   done
+  if [[ -f "$REPO_ROOT/opencode-plugin/package.json" ]]; then
+    if [[ "$DRY_RUN" == "1" ]]; then
+      echo "[dry-run] enable file://$REPO_ROOT/opencode-plugin in $OPENCODE_CONFIG_DIR/opencode.json"
+    elif [[ -f "$OPENCODE_CONFIG_DIR/opencode.json" ]]; then
+      python3 - "$OPENCODE_CONFIG_DIR/opencode.json" "file://$REPO_ROOT/opencode-plugin" <<'PYEOF'
+import json, shutil, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+cfg = Path(sys.argv[1])
+entry = sys.argv[2]
+data = json.loads(cfg.read_text(encoding="utf-8"))
+plugins = list(data.get("plugins") or [])
+if entry not in plugins:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    shutil.copy2(cfg, cfg.with_name(f"{cfg.name}.sift-backup.{stamp}"))
+    plugins.append(entry)
+    data["plugins"] = plugins
+    cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PYEOF
+    fi
+  fi
 fi
 
 echo "==> Syncing locally installed model catalogs"

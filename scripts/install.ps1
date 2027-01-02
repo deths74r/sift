@@ -283,6 +283,16 @@ if ($OpenCodeSelected -or (Test-Path $OpenCodeConfigDir) -or (Test-Path (Join-Pa
       [System.IO.File]::WriteAllText($tpl.Dst, $srcContent, (New-Object System.Text.UTF8Encoding($false)))
     }
   }
+  $ocPluginPkg = Join-Path $RepoRoot "opencode-plugin\package.json"
+  $ocCfgPath = Join-Path $OpenCodeConfigDir "opencode.json"
+  if (Test-Path $ocPluginPkg) {
+    $pluginUri = ([System.Uri](Join-Path $RepoRoot "opencode-plugin")).AbsoluteUri
+    if ($DryRun) {
+      Write-Host "[dry-run] enable $pluginUri in $ocCfgPath"
+    } elseif (Test-Path $ocCfgPath) {
+      python -c "import json, shutil, sys; from datetime import datetime, timezone; from pathlib import Path; cfg=Path(sys.argv[1]); entry=sys.argv[2]; d=json.loads(cfg.read_text(encoding='utf-8')); ps=list(d.get('plugins') or []); (entry not in ps) and (shutil.copy2(cfg, cfg.with_name(cfg.name+'.sift-backup.'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ'))), ps.append(entry), d.__setitem__('plugins', ps), cfg.write_text(json.dumps(d, indent=2)+'\n', encoding='utf-8'))" $ocCfgPath $pluginUri
+    }
+  }
 }
 
 Write-Host "==> Syncing locally installed model catalogs"
