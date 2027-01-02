@@ -15,9 +15,16 @@ interface ProcessOutput {
 const WIKILINK_RE = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g
 const VAULT_SUBDIRS = ["", "decisions/", "specs/", "research/", "architecture/", "handoffs/", "archive/"]
 
-/** Convert Obsidian `[[target|Label]]` wikilinks into normal links handled by `ui.markdown`'s `onLink`. */
+/** Strip leading YAML frontmatter and convert Obsidian `[[target|Label]]` wikilinks for `ui.markdown`. */
 export function preprocessWikilinks(markdown: string): string {
-  return markdown.replace(WIKILINK_RE, (_m, target: string, alias?: string) => {
+  const norm = markdown.replace(/\r\n/g, "\n")
+  const body = norm.startsWith("---\n")
+    ? (() => {
+        const end = norm.indexOf("\n---\n", 4)
+        return end !== -1 ? norm.slice(end + 5) : norm
+      })()
+    : norm
+  return body.replace(WIKILINK_RE, (_m, target: string, alias?: string) => {
     const cleanTarget = target.trim()
     const label = (alias ?? cleanTarget).trim()
     return `[${label}](coop-wiki://${encodeURIComponent(cleanTarget)})`
@@ -202,14 +209,16 @@ export default plugin.defineWindow((ctx) => {
 
         if (latestHo) {
           const hoChildren: unknown[] = [
-            ui.text(`Handoff: ${String(latestHo.title ?? "")}`, { weight: "semibold" }),
-            ui.text(String(latestHo.summary ?? ""), { size: 12, color: "text-weak" }),
+            ui.text(`Handoff: ${String(latestHo.title ?? "")}`, { weight: "semibold", wrap: true, w: "full" }),
+            ui.text(String(latestHo.summary ?? ""), { size: 12, color: "text-weak", wrap: true, w: "full" }),
           ]
           if (latestHo.needs_human) {
             hoChildren.push(
               ui.text(`Needs from you: ${String(latestHo.needs_human)}`, {
                 size: 12,
                 color: "status-warning",
+                wrap: true,
+                w: "full",
               }),
             )
           }
@@ -285,7 +294,7 @@ export default plugin.defineWindow((ctx) => {
           }
         }
         if (docButtons.length > 0) {
-          children.push(ui.row({ w: "full", gap: 6 }, docButtons))
+          children.push(ui.row({ w: "full", gap: 6, wrap: true }, docButtons))
         } else if (lastBrief && canonical.manifest_present === false) {
           children.push(
             ui.text("No .coop.toml in this repo yet — run coop init or coop-align to pin canonical docs.", {
@@ -324,7 +333,10 @@ export default plugin.defineWindow((ctx) => {
           )
         }
 
-        return ui.col({ w: "full", pad: 14, gap: 10, fill: "bg-base" }, children)
+        return ui.col(
+          { w: "full", h: "full", grow: 1, minH: 0, scrollY: true, pad: 14, gap: 10, fill: "bg-base" },
+          children,
+        )
       })
     },
   })
