@@ -101,6 +101,12 @@ planning/
 - If `sift = true` and Sift is unreachable, warn the human and stop writing coordination state—do not silently create a competing Markdown handoff.
 - Automated Sift dispatch jobs wrapped in `<UNTRUSTED_SIFT_INPUT>` always skip Sift calls and return their result directly as text.
 
+### Experimental Branches & Sub-Projects (`.sift-workspace`)
+When an experimental branch carries its own planning and R&D work (for example, `Phonon` inside `tecton07-plugin`), keep it isolated from the parent repo's `planning/` and Sift workspace:
+- Give the experiment its own folder (e.g., `experiments/<name>/planning/`) with its own `.coop.toml`.
+- Add a plain-text `.sift-workspace` file containing one short name (e.g., `phonon`) inside that experiment folder—or keep it untracked at the worktree root if opening the whole worktree—so Sift gives it its own inbox, handoffs, locks, and `Sift & Vault` panel view.
+- **Never commit `.sift-workspace` at the repository root** on a branch meant to merge back into `main` (it would override `main`'s workspace ID). Note that older records already written under the parent workspace stay there as history.
+
 ## 5. Minimal Repo Manifest (`.coop.toml`)
 
 Keep `.coop.toml` at the repo root and committed to Git:
