@@ -211,6 +211,65 @@ def test_structured_handoffs_lifecycle_and_briefing(sift_env):
     assert len(json.loads(r_ho.output)["data"]["handoffs"]) == 3
 
 
+def test_handoff_branch_scoping_needs_human_and_explicit_pickup(sift_env):
+    svc = sift_env["service"]
+    ws = sift_env["ws"]
+
+    h_feat_a_old = svc.create_handoff(
+        ws,
+        actor="claude",
+        target_agent="opencode",
+        git_branch="feat/alpha",
+        title="Alpha v1",
+        summary="Started alpha.",
+    )
+    h_feat_b = svc.create_handoff(
+        ws,
+        actor="codex",
+        target_agent="opencode",
+        git_branch="feat/beta",
+        title="Beta ready",
+        summary="Beta builds on Linux; Windows not checked yet.",
+        needs_human="Confirm whether to ship beta without Windows audio test.",
+    )
+    h_feat_a_new = svc.create_handoff(
+        ws,
+        actor="claude",
+        target_agent="opencode",
+        git_branch="feat/alpha",
+        title="Alpha v2",
+        summary="Alpha tests pass locally.",
+        needs_human="Review the proposed menu layout.",
+    )
+
+    # Superseding only affects the same branch and target; feat/beta stays open!
+    by_id = {h.id: h for h in svc.list_handoffs(ws)["handoffs"]}
+    assert by_id[h_feat_a_old.id].status == "superseded"
+    assert by_id[h_feat_a_new.id].status == "open"
+    assert by_id[h_feat_b.id].status == "open"
+    assert by_id[h_feat_b.id].needs_human == "Confirm whether to ship beta without Windows audio test."
+
+    # Branch-scoped lookup prefers feat/beta when requested
+    picked_beta = svc.get_latest_handoff(
+        ws, actor="opencode", git_branch="feat/beta", mark_picked_up=False
+    )
+    assert picked_beta is not None and picked_beta.id == h_feat_b.id
+
+    # Briefing counts report the other open handoff so none are silently hidden
+    brief = svc.get_briefing(ws, agent_id="opencode")
+    assert brief["counts"]["has_open_handoff"] is True
+    assert brief["counts"]["other_open_handoffs_count"] == 1
+
+    # Explicit handoff_id pickup only marks the targeted handoff picked_up
+    picked_exact = svc.get_latest_handoff(
+        ws, actor="opencode", handoff_id=h_feat_b.id, mark_picked_up=True
+    )
+    assert picked_exact is not None and picked_exact.id == h_feat_b.id
+    assert picked_exact.status == "picked_up"
+    after = {h.id: h for h in svc.list_handoffs(ws)["handoffs"]}
+    assert after[h_feat_a_new.id].status == "open"
+
+
 def test_verified_worktree_edit_and_automated_peer_review(sift_env):
     svc = sift_env["service"]
     ws_dir = sift_env["ws_dir"]

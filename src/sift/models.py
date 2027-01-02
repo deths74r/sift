@@ -282,6 +282,7 @@ class AgentSessionRecord(BaseModel):
 class FileLeaseRecord(BaseModel):
     id: str
     workspace_id: str
+    worktree_key: str = ""
     file_path: str
     owner: str
     session_id: str | None = None
@@ -388,6 +389,7 @@ class HandoffRecord(BaseModel):
     machine_label: str | None = None
     title: str
     summary: str
+    needs_human: str | None = None
     git_branch: str | None = None
     git_commit_sha: str | None = None
     files_touched: list[str] = Field(default_factory=list)

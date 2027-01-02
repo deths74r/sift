@@ -1247,10 +1247,11 @@ def create_mcp_server(
         file_path: str,
         ttl_seconds: int = 300,
         purpose: str = "",
+        worktree_path: str | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Acquire a DB-enforced advisory exclusive lease on a relative workspace file path."""
+        """Acquire a DB-enforced advisory exclusive lease on a relative file path within the active worktree."""
         return await _run_tool(
             workspace,
             ctx,
@@ -1260,7 +1261,8 @@ def create_mcp_server(
                 file_path=file_path,
                 ttl_seconds=ttl_seconds,
                 purpose=purpose,
-                session_id=session_ids.get(ws.workspace_id),
+                session_id=_ensure_session(ws),
+                worktree_path=worktree_path,
             ),
         )
 
@@ -1268,29 +1270,42 @@ def create_mcp_server(
     async def renew_file_lease(
         file_path: str,
         ttl_seconds: int = 300,
+        worktree_path: str | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Extend the TTL on an active advisory file lease owned by this agent."""
+        """Extend the TTL on an active advisory file lease owned by this session."""
         return await _run_tool(
             workspace,
             ctx,
             lambda ws: service.renew_file_lease(
-                ws=ws, owner=agent_id, file_path=file_path, ttl_seconds=ttl_seconds
+                ws=ws,
+                owner=agent_id,
+                file_path=file_path,
+                ttl_seconds=ttl_seconds,
+                session_id=_ensure_session(ws),
+                worktree_path=worktree_path,
             ),
         )
 
     @_sift_tool()
     async def release_file_lease(
         file_path: str,
+        worktree_path: str | None = None,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Release an active advisory file lease owned by this agent."""
+        """Release an active advisory file lease owned by this session."""
         return await _run_tool(
             workspace,
             ctx,
-            lambda ws: service.release_file_lease(ws=ws, owner=agent_id, file_path=file_path),
+            lambda ws: service.release_file_lease(
+                ws=ws,
+                owner=agent_id,
+                file_path=file_path,
+                session_id=_ensure_session(ws),
+                worktree_path=worktree_path,
+            ),
         )
 
     @_sift_tool()
@@ -1342,6 +1357,7 @@ def create_mcp_server(
     async def create_handoff(
         title: str,
         summary: str,
+        needs_human: str | None = None,
         target_agent: str | None = None,
         git_branch: str | None = None,
         git_commit_sha: str | None = None,
@@ -1358,7 +1374,7 @@ def create_mcp_server(
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Create a structured handoff packet (branch/commit, files touched, test results, blockers, next steps) for another agent or OS boot."""
+        """Create a structured handoff packet with a plain-English summary, optional needs_human decision/action, and technical details for another agent or OS boot."""
         return await _run_tool(
             workspace,
             ctx,
@@ -1367,6 +1383,7 @@ def create_mcp_server(
                 actor=agent_id,
                 title=title,
                 summary=summary,
+                needs_human=needs_human,
                 target_agent=target_agent,
                 git_branch=git_branch,
                 git_commit_sha=git_commit_sha,
@@ -1386,12 +1403,14 @@ def create_mcp_server(
     @_sift_tool()
     async def get_latest_handoff(
         target_agent: str | None = None,
+        handoff_id: str | None = None,
+        git_branch: str | None = None,
         include_picked_up: bool = False,
         mark_picked_up: bool = False,
         workspace: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Fetch the latest structured handoff addressed to this agent (or broadcast), optionally marking it picked up."""
+        """Fetch an open handoff (preferring exact target and current git branch, or exact handoff_id), optionally marking it picked up."""
         return await _run_tool(
             workspace,
             ctx,
@@ -1399,6 +1418,8 @@ def create_mcp_server(
                 ws=ws,
                 actor=agent_id,
                 target_agent=target_agent,
+                handoff_id=handoff_id,
+                git_branch=git_branch,
                 include_picked_up=include_picked_up,
                 mark_picked_up=mark_picked_up,
             ),

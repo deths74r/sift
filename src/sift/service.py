@@ -4254,6 +4254,15 @@ class SiftService:
         )
         return cur.rowcount
 
+    @staticmethod
+    def _normalize_worktree_key(ws: ResolvedWorkspace, worktree_path: str | None = None) -> str:
+        target = (
+            Path(worktree_path).expanduser()
+            if worktree_path is not None and worktree_path.strip()
+            else ws.workspace_path
+        )
+        return os.path.normcase(str(target.resolve())).replace("\\", "/")
+
     def acquire_file_lease(
         self,
         ws: ResolvedWorkspace,
@@ -4262,8 +4271,10 @@ class SiftService:
         ttl_seconds: int = 300,
         purpose: str = "",
         session_id: str | None = None,
+        worktree_path: str | None = None,
     ) -> FileLeaseRecord:
         norm_path = normalize_relative_path(file_path)
+        wt_key = self._normalize_worktree_key(ws, worktree_path)
         if ttl_seconds < 1 or ttl_seconds > 86400:
             raise SiftError(ErrorCode.VALIDATION_ERROR, "ttl_seconds must be between 1 and 86400.")
 
@@ -4277,16 +4288,30 @@ class SiftService:
             existing = conn.execute(
                 """
                 SELECT * FROM file_leases
-                WHERE workspace_id = ? AND file_path = ? AND status = 'active'
+                WHERE workspace_id = ? AND worktree_key = ? AND file_path = ? AND status = 'active'
                 """,
-                (ws.workspace_id, norm_path),
+                (ws.workspace_id, wt_key, norm_path),
             ).fetchone()
             if existing is not None:
                 if existing["owner"] == owner:
+                    existing_sid = existing["session_id"]
+                    if existing_sid is not None and existing_sid != session_id:
+                        raise SiftError(
+                            ErrorCode.LEASE_CONFLICT,
+                            f"File '{norm_path}' in this worktree is currently leased by another '{owner}' session ('{existing_sid}') until {existing['expires_at']}.",
+                            {
+                                "file_path": norm_path,
+                                "worktree_key": wt_key,
+                                "current_owner": existing["owner"],
+                                "current_session_id": existing_sid,
+                                "expires_at": existing["expires_at"],
+                                "lease_id": existing["id"],
+                            },
+                        )
                     conn.execute(
                         """
                         UPDATE file_leases
-                        SET expires_at = ?, purpose = ?, session_id = COALESCE(?, session_id)
+                        SET expires_at = ?, purpose = ?, session_id = COALESCE(session_id, ?)
                         WHERE id = ?
                         """,
                         (expires_at, purpose or existing["purpose"], session_id, existing["id"]),
@@ -4300,7 +4325,9 @@ class SiftService:
                     f"File '{norm_path}' is currently leased by '{existing['owner']}' until {existing['expires_at']}.",
                     {
                         "file_path": norm_path,
+                        "worktree_key": wt_key,
                         "current_owner": existing["owner"],
+                        "current_session_id": existing["session_id"],
                         "expires_at": existing["expires_at"],
                         "lease_id": existing["id"],
                     },
@@ -4311,17 +4338,17 @@ class SiftService:
                 conn.execute(
                     """
                     INSERT INTO file_leases (
-                        id, workspace_id, file_path, owner, session_id,
+                        id, workspace_id, worktree_key, file_path, owner, session_id,
                         purpose, status, acquired_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                     """,
-                    (lid, ws.workspace_id, norm_path, owner, session_id, purpose, now, expires_at),
+                    (lid, ws.workspace_id, wt_key, norm_path, owner, session_id, purpose, now, expires_at),
                 )
             except sqlite3.IntegrityError as exc:
                 raise SiftError(
                     ErrorCode.LEASE_CONFLICT,
                     f"Concurrent lease acquisition conflict for '{norm_path}'.",
-                    {"file_path": norm_path},
+                    {"file_path": norm_path, "worktree_key": wt_key},
                 ) from exc
             row = conn.execute("SELECT * FROM file_leases WHERE id = ?", (lid,)).fetchone()
             return self._row_to_lease(row)
@@ -4334,8 +4361,11 @@ class SiftService:
         owner: str,
         file_path: str,
         ttl_seconds: int = 300,
+        session_id: str | None = None,
+        worktree_path: str | None = None,
     ) -> FileLeaseRecord:
         norm_path = normalize_relative_path(file_path)
+        wt_key = self._normalize_worktree_key(ws, worktree_path)
         if ttl_seconds < 1 or ttl_seconds > 86400:
             raise SiftError(ErrorCode.VALIDATION_ERROR, "ttl_seconds must be between 1 and 86400.")
 
@@ -4344,19 +4374,25 @@ class SiftService:
             row = conn.execute(
                 """
                 SELECT * FROM file_leases
-                WHERE workspace_id = ? AND file_path = ? AND status = 'active'
+                WHERE workspace_id = ? AND worktree_key = ? AND file_path = ? AND status = 'active'
                 """,
-                (ws.workspace_id, norm_path),
+                (ws.workspace_id, wt_key, norm_path),
             ).fetchone()
             if row is None:
                 raise SiftError(
-                    ErrorCode.NOT_FOUND, f"No active lease found for '{norm_path}'."
+                    ErrorCode.NOT_FOUND, f"No active lease found for '{norm_path}' in this worktree."
                 )
-            if row["owner"] != owner and not self.reload_config().is_human_admin(owner):
-                raise SiftError(
-                    ErrorCode.AUTHORIZATION_ERROR,
-                    f"Lease for '{norm_path}' is owned by '{row['owner']}', not '{owner}'.",
-                )
+            if not self.reload_config().is_human_admin(owner):
+                if row["owner"] != owner:
+                    raise SiftError(
+                        ErrorCode.AUTHORIZATION_ERROR,
+                        f"Lease for '{norm_path}' is owned by '{row['owner']}', not '{owner}'.",
+                    )
+                if row["session_id"] is not None and row["session_id"] != session_id:
+                    raise SiftError(
+                        ErrorCode.AUTHORIZATION_ERROR,
+                        f"Lease for '{norm_path}' is owned by session '{row['session_id']}', not this session.",
+                    )
             expires_at = (
                 datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
             ).isoformat().replace("+00:00", "Z")
@@ -4375,25 +4411,34 @@ class SiftService:
         ws: ResolvedWorkspace,
         owner: str,
         file_path: str,
+        session_id: str | None = None,
+        worktree_path: str | None = None,
     ) -> dict[str, Any]:
         norm_path = normalize_relative_path(file_path)
+        wt_key = self._normalize_worktree_key(ws, worktree_path)
 
         def _tx(conn: sqlite3.Connection) -> dict[str, Any]:
             self._expire_stale_leases(conn, ws.workspace_id)
             row = conn.execute(
                 """
                 SELECT * FROM file_leases
-                WHERE workspace_id = ? AND file_path = ? AND status = 'active'
+                WHERE workspace_id = ? AND worktree_key = ? AND file_path = ? AND status = 'active'
                 """,
-                (ws.workspace_id, norm_path),
+                (ws.workspace_id, wt_key, norm_path),
             ).fetchone()
             if row is None:
-                return {"released": False, "file_path": norm_path, "reason": "no_active_lease"}
-            if row["owner"] != owner and not self.reload_config().is_human_admin(owner):
-                raise SiftError(
-                    ErrorCode.AUTHORIZATION_ERROR,
-                    f"Cannot release lease owned by '{row['owner']}'.",
-                )
+                return {"released": False, "file_path": norm_path, "worktree_key": wt_key, "reason": "no_active_lease"}
+            if not self.reload_config().is_human_admin(owner):
+                if row["owner"] != owner:
+                    raise SiftError(
+                        ErrorCode.AUTHORIZATION_ERROR,
+                        f"Cannot release lease owned by '{row['owner']}'.",
+                    )
+                if row["session_id"] is not None and row["session_id"] != session_id:
+                    raise SiftError(
+                        ErrorCode.AUTHORIZATION_ERROR,
+                        f"Cannot release lease owned by session '{row['session_id']}'.",
+                    )
             now = utc_now_iso()
             conn.execute(
                 "UPDATE file_leases SET status = 'released', released_at = ? WHERE id = ?",
@@ -4434,6 +4479,7 @@ class SiftService:
         return FileLeaseRecord(
             id=row["id"],
             workspace_id=row["workspace_id"],
+            worktree_key=row["worktree_key"] if "worktree_key" in row.keys() else "",
             file_path=row["file_path"],
             owner=row["owner"],
             session_id=row["session_id"],
@@ -4861,6 +4907,7 @@ class SiftService:
         actor: str,
         title: str,
         summary: str,
+        needs_human: str | None = None,
         target_agent: str | None = None,
         git_branch: str | None = None,
         git_commit_sha: str | None = None,
@@ -4879,6 +4926,7 @@ class SiftService:
             raise SiftError(ErrorCode.VALIDATION_ERROR, "Handoff title cannot be empty.")
         if not summary or not summary.strip():
             raise SiftError(ErrorCode.VALIDATION_ERROR, "Handoff summary cannot be empty.")
+        clean_needs_human = (needs_human.strip() or None) if needs_human is not None else None
 
         norm_target: str | None = None
         if target_agent is not None and target_agent.strip():
@@ -4895,6 +4943,7 @@ class SiftService:
         auto_branch, auto_sha = detect_git_head_info(ws.workspace_path)
         resolved_branch = (git_branch or "").strip() or auto_branch
         resolved_sha = (git_commit_sha or "").strip() or auto_sha
+        branch_key = resolved_branch or ""
 
         norm_tests: list[dict[str, Any]] = []
         for item in tests_run or []:
@@ -4917,17 +4966,20 @@ class SiftService:
                         SET status = 'superseded'
                         WHERE workspace_id = ? AND status = 'open'
                           AND (target_agent IS NULL OR target_agent = 'any')
+                          AND COALESCE(git_branch, '') = ?
                         """,
-                        (ws.workspace_id,),
+                        (ws.workspace_id, branch_key),
                     )
                 else:
                     conn.execute(
                         """
                         UPDATE handoffs
                         SET status = 'superseded'
-                        WHERE workspace_id = ? AND status = 'open' AND target_agent = ?
+                        WHERE workspace_id = ? AND status = 'open'
+                          AND target_agent = ?
+                          AND COALESCE(git_branch, '') = ?
                         """,
-                        (ws.workspace_id, norm_target),
+                        (ws.workspace_id, norm_target, branch_key),
                     )
 
             hid = _new_id("ho")
@@ -4936,13 +4988,13 @@ class SiftService:
                 """
                 INSERT INTO handoffs (
                     id, workspace_id, created_by, target_agent, source_os, machine_label,
-                    title, summary, git_branch, git_commit_sha,
+                    title, summary, needs_human, git_branch, git_commit_sha,
                     files_touched_json, tests_run_json, blockers_json, next_steps_json,
                     recommended_model, recommended_effort, task_ids_json, thread_id,
                     status, created_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     'open', ?
@@ -4957,6 +5009,7 @@ class SiftService:
                     machine_label,
                     title.strip(),
                     summary.strip(),
+                    clean_needs_human,
                     resolved_branch,
                     resolved_sha,
                     json.dumps(files_touched or []),
@@ -4977,12 +5030,13 @@ class SiftService:
 
         if notify and norm_target and norm_target != "any" and norm_target != actor:
             steps_txt = "\n".join(f"- {s}" for s in rec.next_steps[:5])
+            needs_line = f"- **Needs from human:** {rec.needs_human}\n" if rec.needs_human else ""
             body = (
-                f"Structured handoff `{rec.id}` from `{actor}` ({rec.machine_label or rec.source_os}):\n"
                 f"{rec.summary}\n"
-                f"- Branch: `{rec.git_branch or 'n/a'}` @ `{(rec.git_commit_sha or '')[:12] or 'n/a'}`\n"
+                f"{needs_line}"
+                f"- Handoff `{rec.id}` from `{actor}` ({rec.machine_label or rec.source_os}) on `{rec.git_branch or 'n/a'}` @ `{(rec.git_commit_sha or '')[:12] or 'n/a'}`\n"
                 + (f"- Next steps:\n{steps_txt}\n" if steps_txt else "")
-                + "Call `get_latest_handoff(mark_picked_up=True)` or `get_briefing` to pick up full details."
+                + f"Call `get_latest_handoff(handoff_id='{rec.id}', mark_picked_up=True)` or `get_briefing` to pick up full details."
             )
             self.send_message(
                 ws=ws,
@@ -5002,27 +5056,75 @@ class SiftService:
         ws: ResolvedWorkspace,
         actor: str,
         target_agent: str | None = None,
+        handoff_id: str | None = None,
+        git_branch: str | None = None,
         include_picked_up: bool = False,
         mark_picked_up: bool = False,
     ) -> HandoffRecord | None:
         effective_target = (target_agent or actor).strip()
+        if handoff_id is not None and handoff_id.strip():
+            exact_id = handoff_id.strip()
+
+            def _find_exact(conn: sqlite3.Connection) -> sqlite3.Row | None:
+                return conn.execute(
+                    "SELECT * FROM handoffs WHERE workspace_id = ? AND id = ?",
+                    (ws.workspace_id, exact_id),
+                ).fetchone()
+
+            if not mark_picked_up:
+                with self.db.read_connection() as conn:
+                    row = _find_exact(conn)
+                return self._row_to_handoff(row) if row is not None else None
+
+            def _tx_exact(conn: sqlite3.Connection) -> HandoffRecord | None:
+                row = _find_exact(conn)
+                if row is None:
+                    return None
+                if row["status"] == "open":
+                    now = utc_now_iso()
+                    conn.execute(
+                        """
+                        UPDATE handoffs
+                        SET status = 'picked_up', picked_up_by = ?, picked_up_at = ?
+                        WHERE id = ?
+                        """,
+                        (actor, now, row["id"]),
+                    )
+                    row = conn.execute("SELECT * FROM handoffs WHERE id = ?", (row["id"],)).fetchone()
+                return self._row_to_handoff(row)
+
+            return self._run_durable_write(_tx_exact)
+
+        branch_hint = (git_branch or "").strip() or (detect_git_head_info(ws.workspace_path)[0] or "")
 
         def _find(conn: sqlite3.Connection) -> sqlite3.Row | None:
             status_clause = (
                 "status IN ('open', 'picked_up')" if include_picked_up else "status = 'open'"
             )
-            # Prefer a handoff explicitly addressed to this target_agent over broadcast ('any'/NULL)
+            # Prefer exact target + current branch, then exact target, then broadcast + branch, then broadcast
             row = conn.execute(
                 f"""
                 SELECT * FROM handoffs
                 WHERE workspace_id = ? AND {status_clause}
                   AND (target_agent = ? OR target_agent IS NULL OR target_agent = 'any')
                 ORDER BY
-                    CASE WHEN target_agent = ? THEN 0 ELSE 1 END ASC,
+                    CASE
+                        WHEN target_agent = ? AND COALESCE(git_branch, '') = ? THEN 0
+                        WHEN target_agent = ? THEN 1
+                        WHEN COALESCE(git_branch, '') = ? THEN 2
+                        ELSE 3
+                    END ASC,
                     created_at DESC
                 LIMIT 1
                 """,
-                (ws.workspace_id, effective_target, effective_target),
+                (
+                    ws.workspace_id,
+                    effective_target,
+                    effective_target,
+                    branch_hint,
+                    effective_target,
+                    branch_hint,
+                ),
             ).fetchone()
             return row
 
@@ -5089,6 +5191,7 @@ class SiftService:
             machine_label=row["machine_label"],
             title=row["title"],
             summary=row["summary"],
+            needs_human=row["needs_human"] if "needs_human" in row.keys() else None,
             git_branch=row["git_branch"],
             git_commit_sha=row["git_commit_sha"],
             files_touched=json.loads(row["files_touched_json"] or "[]"),
@@ -5125,14 +5228,30 @@ class SiftService:
                 pass
 
         ctx = self.get_project_context(ws)
+        current_branch, current_head_sha = detect_git_head_info(ws.workspace_path)
         latest_handoff = self.get_latest_handoff(
-            ws, actor=agent_id, target_agent=agent_id, include_picked_up=False, mark_picked_up=False
+            ws,
+            actor=agent_id,
+            target_agent=agent_id,
+            git_branch=current_branch,
+            include_picked_up=False,
+            mark_picked_up=False,
         )
         active_agents = self.list_active_agents(ws)["sessions"]
         leases = self.list_file_leases(ws, active_only=True)["leases"]
 
         # Unacknowledged inbox messages (honoring sealed-review visibility)
         with self.db.read_connection() as conn:
+            open_handoffs_total = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM handoffs
+                    WHERE workspace_id = ? AND status = 'open'
+                      AND (target_agent = ? OR target_agent IS NULL OR target_agent = 'any')
+                    """,
+                    (ws.workspace_id, agent_id),
+                ).fetchone()[0]
+            )
             msg_clauses = [
                 "m.workspace_id = ?",
                 "mr.recipient = ?",
@@ -5371,7 +5490,6 @@ class SiftService:
         ]
 
         # Check HEAD ancestry for recently completed tasks with a verified_sha (cached per unique SHA)
-        _, current_head_sha = detect_git_head_info(ws.workspace_path)
         ancestry_cache: dict[str, bool | None] = {}
         recently_completed_tasks: list[dict[str, Any]] = []
         for r in recent_done_rows:
@@ -5436,7 +5554,9 @@ class SiftService:
             "active_file_leases": [
                 {
                     "file_path": le.file_path,
+                    "worktree_key": le.worktree_key,
                     "owner": le.owner,
+                    "session_id": le.session_id,
                     "purpose": le.purpose,
                     "expires_at": le.expires_at,
                 }
@@ -5469,6 +5589,9 @@ class SiftService:
                 "active_file_leases": len(leases),
                 "ready_edit_jobs": ready_edit_total,
                 "has_open_handoff": latest_handoff is not None,
+                "other_open_handoffs_count": max(
+                    0, open_handoffs_total - (1 if latest_handoff is not None else 0)
+                ),
             },
         }
 

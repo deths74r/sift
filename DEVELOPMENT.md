@@ -16,7 +16,7 @@ uv run pytest
 ## Architecture Boundaries
 
 - `src/sift/service.py` (`SiftService`): All core domain rules. Must remain independent of `mcp`, `typer`, and `rich`.
-- `src/sift/db.py` + `src/sift/migrations/`: Transactional SQLite migrations (`001_initial.sql` through `007_verification_and_temporal_views.sql`).
+- `src/sift/db.py` + `src/sift/migrations/`: Transactional SQLite migrations (`001_initial.sql` through `008_session_worktree_leases_and_handoff_human.sql`).
 - `src/sift/mcp_server.py`: Thin FastMCP stdio transport (60 tools) binding `--agent` and workspace resolution. Never write non-JSON-RPC output to `stdout`.
 - `src/sift/cli.py`: Human admin CLI (`sift`) with Rich rendering and `--json` output.
 - `src/sift/catalog.py` + `src/sift/sync.py` + `src/sift/installers.py`: Local model catalog discovery, cross-OS private Git snapshot sync, and idempotent MCP client installers (`antigravity`, `claude`, `claude-desktop`, `codex`, `opencode`).

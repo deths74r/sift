@@ -11,7 +11,7 @@ Shared repository instructions for all coding agents (Codex, Claude Code, Antigr
 ## Architecture Invariants
 - `src/sift/service.py` (`SiftService`): Core domain logic. Keep it decoupled from `mcp`, `typer`, and `rich`.
 - `src/sift/mcp_server.py`: Thin FastMCP stdio adapter (60 `@_sift_tool()` tools). Return uniform `{"ok": true, "data": ...}` / `{"ok": false, "error": ...}` envelopes and never write non-JSON-RPC output to `stdout` (log to `stderr` / log file).
-- `src/sift/db.py` + `src/sift/migrations/`: Versioned transactional SQLite migrations (`001_initial.sql` through `007_verification_and_temporal_views.sql`). Preserve WAL mode, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and `BEGIN IMMEDIATE` write retries.
+- `src/sift/db.py` + `src/sift/migrations/`: Versioned transactional SQLite migrations (`001_initial.sql` through `008_session_worktree_leases_and_handoff_human.sql`). Preserve WAL mode, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, and `BEGIN IMMEDIATE` write retries.
 - **Participants vs. dispatch providers:** `antigravity`, `claude`, and `codex` are both MCP participants and background dispatch providers (`src/sift/providers.py`). `opencode` is an MCP-only participant (`provider=None` in `src/sift/config.py`).
 - **Worker safety:** Subprocess execution uses `shell=False`, passes prompts on `stdin` wrapped in `<UNTRUSTED_SIFT_INPUT>`, blocks recursive delegation, and never auto-merges edits from MCP (merges stay human-gated via `sift worker merge`).
 - **`watch-gui/`:** Strictly read-only SQLite access (`PRAGMA query_only = ON`). Default view is `TransitLoomApp`; `--classic` launches the legacy `ThreadDeskView` layout and `--view <preset>` selects an initial preset.

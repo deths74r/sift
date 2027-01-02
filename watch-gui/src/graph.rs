@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::docs::{extract_wikilinks, scan_workspace_markdown, split_doc_target};
+use crate::docs::{
+    DEFAULT_VAULT_SCAN_LIMIT, classify_vault_note_kind, extract_relative_md_links,
+    extract_wikilinks, load_coop_config, scan_workspace_markdown, split_doc_target,
+};
 use crate::model::{ActorKey, DiffLine, DiffLineKind, Tone, WatchSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,6 +385,7 @@ pub struct VaultNote {
     pub proof_tiers: Vec<String>,
     pub cli_command: String,
     pub disk_path: Option<PathBuf>,
+    pub disk_fingerprint: Option<(u64, u64)>,
     pub is_writable_repo_doc: bool,
     pub is_ghost: bool,
     pub is_virtual_compare: bool,
@@ -1175,6 +1179,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["DB SHA".into(), "Git DAG".into()],
                 cli_command: "sift edit diff job_d385d261 --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1245,6 +1250,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["Markdown Ref".into(), "DB SHA".into()],
                 cli_command: "sift inspect plan --diff 8d99b3c..e559fdd --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1288,6 +1294,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["Git DAG".into(), "Markdown Ref".into()],
                 cli_command: "sift inspect doc planning/V3-Master-Roadmap.md --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1331,6 +1338,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["Git DAG".into(), "Markdown Ref".into()],
                 cli_command: "git show --stat 9917a64".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1400,6 +1408,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["DB SHA".into()],
                 cli_command: "sift review show audio-rs#148 --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1460,6 +1469,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["DB SHA".into()],
                 cli_command: "sift thread show thr_jitter_r123 --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1503,6 +1513,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["DB SHA".into(), "Git DAG".into()],
                 cli_command: "sift handoff latest --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1546,6 +1557,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["Markdown Ref".into(), "DB SHA".into()],
                 cli_command: "sift evidence list --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1588,6 +1600,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["Git DAG".into()],
                 cli_command: "git log --oneline f71cc0c..d9a6ec1".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1624,6 +1637,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["Forecast".into()],
                 cli_command: "sift status --workspace ~/repos/tecton07-plugin".into(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: true,
                 is_virtual_compare: false,
@@ -1922,6 +1936,7 @@ impl ProjectGraph {
                 proof_tiers: vec!["DB SHA".into(), "Git DAG".into()],
                 cli_command: st.cli_hint.clone(),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1929,9 +1944,17 @@ impl ProjectGraph {
         }
 
         // Also index real workspace Markdown files so Edward can browse & live-edit them (`Ctrl+E`)!
-        let repo_docs = scan_workspace_markdown(&workspace_root, 18);
+        let coop = load_coop_config(&workspace_root);
+        let repo_docs = scan_workspace_markdown(&workspace_root, DEFAULT_VAULT_SCAN_LIMIT);
         let fallback_strand = strands.first().map(|s| s.id.clone()).unwrap_or_default();
         let fallback_station = stations.first().map(|s| s.id.clone()).unwrap_or_default();
+        let mut coop_home_note_id: Option<String> = None;
+        let expected_home_rel = format!(
+            "{}/{}",
+            coop.vault.trim_end_matches('/'),
+            coop.home.trim_start_matches('/')
+        )
+        .to_ascii_lowercase();
         for p in repo_docs {
             let Ok(raw_text) = fs::read_to_string(&p) else {
                 continue;
@@ -1947,23 +1970,22 @@ impl ProjectGraph {
                 .to_string();
             let stem = file_name.trim_end_matches(".md").to_string();
             let id = format!("doc:{}", rel);
+            if coop.present && rel.to_ascii_lowercase() == expected_home_rel {
+                coop_home_note_id = Some(id.clone());
+            }
             let title = raw_text
                 .lines()
                 .find_map(|l| l.strip_prefix("# ").map(|h| h.trim().to_string()))
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| stem.clone());
-            let kind = if rel.to_ascii_lowercase().contains("plan")
-                || rel.to_ascii_lowercase().contains("roadmap")
-            {
-                NoteKind::Plan
-            } else if rel.to_ascii_lowercase().contains("adr")
-                || rel.to_ascii_lowercase().contains("decision")
-            {
-                NoteKind::Decision
-            } else {
-                NoteKind::RepoDoc
+            let kind = match classify_vault_note_kind(&rel, &coop) {
+                "plan" => NoteKind::Plan,
+                "decision" => NoteKind::Decision,
+                "handoff" => NoteKind::Handoff,
+                _ => NoteKind::RepoDoc,
             };
             let short_graph_label: String = stem.chars().take(16).collect();
+            let disk_fp = compute_bytes_fingerprint(raw_text.as_bytes());
             notes.push(VaultNote {
                 id,
                 slug: file_name.clone(),
@@ -1999,13 +2021,16 @@ impl ProjectGraph {
                 proof_tiers: vec!["Markdown Ref".into()],
                 cli_command: format!("$EDITOR {}", p.display()),
                 disk_path: Some(p),
+                disk_fingerprint: Some(disk_fp),
                 is_writable_repo_doc: true,
                 is_ghost: false,
                 is_virtual_compare: false,
             });
         }
 
-        let default_note_id = if !needs_merge_note_id.is_empty() {
+        let default_note_id = if let Some(home_id) = coop_home_note_id {
+            home_id
+        } else if !needs_merge_note_id.is_empty() {
             needs_merge_note_id.clone()
         } else {
             notes
@@ -2113,10 +2138,23 @@ impl ProjectGraph {
             .collect();
 
         for (src_id, src_title, src_kind, src_station, text, _) in &note_meta {
-            let links = extract_wikilinks(text);
+            let mut links = extract_wikilinks(text);
+            for rel_target in extract_relative_md_links(text) {
+                if !links.iter().any(|x| x == &rel_target) {
+                    links.push(rel_target);
+                }
+            }
             let mut out_ids = Vec::new();
             for raw_target in links {
-                let Some(dst_id) = self.resolve_note_id(&raw_target) else {
+                let dst_id = self
+                    .resolve_note_id(&raw_target)
+                    .or_else(|| {
+                        Path::new(&raw_target)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .and_then(|fname| self.resolve_note_id(fname))
+                    });
+                let Some(dst_id) = dst_id else {
                     continue;
                 };
                 if dst_id == *src_id {
@@ -2220,9 +2258,61 @@ fn classify_relation(src_kind: NoteKind, snippet: &str) -> BacklinkRelation {
     }
 }
 
-/// Write updated Markdown content back to a workspace-confined file safely.
-pub fn save_repo_markdown(path: &Path, content: &str) -> Result<(), String> {
-    fs::write(path, content).map_err(|e| format!("Failed to save {}: {e}", path.display()))
+/// Pure zero-dependency content fingerprint `(byte_len, fnv1a_64)` for conflict-safe saves.
+pub fn compute_bytes_fingerprint(bytes: &[u8]) -> (u64, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (bytes.len() as u64, hash)
+}
+
+/// Write updated Markdown content back to a workspace-confined file atomically,
+/// refusing to overwrite if the file changed on disk since it was loaded.
+pub fn save_repo_markdown(
+    path: &Path,
+    content: &str,
+    expected_fingerprint: Option<(u64, u64)>,
+) -> Result<(u64, u64), String> {
+    if let Some(expected) = expected_fingerprint {
+        if path.exists() {
+            let disk_bytes = fs::read(path)
+                .map_err(|e| format!("Failed to check {} before saving: {e}", path.display()))?;
+            let current = compute_bytes_fingerprint(&disk_bytes);
+            if current != expected {
+                return Err(format!(
+                    "Refused to save {}: file changed on disk since it was loaded (by Obsidian or an agent). Reload before saving.",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                ));
+            }
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid target path {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note.md");
+    let tmp_path = parent.join(format!(".{file_name}.sift-tmp.{}", std::process::id()));
+    let bytes = content.as_bytes();
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to stage {}: {e}", path.display()))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("Failed to write {}: {e}", path.display())
+            })?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to save {}: {e}", path.display()));
+    }
+    Ok(compute_bytes_fingerprint(bytes))
 }
 
 #[cfg(test)]
@@ -2251,5 +2341,27 @@ mod tests {
         let g = ProjectGraph::from_snapshot(&snap);
         assert!(!g.strands.is_empty());
         assert!(!g.notes.is_empty());
+    }
+
+    #[test]
+    fn save_repo_markdown_refuses_stale_overwrite_and_writes_atomically() {
+        let tmp = std::env::temp_dir().join("sift_watch_save_conflict_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let note = tmp.join("Home.md");
+        fs::write(&note, "# Home\nInitial\n").unwrap();
+
+        let fp = compute_bytes_fingerprint(b"# Home\nInitial\n");
+        let new_fp = save_repo_markdown(&note, "# Home\nUpdated\n", Some(fp)).unwrap();
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Home\nUpdated\n");
+
+        // Simulate external edit (e.g., Obsidian or another agent)
+        fs::write(&note, "# Home\nExternal edit\n").unwrap();
+        let err = save_repo_markdown(&note, "# Home\nStale save\n", Some(new_fp))
+            .expect_err("stale save must be refused");
+        assert!(err.contains("changed on disk"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Home\nExternal edit\n");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

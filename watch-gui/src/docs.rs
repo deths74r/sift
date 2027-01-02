@@ -221,12 +221,23 @@ fn has_parent_escape(p: &Path) -> bool {
     false
 }
 
+fn is_ignored_dir(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with('.')
+        || matches!(
+            low.as_str(),
+            "target" | "node_modules" | "__pycache__" | "dist" | "build"
+        )
+}
+
 fn find_md_by_name(dir: &Path, target_lower: &str, depth: usize, max_depth: usize) -> Option<PathBuf> {
     if depth > max_depth {
         return None;
     }
     let entries = fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut live_subdirs: Vec<PathBuf> = Vec::new();
+    let mut archive_subdirs: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -235,19 +246,25 @@ fn find_md_by_name(dir: &Path, target_lower: &str, depth: usize, max_depth: usiz
         };
         if path.is_file() {
             if name_str.to_ascii_lowercase() == target_lower {
-                return Some(path);
+                files.push(path);
             }
-        } else if path.is_dir() {
+        } else if path.is_dir() && !is_ignored_dir(name_str) {
             let low = name_str.to_ascii_lowercase();
-            if !matches!(
-                low.as_str(),
-                ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | "dist" | "build"
-            ) {
-                subdirs.push(path);
+            if low == "archive" || low.ends_with("-archive") || low == "templates" || low.ends_with("-templates") {
+                archive_subdirs.push(path);
+            } else {
+                live_subdirs.push(path);
             }
         }
     }
-    for sub in subdirs {
+    files.sort();
+    if let Some(first) = files.into_iter().next() {
+        return Some(first);
+    }
+    live_subdirs.sort();
+    archive_subdirs.sort();
+    // Always search live directories before archive/templates so retired notes never shadow live ones!
+    for sub in live_subdirs.into_iter().chain(archive_subdirs) {
         if let Some(found) = find_md_by_name(&sub, target_lower, depth + 1, max_depth) {
             return Some(found);
         }
@@ -658,11 +675,225 @@ pub fn extract_wikilinks(markdown: &str) -> Vec<String> {
     out
 }
 
-/// Deterministically scan markdown files inside a workspace root (sorted alphabetically).
+pub const DEFAULT_VAULT_SCAN_LIMIT: usize = 128;
+
+/// Minimal `.coop.toml` layout metadata parsed safely with zero external dependencies.
+#[derive(Debug, Clone)]
+pub struct CoopConfig {
+    pub present: bool,
+    pub vault: String,
+    pub home: String,
+    pub decisions: String,
+    pub decisions_index: String,
+    pub archive: String,
+    pub roadmap: String,
+}
+
+impl Default for CoopConfig {
+    fn default() -> Self {
+        Self {
+            present: false,
+            vault: "planning".into(),
+            home: "Home.md".into(),
+            decisions: "decisions".into(),
+            decisions_index: "Decisions.md".into(),
+            archive: "archive".into(),
+            roadmap: "Roadmap.md".into(),
+        }
+    }
+}
+
+fn sanitize_coop_rel_path(raw: &str) -> Option<String> {
+    let cleaned = raw.trim().replace('\\', "/");
+    let trimmed = cleaned.trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains(':') {
+        return None;
+    }
+    if has_parent_escape(Path::new(trimmed)) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn strip_toml_value(raw: &str) -> Option<String> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut end = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => {
+                end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let val = raw[..end].trim();
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        return Some(val[1..val.len() - 1].to_string());
+    }
+    None
+}
+
+pub fn load_coop_config(workspace_root: &Path) -> CoopConfig {
+    let mut cfg = CoopConfig::default();
+    let manifest_path = workspace_root.join(".coop.toml");
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return cfg;
+    };
+    cfg.present = true;
+    let mut section = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_low = key.trim().to_ascii_lowercase();
+        let Some(val) = strip_toml_value(rest).and_then(|s| sanitize_coop_rel_path(&s)) else {
+            continue;
+        };
+        match (section.as_str(), key_low.as_str()) {
+            ("", "vault") => cfg.vault = val,
+            ("paths", "home") => cfg.home = val,
+            ("paths", "decisions") => cfg.decisions = val,
+            ("paths", "decisions_index") => cfg.decisions_index = val,
+            ("paths", "archive") => cfg.archive = val,
+            ("paths", "roadmap") => cfg.roadmap = val,
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Classify a workspace-relative Markdown path AFTER stripping the vault root prefix
+/// so `planning/` never causes every note inside it to be labeled as a Plan.
+pub fn classify_vault_note_kind(rel_from_ws: &str, coop: &CoopConfig) -> &'static str {
+    let norm = rel_from_ws.replace('\\', "/");
+    let low = norm.to_ascii_lowercase();
+    let vault_prefix = format!("{}/", coop.vault.trim_end_matches('/').to_ascii_lowercase());
+    let vault_rel = low.strip_prefix(&vault_prefix).unwrap_or(&low);
+
+    let file_name = vault_rel.rsplit('/').next().unwrap_or(vault_rel);
+    let decisions_dir = coop.decisions.trim_end_matches('/').to_ascii_lowercase();
+    let decisions_idx = coop.decisions_index.to_ascii_lowercase();
+    let archive_dir = coop.archive.trim_end_matches('/').to_ascii_lowercase();
+    let home_rel = coop.home.to_ascii_lowercase();
+    let roadmap_rel = coop.roadmap.to_ascii_lowercase();
+
+    if vault_rel == home_rel || file_name == home_rel {
+        return "repo_doc";
+    }
+    if vault_rel == format!("{archive_dir}/") || vault_rel.starts_with(&format!("{archive_dir}/")) {
+        return "repo_doc";
+    }
+    if vault_rel == decisions_idx
+        || vault_rel.starts_with(&format!("{decisions_dir}/"))
+        || vault_rel.contains("/decisions/")
+        || vault_rel.starts_with("decisions/")
+        || file_name.starts_with("adr-")
+        || file_name.contains("-adr-")
+    {
+        return "decision";
+    }
+    if vault_rel.starts_with("handoffs/")
+        || vault_rel.contains("/handoffs/")
+        || file_name.starts_with("handoff-")
+    {
+        return "handoff";
+    }
+    if vault_rel == roadmap_rel
+        || file_name == roadmap_rel
+        || vault_rel.starts_with("roadmap/")
+        || vault_rel.contains("/roadmap/")
+        || file_name.contains("roadmap")
+        || (low.starts_with(&vault_prefix) && file_name.contains("plan"))
+    {
+        return "plan";
+    }
+    "repo_doc"
+}
+
+/// Extract ordinary relative Markdown link targets `[label](path/to/note.md)` outside fenced code blocks.
+pub fn extract_relative_md_links(markdown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find("](") {
+            let after = &rest[open + 2..];
+            let Some(close) = after.find(')') else {
+                break;
+            };
+            let raw = after[..close].trim();
+            rest = &after[close + 1..];
+            if raw.is_empty()
+                || raw.starts_with('#')
+                || raw.contains("://")
+                || raw.starts_with("mailto:")
+            {
+                continue;
+            }
+            let target = raw.split('#').next().unwrap_or(raw).trim();
+            if target.to_ascii_lowercase().ends_with(".md")
+                && !out.iter().any(|x| x == target)
+            {
+                out.push(target.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Prioritized, deterministic workspace Markdown scanner:
+/// 1. Vault key docs (`Home.md`, `Decisions.md`, `Roadmap.md`, `Guide.md`, `Open-Questions.md`)
+/// 2. Live vault subdirs (`decisions/`, `architecture/`, `roadmap/`, `handoffs/`, `research/`, `specs/`, etc.)
+/// 3. Root docs & `docs/`
+/// 4. Vault `archive/` & `templates/` (lowest priority so retired notes never crowd out live docs)
+/// Skips all dot-directories (`.git`, `.agents`, `.claude`, `.codex`, `.obsidian`, ...).
 pub fn scan_workspace_markdown(workspace_root: &Path, max_files: usize) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    fn walk(dir: &Path, depth: usize, max_depth: usize, max_files: usize, out: &mut Vec<PathBuf>) {
-        if depth > max_depth || out.len() >= max_files {
+    if !workspace_root.is_dir() || max_files == 0 {
+        return Vec::new();
+    }
+    let coop = load_coop_config(workspace_root);
+    let vault_root = workspace_root.join(&coop.vault);
+    let mut tier0: Vec<PathBuf> = Vec::new();
+    let mut tier1: Vec<PathBuf> = Vec::new();
+    let mut tier2: Vec<PathBuf> = Vec::new();
+    let mut tier3: Vec<PathBuf> = Vec::new();
+
+    fn walk_collect(
+        dir: &Path,
+        ws_root: &Path,
+        vault_root: &Path,
+        coop: &CoopConfig,
+        depth: usize,
+        max_depth: usize,
+        tier0: &mut Vec<PathBuf>,
+        tier1: &mut Vec<PathBuf>,
+        tier2: &mut Vec<PathBuf>,
+        tier3: &mut Vec<PathBuf>,
+    ) {
+        if depth > max_depth {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else {
@@ -670,34 +901,86 @@ pub fn scan_workspace_markdown(workspace_root: &Path, max_files: usize) -> Vec<P
         };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
-        let mut subdirs = Vec::new();
+        let archive_low = coop.archive.trim_end_matches('/').to_ascii_lowercase();
+        let home_low = coop.home.to_ascii_lowercase();
+        let dec_idx_low = coop.decisions_index.to_ascii_lowercase();
+        let roadmap_low = coop.roadmap.to_ascii_lowercase();
+
         for p in entries {
-            if out.len() >= max_files {
-                break;
-            }
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let low = name.to_ascii_lowercase();
-            if p.is_file() && low.ends_with(".md") {
-                out.push(p);
-            } else if p.is_dir()
-                && !matches!(
-                    low.as_str(),
-                    ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | "dist" | "build"
-                )
-            {
-                subdirs.push(p);
+            if p.is_dir() {
+                if !is_ignored_dir(name) {
+                    walk_collect(
+                        &p, ws_root, vault_root, coop, depth + 1, max_depth,
+                        tier0, tier1, tier2, tier3,
+                    );
+                }
+                continue;
+            }
+            if !p.is_file() || !name.to_ascii_lowercase().ends_with(".md") {
+                continue;
+            }
+            if p.starts_with(vault_root) {
+                let rel_v = p
+                    .strip_prefix(vault_root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_archived = rel_v == archive_low
+                    || rel_v.starts_with(&format!("{archive_low}/"))
+                    || rel_v.starts_with("99-archive/")
+                    || rel_v.starts_with("templates/")
+                    || rel_v.starts_with("05-templates/");
+                let is_lobby = rel_v == home_low
+                    || rel_v == dec_idx_low
+                    || rel_v == roadmap_low
+                    || rel_v == "guide.md"
+                    || rel_v == "open-questions.md"
+                    || rel_v == "00-home.md";
+                if is_archived {
+                    tier3.push(p);
+                } else if is_lobby {
+                    tier0.push(p);
+                } else {
+                    tier1.push(p);
+                }
+            } else {
+                tier2.push(p);
             }
         }
-        for sub in subdirs {
-            walk(&sub, depth + 1, max_depth, max_files, out);
+    }
+
+    walk_collect(
+        workspace_root,
+        workspace_root,
+        &vault_root,
+        &coop,
+        0,
+        6,
+        &mut tier0,
+        &mut tier1,
+        &mut tier2,
+        &mut tier3,
+    );
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in tier0
+        .into_iter()
+        .chain(tier1)
+        .chain(tier2)
+        .chain(tier3)
+    {
+        if out.len() >= max_files {
+            break;
+        }
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
         }
     }
-    if workspace_root.is_dir() {
-        walk(workspace_root, 0, 4, max_files, &mut found);
-    }
-    found
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -1409,5 +1692,50 @@ mod tests {
             blocks.iter().any(|b| matches!(b, MdBlock::Embed { target, anchor: Some(a), .. } if target == "Waveguide-Clamp" && a == "Change")),
             "expected standalone ![[Note#Heading]] embed block, got {blocks:?}"
         );
+    }
+
+    #[test]
+    fn coop_scanner_skips_dotfiles_deprioritizes_archive_and_classifies_after_vault_prefix() {
+        let tmp = std::env::temp_dir().join("sift_watch_coop_scan_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".agents/skills/demo")).unwrap();
+        fs::write(tmp.join(".agents/skills/demo/SKILL.md"), "# Skill").unwrap();
+        fs::create_dir_all(tmp.join("planning/archive")).unwrap();
+        fs::write(tmp.join("planning/archive/old-note.md"), "# Old").unwrap();
+        fs::create_dir_all(tmp.join("planning/decisions")).unwrap();
+        fs::write(tmp.join("planning/decisions/keep-read-only.md"), "# Decision").unwrap();
+        fs::create_dir_all(tmp.join("planning/research")).unwrap();
+        fs::write(tmp.join("planning/research/audio.md"), "# Research").unwrap();
+        fs::write(tmp.join("planning/Home.md"), "# Home\nSee [Dec](decisions/keep-read-only.md)\n```\n[Skip](bad.md)\n```\n").unwrap();
+        fs::write(tmp.join("planning/Decisions.md"), "# Decisions").unwrap();
+        fs::write(tmp.join("planning/Roadmap.md"), "# Roadmap").unwrap();
+        fs::write(tmp.join(".coop.toml"), "version = 1\nvault = \"planning\"\nsift = true\n").unwrap();
+
+        let coop = load_coop_config(&tmp);
+        assert!(coop.present);
+        assert_eq!(coop.vault, "planning");
+
+        assert_eq!(classify_vault_note_kind("planning/Home.md", &coop), "repo_doc");
+        assert_eq!(classify_vault_note_kind("planning/research/audio.md", &coop), "repo_doc");
+        assert_eq!(classify_vault_note_kind("planning/decisions/keep-read-only.md", &coop), "decision");
+        assert_eq!(classify_vault_note_kind("planning/Decisions.md", &coop), "decision");
+        assert_eq!(classify_vault_note_kind("planning/Roadmap.md", &coop), "plan");
+        assert_eq!(classify_vault_note_kind("planning/handoffs/feat.md", &coop), "handoff");
+
+        let scanned = scan_workspace_markdown(&tmp, 5);
+        let rels: Vec<String> = scanned
+            .iter()
+            .map(|p| p.strip_prefix(&tmp).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(!rels.iter().any(|r| r.starts_with(".agents/")), "dotfiles must be skipped: {rels:?}");
+        assert!(rels.iter().any(|r| r == "planning/Home.md"), "Home.md must be prioritized: {rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("archive/")), "archive/ must not crowd out live docs: {rels:?}");
+
+        let rel_links = extract_relative_md_links(
+            "See [Dec](decisions/keep-read-only.md#top) and [Web](https://example.com/a.md)\n```\n[Skip](bad.md)\n```\n",
+        );
+        assert_eq!(rel_links, vec!["decisions/keep-read-only.md"]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

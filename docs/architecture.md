@@ -10,7 +10,7 @@ Sift is a local-first, vendor-independent Model Context Protocol (MCP) collabora
 
 ## Layering & Decoupling
 
-1. **Storage Layer (`sift.db`, `sift.migrations`)**: Transactional SQLite WAL store with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, configurable `busy_timeout`, `BEGIN IMMEDIATE` write retry with exponential backoff + jitter, and versioned SQL migrations (`001`–`007`, including shared read-time temporal views `v_workspace_activity`, `v_task_temporal`, and `v_thread_temporal`).
+1. **Storage Layer (`sift.db`, `sift.migrations`)**: Transactional SQLite WAL store with `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, configurable `busy_timeout`, `BEGIN IMMEDIATE` write retry with exponential backoff + jitter, and versioned SQL migrations (`001`–`008`, including shared read-time temporal views `v_workspace_activity`, `v_task_temporal`, and `v_thread_temporal`).
 2. **Domain Layer (`sift.service.SiftService`)**: Pure Python + Pydantic v2 business logic decoupled from MCP, Typer, Rich, and worker orchestration. Future frontends (such as a local web UI) can consume `SiftService` directly.
 3. **Transport Layer (`sift.mcp_server`)**: Thin FastMCP stdio adapter (60 tools) strictly binding `--agent <id>`, resolving workspaces (pinned or multi-workspace with MCP `roots/list`), and returning uniform `{"ok": true/false, ...}` JSON envelopes while logging strictly to `stderr` / log file.
 4. **Catalog Layer (`sift.catalog.ModelCatalogService`)**: Passive local discovery for Claude (`~/.claude/cache/model-catalog/*.json`), Codex (`~/.codex/models_cache.json`), and Antigravity (`antigravity_models_cache.json`, refreshed on demand via `sift models sync`), preserving researched capability profiles across re-syncs.

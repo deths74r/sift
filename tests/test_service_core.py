@@ -120,6 +120,57 @@ def test_file_lease_conflict_traversal_and_ttl_recovery(sift_env):
     assert svc.list_file_leases(ws=ws, active_only=True)["leases"] == []
 
 
+def test_file_leases_enforce_session_ownership_and_per_worktree_isolation(sift_env, tmp_path):
+    svc = sift_env["service"]
+    ws = sift_env["ws"]
+    wt_a = str(tmp_path / "wt-alpha")
+    wt_b = str(tmp_path / "wt-beta")
+
+    # Same agent, two different sessions in the SAME worktree must conflict on acquire, renew, release!
+    l_a = svc.acquire_file_lease(
+        ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_a", worktree_path=wt_a
+    )
+    assert l_a.session_id == "ses_a"
+
+    with pytest.raises(SiftError) as exc_acq:
+        svc.acquire_file_lease(
+            ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_b", worktree_path=wt_a
+        )
+    assert exc_acq.value.code == ErrorCode.LEASE_CONFLICT
+
+    with pytest.raises(SiftError) as exc_ren:
+        svc.renew_file_lease(
+            ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_b", worktree_path=wt_a
+        )
+    assert exc_ren.value.code == ErrorCode.AUTHORIZATION_ERROR
+
+    with pytest.raises(SiftError) as exc_rel:
+        svc.release_file_lease(
+            ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_b", worktree_path=wt_a
+        )
+    assert exc_rel.value.code == ErrorCode.AUTHORIZATION_ERROR
+
+    # Same agent in a DIFFERENT Git worktree can lease the same relative path concurrently!
+    l_b = svc.acquire_file_lease(
+        ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_b", worktree_path=wt_b
+    )
+    assert l_b.id != l_a.id
+    assert l_b.worktree_key != l_a.worktree_key
+
+    # Each session can renew and release only its own worktree lease
+    renewed_a = svc.renew_file_lease(
+        ws=ws, owner="opencode", file_path="src/shared.py", ttl_seconds=600, session_id="ses_a", worktree_path=wt_a
+    )
+    assert renewed_a.id == l_a.id
+    assert svc.release_file_lease(
+        ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_a", worktree_path=wt_a
+    )["released"] is True
+    assert svc.release_file_lease(
+        ws=ws, owner="opencode", file_path="src/shared.py", session_id="ses_b", worktree_path=wt_b
+    )["released"] is True
+    assert svc.list_file_leases(ws=ws, active_only=True)["leases"] == []
+
+
 def test_blind_independent_review_sealing_across_all_retrieval_tools(sift_env):
     svc = sift_env["service"]
     ws = sift_env["ws"]

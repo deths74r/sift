@@ -563,27 +563,45 @@ impl TransitLoomApp {
                 .map(|n| n.markdown.clone())
                 .unwrap_or_default()
         };
-        let disk_info = self
-            .graph
-            .note(&self.active_note_id)
-            .map(|n| (n.is_writable_repo_doc, n.disk_path.clone(), n.slug.clone()));
-        let g_mut = Arc::make_mut(&mut self.graph);
-        if let Some(n) = g_mut.note_mut(&self.active_note_id) {
-            n.markdown = updated.clone();
-        }
-        g_mut.rebuild_link_index();
+        let disk_info = self.graph.note(&self.active_note_id).map(|n| {
+            (
+                n.is_writable_repo_doc,
+                n.disk_path.clone(),
+                n.disk_fingerprint,
+                n.slug.clone(),
+            )
+        });
 
         match disk_info {
-            Some((true, Some(path), slug)) => match save_repo_markdown(&path, &updated) {
-                Ok(()) => {
-                    self.edit_dirty = false;
-                    self.show_toast(format!("Saved {slug}"), cx);
+            Some((true, Some(path), expected_fp, slug)) => {
+                match save_repo_markdown(&path, &updated, expected_fp) {
+                    Ok(new_fp) => {
+                        let g_mut = Arc::make_mut(&mut self.graph);
+                        if let Some(n) = g_mut.note_mut(&self.active_note_id) {
+                            n.markdown = updated;
+                            n.disk_fingerprint = Some(new_fp);
+                        }
+                        g_mut.rebuild_link_index();
+                        self.edit_dirty = false;
+                        self.show_toast(format!("Saved {slug}"), cx);
+                    }
+                    Err(err) => {
+                        // Keep edit_dirty = true and do not overwrite in-memory/disk state on conflict!
+                        self.show_toast(err, cx);
+                    }
                 }
-                Err(err) => self.show_toast(err, cx),
-            },
+            }
             _ => {
+                let g_mut = Arc::make_mut(&mut self.graph);
+                if let Some(n) = g_mut.note_mut(&self.active_note_id) {
+                    n.markdown = updated;
+                }
+                g_mut.rebuild_link_index();
                 self.edit_dirty = false;
-                self.show_toast("Updated in scratchpad preview (Sift records stay read-only)".into(), cx);
+                self.show_toast(
+                    "Updated in scratchpad preview (Sift records stay read-only)".into(),
+                    cx,
+                );
             }
         }
     }

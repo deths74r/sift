@@ -1,6 +1,6 @@
 # Sift Multi-Agent Collaboration Rules (OpenCode CLI & Desktop)
 
-When the `sift` MCP server is connected (skip Sift MCP calls when executing inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`):
+When the `sift` MCP server is connected (skip Sift MCP calls when executing inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`, or when the repository's `.coop.toml` sets `sift = false`):
 
 1. **Workspace Scoping & Session Start**
    - Always pass the active repository root path in `workspace` (e.g. `workspace="/path/to/repo"`) so Sift state stays cleanly isolated to the active project across both OpenCode CLI and OpenCode Desktop.

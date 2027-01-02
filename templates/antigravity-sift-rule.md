@@ -5,7 +5,7 @@ description: Multi-agent collaboration workflow using the local Sift MCP server.
 
 # Sift Collaboration Rule (Antigravity)
 
-When the `sift` MCP server is available in this workspace (skip Sift MCP calls when running inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`):
+When the `sift` MCP server is available in this workspace (skip Sift MCP calls when running inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`, or when the repository's `.coop.toml` sets `sift = false`):
 
 - Pass the active repository path in `workspace` (or rely on MCP roots) so all Sift state stays isolated to the current project.
 - At session start (or after context compaction), call `get_briefing` to orient in one call (includes live `peer_consultation` options), and call `get_latest_handoff(mark_picked_up=True)` if picking up a handoff from another agent or OS boot.

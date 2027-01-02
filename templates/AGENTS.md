@@ -1,6 +1,6 @@
 # Sift Multi-Agent Collaboration Rules (`AGENTS.md`)
 
-When working in this repository with the `sift` MCP server connected (skip Sift MCP calls when executing inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`):
+When working in this repository with the `sift` MCP server connected (skip Sift MCP calls when executing inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`, or when the repository's `.coop.toml` sets `sift = false`):
 
 1. **Workspace Scoping & Start of Session**
    - Pass the active repository root path in `workspace` (e.g. `workspace="/path/to/repo"`, or rely on MCP roots in pinned single-workspace mode) so Sift state stays isolated to the active project.

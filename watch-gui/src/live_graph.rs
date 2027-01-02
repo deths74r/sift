@@ -21,12 +21,14 @@ use std::os::windows::process::CommandExt;
 
 use rusqlite::{Connection, OpenFlags, params};
 
-use crate::docs::scan_workspace_markdown;
+use crate::docs::{
+    DEFAULT_VAULT_SCAN_LIMIT, classify_vault_note_kind, load_coop_config, scan_workspace_markdown,
+};
 use crate::graph::{
     ConsultArchOverlay, EdgeKind, FoldedCommit, FoldedRunOverlay, GraphEdge, HandoffGateOverlay,
     NoteKind, PivotZoneOverlay, ProjectGraph, ProvenanceTier, ReadinessSummary, SettledStrand,
     StageColumn, Station, StationKind, Strand, StrandKind, StrandStatus, VaultNote, VoiceEntry,
-    trunc_ellipsis,
+    compute_bytes_fingerprint, trunc_ellipsis,
 };
 use crate::model::{
     ActorKey, DiffLineKind, Tone, WatchSnapshot, parse_unified_diff, short_ts,
@@ -57,6 +59,7 @@ pub struct DbHandoff {
     pub machine_label: String,
     pub title: String,
     pub summary: String,
+    pub needs_human: Option<String>,
     pub git_branch: Option<String>,
     pub git_commit_sha: Option<String>,
     pub files_touched: Vec<String>,
@@ -337,16 +340,34 @@ pub fn load_db_facts(db_path: &Path, workspace_id: &str) -> DbFacts {
     let _ = conn.busy_timeout(Duration::from_millis(2000));
 
     // All handoffs (chronological) — including picked_up so OS transitions are visible!
-    if let Ok(mut stmt) = conn.prepare(
+    // Check if migration 008 `needs_human` column exists so older v7 databases remain readable.
+    let has_needs_human = conn
+        .prepare("PRAGMA table_info(handoffs)")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.flatten().any(|col| col == "needs_human"))
+        })
+        .unwrap_or(false);
+    let handoff_sql = if has_needs_human {
         "SELECT id, COALESCE(created_by,''), COALESCE(source_os,''), COALESCE(machine_label,''),
-                COALESCE(title,''), COALESCE(summary,''), git_branch, git_commit_sha,
+                COALESCE(title,''), COALESCE(summary,''), needs_human, git_branch, git_commit_sha,
                 files_touched_json, blockers_json, next_steps_json, COALESCE(status,''), COALESCE(created_at,'')
          FROM handoffs
          WHERE workspace_id = ?1
-         ORDER BY created_at ASC",
-    ) {
+         ORDER BY created_at ASC"
+    } else {
+        "SELECT id, COALESCE(created_by,''), COALESCE(source_os,''), COALESCE(machine_label,''),
+                COALESCE(title,''), COALESCE(summary,''), NULL, git_branch, git_commit_sha,
+                files_touched_json, blockers_json, next_steps_json, COALESCE(status,''), COALESCE(created_at,'')
+         FROM handoffs
+         WHERE workspace_id = ?1
+         ORDER BY created_at ASC"
+    };
+    if let Ok(mut stmt) = conn.prepare(handoff_sql) {
         if let Ok(rows) = stmt.query_map(params![workspace_id], |r| {
-            let created_at: String = r.get(12)?;
+            let created_at: String = r.get(13)?;
             Ok(DbHandoff {
                 id: r.get(0)?,
                 created_by: r.get(1)?,
@@ -354,12 +375,13 @@ pub fn load_db_facts(db_path: &Path, workspace_id: &str) -> DbFacts {
                 machine_label: r.get(3)?,
                 title: r.get(4)?,
                 summary: r.get(5)?,
-                git_branch: r.get(6)?,
-                git_commit_sha: r.get(7)?,
-                files_touched: parse_json_strings(r.get(8)?),
-                blockers: parse_json_strings(r.get(9)?),
-                next_steps: parse_json_strings(r.get(10)?),
-                status: r.get(11)?,
+                needs_human: r.get(6)?,
+                git_branch: r.get(7)?,
+                git_commit_sha: r.get(8)?,
+                files_touched: parse_json_strings(r.get(9)?),
+                blockers: parse_json_strings(r.get(10)?),
+                next_steps: parse_json_strings(r.get(11)?),
+                status: r.get(12)?,
                 ts_unix: parse_iso_unix(&created_at),
                 created_at,
             })
@@ -1531,6 +1553,7 @@ pub fn build_live_graph_from_facts(
             proof_tiers: vec!["Git DAG".into(), "DB SHA".into()],
             cli_command: format!("git -C {} show --stat {}", ws_path.display(), commit.short_sha),
             disk_path: None,
+            disk_fingerprint: None,
             is_writable_repo_doc: false,
             is_ghost: false,
             is_virtual_compare: false,
@@ -1608,6 +1631,11 @@ pub fn build_live_graph_from_facts(
                     h.status,
                     trunc_ellipsis(&h.summary, 140)
                 ));
+                if let Some(ref nh) = h.needs_human {
+                    if !nh.trim().is_empty() {
+                        hmd.push_str(&format!("  - **Needs from you:** {}\n", nh.trim()));
+                    }
+                }
             }
             if let Some(ref at_sha) = tr.at_sha {
                 if let Some(c) = git.commits.get(at_sha) {
@@ -1655,6 +1683,7 @@ pub fn build_live_graph_from_facts(
                 proof_tiers: vec!["DB SHA".into(), "Git DAG".into()],
                 cli_command: format!("sift status --workspace {}", ws_path.display()),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -1803,6 +1832,7 @@ pub fn build_live_graph_from_facts(
                 proof_tiers: vec!["Git DAG".into()],
                 cli_command: format!("git -C {} show --stat {}", ws_path.display(), tip_c.short_sha),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -2048,6 +2078,7 @@ pub fn build_live_graph_from_facts(
                 proof_tiers: vec!["Git DAG".into(), "DB SHA".into()],
                 cli_command: format!("git -C {} log --oneline {}..{}", ws_path.display(), default_branch_name, br.name),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -2289,6 +2320,7 @@ pub fn build_live_graph_from_facts(
             proof_tiers: vec!["DB SHA".into(), "Git DAG".into()],
             cli_command: cli_cmd,
             disk_path: None,
+            disk_fingerprint: None,
             is_writable_repo_doc: false,
             is_ghost: false,
             is_virtual_compare: false,
@@ -2403,6 +2435,7 @@ pub fn build_live_graph_from_facts(
             proof_tiers: vec!["DB SHA".into()],
             cli_command: format!("sift status --workspace {}", ws_path.display()),
             disk_path: None,
+            disk_fingerprint: None,
             is_writable_repo_doc: false,
             is_ghost: false,
             is_virtual_compare: false,
@@ -2547,6 +2580,7 @@ pub fn build_live_graph_from_facts(
                 proof_tiers: vec!["DB SHA".into()],
                 cli_command: format!("sift status --workspace {}", ws_path.display()),
                 disk_path: None,
+                disk_fingerprint: None,
                 is_writable_repo_doc: false,
                 is_ghost: false,
                 is_virtual_compare: false,
@@ -2598,10 +2632,18 @@ pub fn build_live_graph_from_facts(
         String::new()
     };
 
-    // Index up to 24 real workspace Markdown docs (`planning/`, `ADR-*.md`, `README.md`) as editable Vault notes!
-    let repo_docs = scan_workspace_markdown(&ws_path, 24);
+    // Index real workspace Markdown docs prioritized by `.coop.toml` / `planning/` (live docs before archive/).
+    let coop = load_coop_config(&ws_path);
+    let repo_docs = scan_workspace_markdown(&ws_path, DEFAULT_VAULT_SCAN_LIMIT);
     let fallback_strand = strands.first().map(|s| s.id.clone()).unwrap_or_default();
     let fallback_station = stations.first().map(|s| s.id.clone()).unwrap_or_default();
+    let mut coop_home_note_id: Option<String> = None;
+    let expected_home_rel = format!(
+        "{}/{}",
+        coop.vault.trim_end_matches('/'),
+        coop.home.trim_start_matches('/')
+    )
+    .to_ascii_lowercase();
     for p in repo_docs {
         let Ok(raw_text) = fs::read_to_string(&p) else {
             continue;
@@ -2617,19 +2659,21 @@ pub fn build_live_graph_from_facts(
             .to_string();
         let stem = file_name.trim_end_matches(".md").to_string();
         let id = format!("doc:{rel}");
+        if coop.present && rel.to_ascii_lowercase() == expected_home_rel {
+            coop_home_note_id = Some(id.clone());
+        }
         let title = raw_text
             .lines()
             .find_map(|l| l.strip_prefix("# ").map(|h| h.trim().to_string()))
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| stem.clone());
-        let low = rel.to_ascii_lowercase();
-        let kind = if low.contains("roadmap") || low.contains("plan") {
-            NoteKind::Plan
-        } else if low.contains("adr") || low.contains("decision") {
-            NoteKind::Decision
-        } else {
-            NoteKind::RepoDoc
+        let kind = match classify_vault_note_kind(&rel, &coop) {
+            "plan" => NoteKind::Plan,
+            "decision" => NoteKind::Decision,
+            "handoff" => NoteKind::Handoff,
+            _ => NoteKind::RepoDoc,
         };
+        let disk_fp = compute_bytes_fingerprint(raw_text.as_bytes());
         notes.push(VaultNote {
             id,
             slug: file_name,
@@ -2665,6 +2709,7 @@ pub fn build_live_graph_from_facts(
             proof_tiers: vec!["Markdown Ref".into()],
             cli_command: format!("$EDITOR {}", p.display()),
             disk_path: Some(p),
+            disk_fingerprint: Some(disk_fp),
             is_writable_repo_doc: true,
             is_ghost: false,
             is_virtual_compare: false,
@@ -2838,7 +2883,9 @@ pub fn build_live_graph_from_facts(
         needs_you_count,
     );
 
-    let default_note_id = if !needs_you_note_id.is_empty() {
+    let default_note_id = if let Some(home_id) = coop_home_note_id {
+        home_id
+    } else if !needs_you_note_id.is_empty() {
         needs_you_note_id.clone()
     } else if let Some(s) = strands.first() {
         s.primary_note_id.clone()
@@ -2994,6 +3041,7 @@ fn build_db_only_graph(
             proof_tiers: vec!["DB SHA".into()],
             cli_command: format!("sift status --workspace {}", ws_path.display()),
             disk_path: None,
+            disk_fingerprint: None,
             is_writable_repo_doc: false,
             is_ghost: false,
             is_virtual_compare: false,
@@ -3135,13 +3183,13 @@ mod tests {
         db.handoffs = vec![
             DbHandoff {
                 id: "ho1".into(), created_by: "codex".into(), source_os: "windows".into(), machine_label: "windows-11".into(),
-                title: "Win 11 checkpoint".into(), summary: "Done on Win 11".into(), git_branch: Some("main".into()),
+                title: "Win 11 checkpoint".into(), summary: "Done on Win 11".into(), needs_human: None, git_branch: Some("main".into()),
                 git_commit_sha: Some("9917a64000".into()), files_touched: vec![], blockers: vec![], next_steps: vec![],
                 status: "picked_up".into(), created_at: "2027-01-01T20:00:00Z".into(), ts_unix: 1500,
             },
             DbHandoff {
                 id: "ho2".into(), created_by: "codex".into(), source_os: "linux".into(), machine_label: "fedora-45".into(),
-                title: "Fedora pickup".into(), summary: "Validating on Fedora".into(), git_branch: Some("fix/m7-fedora".into()),
+                title: "Fedora pickup".into(), summary: "Validating on Fedora".into(), needs_human: None, git_branch: Some("fix/m7-fedora".into()),
                 git_commit_sha: Some("9917a64000".into()), files_touched: vec![], blockers: vec![], next_steps: vec!["Run soak".into()],
                 status: "open".into(), created_at: "2027-01-01T22:00:00Z".into(), ts_unix: 1600,
             },

@@ -205,9 +205,13 @@ def cmd_briefing(
         ]
         ho = d.get("latest_handoff")
         if ho is not None:
+            extra = c.get("other_open_handoffs_count", 0)
+            extra_s = f" (+{extra} other open)" if extra else ""
             lines.append(
-                f"Latest handoff: [green]{ho.id}[/green] — {ho.title} (from {ho.created_by}, branch={ho.git_branch or 'n/a'})"
+                f"Latest handoff: [green]{ho.id}[/green] — {ho.title} (from {ho.created_by}, branch={ho.git_branch or 'n/a'}){extra_s}"
             )
+            if getattr(ho, "needs_human", None):
+                lines.append(f"  [yellow]Needs from you:[/yellow] {ho.needs_human}")
         if d["project_context"].get("summary"):
             lines.append(f"Context: {d['project_context']['summary'][:160]}")
         console.print(Panel("\n".join(lines), title="Sift Briefing"))
@@ -363,6 +367,8 @@ def cmd_handoffs_list(
 def cmd_handoffs_latest(
     ctx: typer.Context,
     target: str | None = typer.Option(None, "--target", help="Target agent (defaults to human admin)."),
+    handoff_id: str | None = typer.Option(None, "--id", help="Fetch a specific handoff ID."),
+    branch: str | None = typer.Option(None, "--branch", help="Prefer open handoffs from this git branch."),
     include_picked_up: bool = typer.Option(False, "--include-picked-up"),
     pickup: bool = typer.Option(False, "--pickup", help="Mark the handoff as picked up."),
 ) -> None:
@@ -374,6 +380,8 @@ def cmd_handoffs_latest(
         cli.resolved_workspace(),
         actor=actor,
         target_agent=actor,
+        handoff_id=handoff_id,
+        git_branch=branch,
         include_picked_up=include_picked_up,
         mark_picked_up=pickup,
     )
@@ -388,6 +396,8 @@ def cmd_handoffs_latest(
             "",
             h.summary,
         ]
+        if h.needs_human:
+            lines.append(f"\n[yellow]Needs from you:[/yellow] {h.needs_human}")
         if h.files_touched:
             lines.append("\nFiles touched: " + ", ".join(h.files_touched))
         if h.blockers:
@@ -403,7 +413,8 @@ def cmd_handoffs_latest(
 def cmd_handoffs_create(
     ctx: typer.Context,
     title: str = typer.Option(..., "--title", "-t"),
-    summary: str = typer.Option(..., "--summary", "-s"),
+    summary: str = typer.Option(..., "--summary", "-s", help="Plain-English outcome summary (no naked IDs)."),
+    needs_human: str | None = typer.Option(None, "--needs-human", help="One concrete decision or action needed from the human."),
     target: str | None = typer.Option(None, "--target", help="Target agent (antigravity|claude|codex|opencode|any)."),
     next_step: list[str] = typer.Option([], "--next-step", help="Repeatable next step."),
     blocker: list[str] = typer.Option([], "--blocker", help="Repeatable blocker."),
@@ -418,6 +429,7 @@ def cmd_handoffs_create(
             actor=svc.config.human_admin_id,
             title=title,
             summary=summary,
+            needs_human=needs_human,
             target_agent=target,
             files_touched=file_touched or None,
             blockers=blocker or None,
