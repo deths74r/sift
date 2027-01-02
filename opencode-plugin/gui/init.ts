@@ -60,6 +60,13 @@ export default plugin.defineWindow((ctx) => {
 
   async function refresh(cwd: string): Promise<void> {
     if (!cwd || loading) return
+    if (cwd !== lastCwd) {
+      activeNotePath = null
+      activeNoteTitle = ""
+      activeNoteMarkdown = ""
+      lastBrief = null
+      lastCheck = null
+    }
     lastCwd = cwd
     loading = true
     statusLine = "Refreshing…"
@@ -69,6 +76,7 @@ export default plugin.defineWindow((ctx) => {
         runReadOnlyJson(Process, "sift", ["--workspace", cwd, "--json", "briefing", "--agent", "opencode"], cwd),
         runReadOnlyJson(Process, "coop", ["check", "--repo", cwd, "--json"], cwd),
       ])
+      if (cwd !== lastCwd) return
       lastBrief = briefRes.data?.ok === true ? (briefRes.data.data as JsonRecord) : null
       lastCheck = checkRes.data
       const errs = [briefRes.err, checkRes.err].filter(Boolean)
@@ -108,6 +116,7 @@ export default plugin.defineWindow((ctx) => {
     }
 
     const found = await readFirstMatch(cwd, candidates)
+    if (cwd !== lastCwd) return
     if (found) {
       activeNotePath = found.path
       activeNoteTitle = found.path.split("/").pop() ?? found.path
@@ -277,6 +286,13 @@ export default plugin.defineWindow((ctx) => {
         }
         if (docButtons.length > 0) {
           children.push(ui.row({ w: "full", gap: 6 }, docButtons))
+        } else if (lastBrief && canonical.manifest_present === false) {
+          children.push(
+            ui.text("No .coop.toml in this repo yet — run coop init or coop-align to pin canonical docs.", {
+              size: 12,
+              color: "text-weak",
+            }),
+          )
         }
 
         if (activeNotePath && activeNoteMarkdown) {
