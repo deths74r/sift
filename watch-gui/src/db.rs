@@ -1326,12 +1326,13 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
         }
     }
 
-    // Review submissions (redaction happens strictly when building UI nodes if review is sealed!)
+    // Review submissions (load newest 200 then reverse chronologically so active reviews never drop after 100 rows;
+    // redaction happens strictly when building UI nodes if review is sealed!)
     let mut submissions = Vec::new();
     {
         let sql = format!(
             "SELECT review_request_id, reviewer, verdict, severity, summary, file_refs_json, confidence, updated_at \
-             FROM review_submissions {} ORDER BY updated_at ASC LIMIT 100",
+             FROM review_submissions {} ORDER BY updated_at DESC LIMIT 200",
             ws_clause("workspace_id")
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -1357,6 +1358,7 @@ fn query_raw_tables(db_path: &Path, selected_workspace_filter: Option<&str>) -> 
                 submissions.extend(rows.flatten());
             }
         }
+        submissions.reverse();
     }
 
     // Open objections

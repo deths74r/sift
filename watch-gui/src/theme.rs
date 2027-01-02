@@ -168,15 +168,15 @@ impl ThemePalette {
     ) -> Self {
         Self {
             is_light: true,
-            chassis: 0xECEEF1,
-            panel: 0xFCFCFD,
-            well: 0xE3E6EA,
-            drawer: 0xF5F6F8,
-            row_bg: 0xF6F7F9,
+            chassis: 0xF5F6F8,
+            panel: 0xFFFFFF,
+            well: 0xE3E7EE,
+            drawer: 0xECEFF4,
+            row_bg: 0xF6F8FB,
             btn_bg: 0xF0F2F5,
             btn_hover: 0xE4E8ED,
-            border: 0xCDD2D9,
-            border_dim: 0xE0E3E8,
+            border: 0xCBD1DA,
+            border_dim: 0xD8DEE6,
             border_hi: 0x9EA6B1,
             fg: 0x15181D,
             dim: 0x414853,
@@ -265,6 +265,69 @@ impl ThemePalette {
     pub fn swatches(&self) -> [u32; 5] {
         [self.panel, self.amber, self.cyan, self.green, self.alert]
     }
+
+    /// Semantic map & Obsidian vault roles so views never request raw hues directly.
+    pub const fn map_roles(&self) -> MapRoles {
+        if self.is_light {
+            MapRoles {
+                needs_you: 0xC2410C,
+                now: self.cyan,
+                pivot: 0xB47B00,
+                mainline: self.teal,
+                worktree: 0xB83B5E,
+                consult: self.violet,
+                retired: self.faint,
+                forecast: self.dim,
+                highlight_bg: 0xFEF3C7,
+                highlight_fg: 0x1E293B,
+                code_bg: 0xFAFBFD,
+                code_gutter: 0xF0F3F8,
+                embed_bg: 0xF6F8FB,
+                diff_add_bg: 0xE6F7EE,
+                diff_del_bg: 0xFDECEC,
+                diff_hunk_bg: 0xF3EFFE,
+            }
+        } else {
+            MapRoles {
+                needs_you: self.amber,
+                now: self.cyan,
+                pivot: 0xF0B429,
+                mainline: self.teal,
+                worktree: self.copper,
+                consult: self.violet,
+                retired: self.faint,
+                forecast: self.dim,
+                highlight_bg: 0x3D3518,
+                highlight_fg: 0xFEF08A,
+                code_bg: 0x0E1117,
+                code_gutter: 0x131720,
+                embed_bg: 0x141820,
+                diff_add_bg: 0x112B20,
+                diff_del_bg: 0x33161B,
+                diff_hunk_bg: 0x1F1A32,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapRoles {
+    pub needs_you: u32,
+    pub now: u32,
+    pub pivot: u32,
+    pub mainline: u32,
+    pub worktree: u32,
+    pub consult: u32,
+    pub retired: u32,
+    pub forecast: u32,
+    pub highlight_bg: u32,
+    pub highlight_fg: u32,
+    pub code_bg: u32,
+    pub code_gutter: u32,
+    pub embed_bg: u32,
+    pub diff_add_bg: u32,
+    pub diff_del_bg: u32,
+    pub diff_hunk_bg: u32,
 }
 
 #[inline]

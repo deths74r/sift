@@ -459,7 +459,33 @@ impl RichText {
         while i < bytes.len() {
             let rest = &text[i..];
 
-            // Obsidian [[target|alias]] or [[target]]
+            // Obsidian embed ![[target#heading|alias]] (inline fallback)
+            if rest.starts_with("![[") {
+                if let Some(end) = rest[3..].find("]]") {
+                    let inner = &rest[3..3 + end];
+                    if !inner.is_empty() && !inner.contains('\n') && inner.len() <= 160 {
+                        flush(&mut buf, self, base);
+                        let mut parts = inner.splitn(2, '|');
+                        let target = parts.next().unwrap_or("").trim();
+                        let alias = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
+                        let (base_note, anchor) = split_doc_target(target);
+                        let label = alias.map(|s| s.to_string()).unwrap_or_else(|| {
+                            if let Some(anc) = anchor {
+                                format!("{} › {}", base_note, anc)
+                            } else {
+                                base_note.to_string()
+                            }
+                        });
+                        let mut st = base.clone();
+                        st.link = Some(LinkTarget::Doc(target.to_string()));
+                        self.push_styled(&label, st);
+                        i += 3 + end + 2;
+                        continue;
+                    }
+                }
+            }
+
+            // Obsidian [[target|alias]] or [[target#heading]]
             if rest.starts_with("[[") {
                 if let Some(end) = rest[2..].find("]]") {
                     let inner = &rest[2..2 + end];
@@ -467,10 +493,18 @@ impl RichText {
                         flush(&mut buf, self, base);
                         let mut parts = inner.splitn(2, '|');
                         let target = parts.next().unwrap_or("").trim();
-                        let alias = parts.next().unwrap_or(target).trim();
+                        let alias = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
+                        let (base_note, anchor) = split_doc_target(target);
+                        let label = alias.map(|s| s.to_string()).unwrap_or_else(|| {
+                            if let Some(anc) = anchor {
+                                format!("{} › {}", base_note, anc)
+                            } else {
+                                base_note.to_string()
+                            }
+                        });
                         let mut st = base.clone();
                         st.link = Some(LinkTarget::Doc(target.to_string()));
-                        self.push_styled(alias, st);
+                        self.push_styled(&label, st);
                         i += 2 + end + 2;
                         continue;
                     }
@@ -568,12 +602,102 @@ pub enum MdBlock {
         title: String,
         blocks: Vec<MdBlock>,
     },
+    Embed {
+        target: String,
+        anchor: Option<String>,
+        alias: Option<String>,
+    },
     Table {
         alignments: Vec<TableAlign>,
         headers: Vec<RichText>,
         rows: Vec<Vec<RichText>>,
     },
     Rule,
+}
+
+/// Split an Obsidian target like `Note#Section` into `("Note", Some("Section"))`.
+pub fn split_doc_target(raw: &str) -> (&str, Option<&str>) {
+    if let Some((base, anchor)) = raw.split_once('#') {
+        let b = base.trim();
+        let a = anchor.trim();
+        (b, if a.is_empty() { None } else { Some(a) })
+    } else {
+        (raw.trim(), None)
+    }
+}
+
+/// Extract all `[[wikilink]]` and `![[embed]]` target strings from raw markdown text.
+pub fn extract_wikilinks(markdown: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let bytes = markdown.as_bytes();
+    while i < bytes.len() {
+        let rest = &markdown[i..];
+        let (prefix_len, rest_inner) = if rest.starts_with("![[") {
+            (3, &rest[3..])
+        } else if rest.starts_with("[[") {
+            (2, &rest[2..])
+        } else {
+            let ch = rest.chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        };
+        if let Some(end) = rest_inner.find("]]") {
+            let inner = &rest_inner[..end];
+            if !inner.is_empty() && !inner.contains('\n') && inner.len() <= 160 {
+                let target = inner.splitn(2, '|').next().unwrap_or("").trim();
+                if !target.is_empty() && !out.iter().any(|x| x == target) {
+                    out.push(target.to_string());
+                }
+                i += prefix_len + end + 2;
+                continue;
+            }
+        }
+        i += prefix_len;
+    }
+    out
+}
+
+/// Deterministically scan markdown files inside a workspace root (sorted alphabetically).
+pub fn scan_workspace_markdown(workspace_root: &Path, max_files: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    fn walk(dir: &Path, depth: usize, max_depth: usize, max_files: usize, out: &mut Vec<PathBuf>) {
+        if depth > max_depth || out.len() >= max_files {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        let mut subdirs = Vec::new();
+        for p in entries {
+            if out.len() >= max_files {
+                break;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let low = name.to_ascii_lowercase();
+            if p.is_file() && low.ends_with(".md") {
+                out.push(p);
+            } else if p.is_dir()
+                && !matches!(
+                    low.as_str(),
+                    ".git" | "target" | "node_modules" | ".venv" | "__pycache__" | "dist" | "build"
+                )
+            {
+                subdirs.push(p);
+            }
+        }
+        for sub in subdirs {
+            walk(&sub, depth + 1, max_depth, max_files, out);
+        }
+    }
+    if workspace_root.is_dir() {
+        walk(workspace_root, 0, 4, max_files, &mut found);
+    }
+    found
 }
 
 #[derive(Debug, Clone)]
@@ -911,6 +1035,22 @@ pub fn parse_markdown(input: &str) -> Vec<MdBlock> {
                 Tag::Strong => style.bold = true,
                 Tag::Emphasis => style.italic = true,
                 Tag::Strikethrough => style.strikethrough = true,
+                Tag::Image { link_type, dest_url, .. } => {
+                    if matches!(link_type, pulldown_cmark::LinkType::WikiLink { .. }) {
+                        let dest = dest_url.to_string();
+                        let (base_note, anchor) = split_doc_target(&dest);
+                        push_block(
+                            MdBlock::Embed {
+                                target: base_note.to_string(),
+                                anchor: anchor.map(|s| s.to_string()),
+                                alias: None,
+                            },
+                            quote_depth,
+                            &mut quote_blocks,
+                            &mut out,
+                        );
+                    }
+                }
                 Tag::Link { dest_url, .. } => {
                     let dest = dest_url.to_string();
                     if dest.starts_with("http://") || dest.starts_with("https://") {
@@ -1256,5 +1396,18 @@ mod tests {
 
         let _ = git_ok(&["worktree", "remove", "--force", &wt_repo.to_string_lossy()], &main_repo);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extracts_wikilinks_anchors_and_embeds() {
+        let md = "See [[Plan-Rev-2-ADR#Context]] and ![[M7-Stage-2-Plan|Stage 2]].\n\n![[Waveguide-Clamp#Change]]\n";
+        let links = extract_wikilinks(md);
+        assert_eq!(links.len(), 3);
+        assert_eq!(split_doc_target("Plan-Rev-2-ADR#Context"), ("Plan-Rev-2-ADR", Some("Context")));
+        let blocks = parse_markdown(md);
+        assert!(
+            blocks.iter().any(|b| matches!(b, MdBlock::Embed { target, anchor: Some(a), .. } if target == "Waveguide-Clamp" && a == "Change")),
+            "expected standalone ![[Note#Heading]] embed block, got {blocks:?}"
+        );
     }
 }

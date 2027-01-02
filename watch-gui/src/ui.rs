@@ -4488,6 +4488,32 @@ impl ThreadDeskView {
                             .my(self.u(6.0)),
                     );
                 }
+                MdBlock::Embed { target, anchor, alias } => {
+                    let display = alias.clone().unwrap_or_else(|| {
+                        if let Some(a) = anchor {
+                            format!("{target} › {a}")
+                        } else {
+                            target.clone()
+                        }
+                    });
+                    col = col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(self.u(6.0))
+                            .pl(self.u(10.0))
+                            .pr(self.u(8.0))
+                            .py(self.u(5.0))
+                            .border_l_2()
+                            .border_color(hex(pal.teal))
+                            .bg(hex(pal.map_roles().embed_bg))
+                            .rounded_r(self.u(4.0))
+                            .text_size(self.u(11.5))
+                            .text_color(hex(pal.dim))
+                            .child(icon(Icon::Doc, 12.0 * s, pal.ink(pal.teal)))
+                            .child(SharedString::from(display)),
+                    );
+                }
             }
         }
 

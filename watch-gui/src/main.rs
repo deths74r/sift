@@ -4,12 +4,15 @@ mod db;
 mod dock;
 mod docs;
 mod fonts;
+mod graph;
 mod icons;
+mod loom_canvas;
 mod math;
 mod model;
 mod paths;
 mod theme;
 mod ui;
+mod vault;
 
 use std::path::PathBuf;
 
@@ -20,12 +23,12 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::paths::SiftPaths;
-use crate::ui::ThreadDeskView;
+use crate::vault::TransitLoomApp;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "sift-watch",
-    about = "Read-only Rust + GPUI desktop watcher for Sift (TreeMail x Thread Desk)"
+    about = "Read-only Rust + GPUI desktop watcher for Sift (Transit-Loom × Obsidian Vault)"
 )]
 struct Args {
     /// Filter to a workspace by project name (e.g. my-project), workspace ID, or path.
@@ -36,9 +39,13 @@ struct Args {
     #[arg(long)]
     db: Option<PathBuf>,
 
-    /// Launch directly into rich Demo Preview mode (toggleable anytime via 'd' or Demo button).
+    /// Launch directly into rich Demo Preview mode (`tecton07-plugin` M7).
     #[arg(long)]
     demo: bool,
+
+    /// Launch directly into the legacy Classic Desk (`ThreadDeskView`) layout.
+    #[arg(long)]
+    classic: bool,
 
     /// Optional starting Clarity theme override (e.g. ClarityDark, ClarityLight, ClarityDarkProtan).
     #[arg(long)]
@@ -50,9 +57,13 @@ fn main() {
     let paths = SiftPaths::resolve(args.db.as_deref());
     let workspace_filter = args.workspace;
     let demo_mode = args.demo;
+    let classic_mode = args.classic;
     let theme_override = args.theme;
 
     application().run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        gpui_markdown_editor::bind_default_keybindings(cx);
+
         if let Err(err) = fonts::load_bundled_fonts(cx.text_system()) {
             eprintln!("Warning: failed to load bundled fonts: {err:#}");
         }
@@ -64,11 +75,11 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1400.0), px(880.0)), cx);
         let title = match (&workspace_filter, demo_mode) {
-            (_, true) => "Sift Watch — TreeMail × Thread Desk (Demo · Read-Only)".to_string(),
-            (Some(w), false) => format!("Sift Watch — {} (TreeMail × Thread Desk · Read-Only)", w),
-            (None, false) => "Sift Watch — TreeMail × Thread Desk (Read-Only)".to_string(),
+            (_, true) => "Sift Watch — Transit-Loom × Obsidian Vault (Demo)".to_string(),
+            (Some(w), false) => format!("Sift Watch — {} (Transit-Loom × Obsidian Vault)", w),
+            (None, false) => "Sift Watch — Transit-Loom × Obsidian Vault".to_string(),
         };
 
         let paths_clone = paths.clone();
@@ -87,7 +98,15 @@ fn main() {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    ThreadDeskView::new(paths_clone, ws_clone, demo_mode, theme_clone, window, cx)
+                    TransitLoomApp::new(
+                        paths_clone,
+                        ws_clone,
+                        demo_mode,
+                        classic_mode,
+                        theme_clone,
+                        window,
+                        cx,
+                    )
                 })
             },
         )
