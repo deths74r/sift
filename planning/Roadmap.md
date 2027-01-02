@@ -1,7 +1,7 @@
 # Sift & Protocol Roadmap
 
 - **Summary:** Phases 1–4 plus Batches 1–2 (anti-debris guards, `coop check --triage`, `coop migrate-layout`, `canonical_docs`, and the OpenCode V2 `Sift & Vault` panel) are merged on `main`. Only Windows verification and aligning TECTON-07 remain.
-- **Needs from you:** Upgrade `coop` on Windows before pulling `.coop.toml` (`strict_layout = true`), and start Batch 3 on TECTON-07 from a clean worktree whenever you're ready.
+- **Needs from you:** Upgrade `coop` on Windows before flipping `strict_layout = true` on TECTON-07 (after `Phonon` wraps up).
 - **As of:** 2027-01-02
 
 ## Active Outcomes
@@ -27,10 +27,10 @@
 - **Proof:** Merged on `main` (`5e41457`, `74d2c06`, `96bbbe9`); Linux tests passed (63 passed, 3 live smoke skipped), live OpenCode Desktop panel verified on Fedora across both `sift` and `tecton07-plugin / Phonon` (handoff, active locks, worker status, diagnostics, and native `ui.markdown`), and wired into `scripts/install.sh` / `scripts/install.ps1`. Not checked yet: Windows run of `install.ps1` / `coop`.
 
 ### 5. Align TECTON-07 planning vault (Batch 3)
-- **What gets better:** Replaces TECTON-07's 237 KB of overlapping `02-Roadmap/` docs with one plain-English `Roadmap.md` while archiving every original byte-for-byte with a full coverage ledger.
-- **Progress:** Planned
-- **Blocked by:** Waiting on Windows `coop` upgrade and a clean worktree (never touching the 56 unstaged M7 mirror files).
-- **Proof:** Not verified (not started yet).
+- **What gets better:** Replaces TECTON-07's overlapping `02-Roadmap/` docs with one consolidated roadmap, verbatim archives, and clean unnumbered folders (`Home.md`, `Decisions.md`, `decisions/<slug>.md`, `architecture/`, `research/`, `specs/`, `archive/`).
+- **Progress:** Built
+- **Blocked by:** Final cleanup (`Active-Threads.md`, moving `TECTON-07-Architecture-Plan.md` to `Roadmap.md`, flipping `strict_layout = true`) waits on `Phonon` and upgrading `coop` on Windows.
+- **Proof:** Merged onto TECTON-07 `main` (`9ad3982e`) and pushed; `check-vault.py --full` passed (107 live, 11 archived skipped, 0 broken, 0 unreachable), `coop check --full` passed (0 errors, 53 warnings), `tools/test-skills.py` passed (14/14), and all 7 `tecton-*` skills synced across 4 agents. Not checked yet: Windows run and `Phonon` merge.
 
 ## Agent details
 - See [[Home]], [[Decisions]], and [[Open-Questions]]. Live task ownership and worktree jobs live in Sift.

@@ -1,7 +1,7 @@
 # Sift Planning Home
 
 - **Summary:** Sift is a local collaboration hub for Antigravity, Claude Code, Codex, and OpenCode. Phases 1–4 plus anti-debris guards, `coop migrate-layout`, and the OpenCode V2 `Sift & Vault` panel are all merged on `main`.
-- **Needs from you:** Upgrade `coop` on Windows before pulling `.coop.toml` (`strict_layout = true`), and say when you want to run Batch 3 (aligning TECTON-07 from a clean worktree).
+- **Needs from you:** Upgrade `coop` on Windows before flipping `strict_layout = true` on TECTON-07 (after `Phonon` wraps up), and check the two untracked files (`M7-OpenCode-Handoff.md`, `planning/Notes.md`) on TECTON-07 `main` whenever ready.
 - **Current roadmap:** [[Roadmap]]
 - **As of:** 2027-01-02
 
