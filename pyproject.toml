@@ -19,6 +19,7 @@ dependencies = [
 [project.scripts]
 sift = "sift.cli:app"
 sift-mcp = "sift.mcp_server:main"
+coop = "coop.cli:main"
 
 [dependency-groups]
 dev = [
@@ -27,7 +28,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/sift"]
+packages = ["src/sift", "src/coop"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -240,7 +240,7 @@ sift sync hooks --apply
 - [Troubleshooting](docs/troubleshooting.md)
 - [Verification Report](docs/verification-report.md)
 - [Development Guide](DEVELOPMENT.md)
-- [Human-Agent Collaboration Protocol (v0.1 Draft)](protocol/PROTOCOL.md)
+- [Human-Agent Collaboration Protocol (v0.1 Draft)](protocol/PROTOCOL.md) — plus the zero-dependency `coop` CLI (`coop init`, `coop check`) and `coop-decide` / `coop-handoff` skills installed by `scripts/install.sh` / `scripts/install.ps1`
 - [Pilot Planning Vault](planning/Home.md)
 
 ---

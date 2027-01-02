@@ -17,10 +17,9 @@
 - **Proof:** `protocol/PROTOCOL.md` drafted and pilot vault created in `sift`. Still needs ~10 real handoffs across `sift` and TECTON-07 to prove readability holds up in daily use.
 
 ### 3. Tiny `coop` CLI & 2 skills (Phase 4)
-- **What gets better:** One zero-dependency command (`coop init`, `coop check`) to scaffold and check any repo's `planning/` vault, plus `coop-decide` and `coop-handoff` skills.
-- **Progress:** Planned
-- **Blocked by:** Waiting on lessons from the manual pilot so we only automate what actually earns its keep.
-- **Proof:** Not verified (not built yet).
+- **What gets better:** One zero-dependency command (`coop init`, `coop check`) to scaffold and check any repo's `planning/` vault, plus `coop-decide` and `coop-handoff` skills installed across all four AI tools.
+- **Progress:** Built
+- **Proof:** Verified locally on Linux via `pytest` (including stdlib-only import audit, legacy TECTON-style `[paths]` test, and live check on `sift`). Not checked yet: Windows run of `install.ps1` and the ~10-session usability pilot.
 
 ### 4. Land `feat/transit-loom-vault` onto `main`
 - **What gets better:** Makes the Transit-Loom × Obsidian Vault monitor, OpenCode support, and Phase 1 fixes the default Sift build.

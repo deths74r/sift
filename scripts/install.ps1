@@ -208,6 +208,43 @@ foreach ($rp in $rulePairs) {
   }
 }
 
+# Sync universal coop-* lifecycle skills across all detected agent tools (no symlinks)
+$coopSkills = @("coop-decide", "coop-handoff")
+$coopTargets = @(
+  @{ Active = (Test-Path (Join-Path $HOME ".claude")); Root = (Join-Path $HOME ".claude\skills") },
+  @{ Active = (Test-Path (Join-Path $HOME ".codex"));  Root = (Join-Path $HOME ".codex\skills") },
+  @{ Active = (Test-Path (Join-Path $HOME ".gemini")); Root = (Join-Path $HOME ".gemini\config\skills") },
+  @{ Active = ($OpenCodeSelected -or (Test-Path $OpenCodeConfigDir) -or (Test-Path (Join-Path $HOME ".opencode"))); Root = (Join-Path $OpenCodeConfigDir "skills") }
+)
+foreach ($skillName in $coopSkills) {
+  $srcSkill = Join-Path $RepoRoot "templates\coop\skills\$skillName\SKILL.md"
+  if (-not (Test-Path $srcSkill)) { continue }
+  foreach ($ct in $coopTargets) {
+    if (-not $ct.Active) { continue }
+    $dstSkill = Join-Path $ct.Root "$skillName\SKILL.md"
+    if ($DryRun) {
+      Write-Host "[dry-run] sync coop skill $skillName -> $dstSkill"
+      continue
+    }
+    $srcContent = [System.IO.File]::ReadAllText($srcSkill, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n"
+    $needsWrite = $true
+    if (Test-Path $dstSkill) {
+      $dstContent = [System.IO.File]::ReadAllText($dstSkill, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n"
+      if ($srcContent -eq $dstContent) { $needsWrite = $false }
+    }
+    if ($needsWrite) {
+      Write-Host "==> Syncing coop skill $skillName into $dstSkill"
+      $dstParent = Split-Path -Parent $dstSkill
+      if (-not (Test-Path $dstParent)) { New-Item -ItemType Directory -Path $dstParent -Force | Out-Null }
+      if (Test-Path $dstSkill) {
+        $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+        Copy-Item -Path $dstSkill -Destination ("$dstSkill.sift-backup.$stamp") -Force
+      }
+      [System.IO.File]::WriteAllText($dstSkill, $srcContent, (New-Object System.Text.UTF8Encoding($false)))
+    }
+  }
+}
+
 # Sync OpenCode Sift skill and slash commands when OpenCode is selected or installed
 if ($OpenCodeSelected -or (Test-Path $OpenCodeConfigDir) -or (Test-Path (Join-Path $HOME ".opencode"))) {
   $ocTemplates = @(

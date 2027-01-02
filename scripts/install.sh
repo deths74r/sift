@@ -325,6 +325,18 @@ sync_template_file() {
 [[ -d "$HOME/.claude" ]] && upsert_sift_rule "$REPO_ROOT/templates/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
 [[ -d "$HOME/.codex" ]] && upsert_sift_rule "$REPO_ROOT/templates/AGENTS.md" "$HOME/.codex/AGENTS.md"
 [[ -d "$HOME/.gemini" ]] && upsert_sift_rule "$REPO_ROOT/templates/antigravity-sift-rule.md" "$HOME/.gemini/config/GEMINI.md"
+
+# Sync universal coop-* lifecycle skills across all detected agent tools (no symlinks)
+for coop_skill in coop-decide coop-handoff; do
+  src_skill="$REPO_ROOT/templates/coop/skills/$coop_skill/SKILL.md"
+  [[ -f "$src_skill" ]] || continue
+  [[ -d "$HOME/.claude" ]] && sync_template_file "$src_skill" "$HOME/.claude/skills/$coop_skill/SKILL.md"
+  [[ -d "$HOME/.codex" ]] && sync_template_file "$src_skill" "$HOME/.codex/skills/$coop_skill/SKILL.md"
+  [[ -d "$HOME/.gemini" ]] && sync_template_file "$src_skill" "$HOME/.gemini/config/skills/$coop_skill/SKILL.md"
+  if [[ "$OPENCODE_SELECTED" == "1" ]] || [[ -d "$OPENCODE_CONFIG_DIR" ]] || [[ -d "$HOME/.opencode" ]]; then
+    sync_template_file "$src_skill" "$OPENCODE_CONFIG_DIR/skills/$coop_skill/SKILL.md"
+  fi
+done
 if [[ "$OPENCODE_SELECTED" == "1" ]] || [[ -d "$OPENCODE_CONFIG_DIR" ]] || [[ -d "$HOME/.opencode" ]]; then
   upsert_sift_rule "$REPO_ROOT/templates/opencode/AGENTS.md" "$OPENCODE_CONFIG_DIR/AGENTS.md"
   sync_template_file "$REPO_ROOT/templates/opencode/skills/sift/SKILL.md" "$OPENCODE_CONFIG_DIR/skills/sift/SKILL.md"

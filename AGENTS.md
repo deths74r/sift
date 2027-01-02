@@ -4,6 +4,7 @@ Shared repository instructions for all coding agents (Codex, Claude Code, Antigr
 
 ## Repo Layout & Template Distinction
 - `src/sift/`: Python 3.12+ package (`SiftService`, SQLite DB/migrations, FastMCP stdio server, CLI, dispatch worker, sync, installers).
+- `src/coop/`: Zero-dependency Python stdlib CLI (`coop init`, `coop check`) for the Human-Agent Collaboration Protocol (`protocol/PROTOCOL.md`). Must import stdlib only.
 - `watch-gui/`: Native read-only desktop monitor (`sift-watch`, Rust edition 2024, pinned `gpui = "=0.3.0"`).
 - `tests/`: Pytest suite (simulated by default; zero network/provider side effects).
 - `templates/`: **User-facing** starter templates copied into target repos/global configs—not development rules for this repository itself.

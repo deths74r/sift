@@ -14,7 +14,7 @@
 ## Current Top 3 Outcomes
 
 1. **Reliable parallel sessions & safe vault viewing** — Parallel agents no longer overwrite each other's handoffs or file locks, and `sift-watch` refuses stale saves and scans `planning/` properly. *(Built; Linux tests pass, Windows untested.)*
-2. **Readable Human-Agent Protocol (`v0.1` pilot)** — Testing plain-English summaries, immediate question prompts, and unnumbered `planning/` folders before writing any extra tooling. *(In progress.)*
+2. **Readable Human-Agent Protocol (`v0.1`) & `coop` CLI** — `protocol/PROTOCOL.md`, zero-dependency `coop init` / `coop check`, and `coop-decide` / `coop-handoff` skills are built. *(Built; Linux tests pass, ~10-session usability pilot in progress.)*
 3. **Transit-Loom × Obsidian Vault desktop monitor** — Merged to `main`; live graph + Markdown vault on the default view (with `--classic` for the legacy desk). *(Built; Linux tests pass, Windows untested.)*
 
 ## Agent details
