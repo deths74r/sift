@@ -107,11 +107,12 @@ $siftCmd = Get-Command sift -ErrorAction SilentlyContinue
 $SiftBin = if ($siftCmd) { $siftCmd.Source } else { Join-Path $localBin "sift.exe" }
 
 # Detect / resolve target MCP clients
+$OpenCodeConfigDir = Join-Path $HOME ".config\opencode"
 $SelectedClients = @()
 if ($Clients -eq "none") {
   $SelectedClients = @()
 } elseif ($Clients -eq "all") {
-  $SelectedClients = @("antigravity", "claude", "claude-desktop", "codex")
+  $SelectedClients = @("antigravity", "claude", "claude-desktop", "codex", "opencode")
 } elseif ($Clients -eq "auto") {
   if ((Get-Command agy -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".gemini"))) {
     $SelectedClients += "antigravity"
@@ -126,9 +127,19 @@ if ($Clients -eq "none") {
   if ((Get-Command codex -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $HOME ".codex"))) {
     $SelectedClients += "codex"
   }
+  if (
+    (Get-Command opencode -ErrorAction SilentlyContinue) -or
+    (Test-Path $OpenCodeConfigDir) -or
+    (Test-Path (Join-Path $HOME ".opencode")) -or
+    (Test-Path (Join-Path $env:LOCALAPPDATA "OpenCode")) -or
+    (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\OpenCode"))
+  ) {
+    $SelectedClients += "opencode"
+  }
 } else {
   $SelectedClients = $Clients -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }
 }
+$OpenCodeSelected = $SelectedClients -contains "opencode"
 
 if ($SelectedClients.Count -gt 0) {
   Write-Host ("==> Configuring MCP clients: {0}" -f ($SelectedClients -join ", "))
@@ -154,12 +165,13 @@ if ($InstallClaudeHooks) {
 # (creates if missing, appends if custom instructions exist, updates only the
 #  <!-- sift:start --> ... <!-- sift:end --> block on subsequent runs).
 $rulePairs = @(
-  @{ CheckDir = (Join-Path $HOME ".claude"); Src = (Join-Path $RepoRoot "templates\CLAUDE.md"); Dst = (Join-Path $HOME ".claude\CLAUDE.md") },
-  @{ CheckDir = (Join-Path $HOME ".codex");  Src = (Join-Path $RepoRoot "templates\AGENTS.md"); Dst = (Join-Path $HOME ".codex\AGENTS.md") },
-  @{ CheckDir = (Join-Path $HOME ".gemini"); Src = (Join-Path $RepoRoot "templates\antigravity-sift-rule.md"); Dst = (Join-Path $HOME ".gemini\config\GEMINI.md") }
+  @{ Active = (Test-Path (Join-Path $HOME ".claude")); Src = (Join-Path $RepoRoot "templates\CLAUDE.md"); Dst = (Join-Path $HOME ".claude\CLAUDE.md") },
+  @{ Active = (Test-Path (Join-Path $HOME ".codex"));  Src = (Join-Path $RepoRoot "templates\AGENTS.md"); Dst = (Join-Path $HOME ".codex\AGENTS.md") },
+  @{ Active = (Test-Path (Join-Path $HOME ".gemini")); Src = (Join-Path $RepoRoot "templates\antigravity-sift-rule.md"); Dst = (Join-Path $HOME ".gemini\config\GEMINI.md") },
+  @{ Active = ($OpenCodeSelected -or (Test-Path $OpenCodeConfigDir) -or (Test-Path (Join-Path $HOME ".opencode"))); Src = (Join-Path $RepoRoot "templates\opencode\AGENTS.md"); Dst = (Join-Path $OpenCodeConfigDir "AGENTS.md") }
 )
 foreach ($rp in $rulePairs) {
-  if ((Test-Path $rp.CheckDir) -and (Test-Path $rp.Src)) {
+  if ($rp.Active -and (Test-Path $rp.Src)) {
     if ($DryRun) {
       if (Test-Path $rp.Dst) {
         Write-Host "[dry-run] upsert Sift rule block into existing $($rp.Dst) (with backup, preserving custom rules)"
@@ -192,6 +204,46 @@ foreach ($rp in $rulePairs) {
         Copy-Item -Path $rp.Dst -Destination ("$($rp.Dst).sift-backup.$stamp") -Force
         [System.IO.File]::WriteAllText($rp.Dst, $updated, (New-Object System.Text.UTF8Encoding($false)))
       }
+    }
+  }
+}
+
+# Sync OpenCode Sift skill and slash commands when OpenCode is selected or installed
+if ($OpenCodeSelected -or (Test-Path $OpenCodeConfigDir) -or (Test-Path (Join-Path $HOME ".opencode"))) {
+  $ocTemplates = @(
+    @{ Src = (Join-Path $RepoRoot "templates\opencode\skills\sift\SKILL.md"); Dst = (Join-Path $OpenCodeConfigDir "skills\sift\SKILL.md") }
+  )
+  $ocCmdDir = Join-Path $RepoRoot "templates\opencode\commands"
+  if (Test-Path $ocCmdDir) {
+    foreach ($cmdFile in Get-ChildItem -Path $ocCmdDir -Filter "sift-*.md" -File) {
+      $ocTemplates += @{ Src = $cmdFile.FullName; Dst = (Join-Path $OpenCodeConfigDir ("commands\" + $cmdFile.Name)) }
+    }
+  }
+  foreach ($tpl in $ocTemplates) {
+    if (-not (Test-Path $tpl.Src)) { continue }
+    if ($DryRun) {
+      if (Test-Path $tpl.Dst) {
+        Write-Host "[dry-run] sync Sift template into existing $($tpl.Dst) (with backup if changed)"
+      } else {
+        Write-Host "[dry-run] write Sift template to $($tpl.Dst)"
+      }
+      continue
+    }
+    $srcContent = [System.IO.File]::ReadAllText($tpl.Src, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n"
+    $needsWrite = $true
+    if (Test-Path $tpl.Dst) {
+      $dstContent = [System.IO.File]::ReadAllText($tpl.Dst, [System.Text.Encoding]::UTF8) -replace "`r`n", "`n"
+      if ($srcContent -eq $dstContent) { $needsWrite = $false }
+    }
+    if ($needsWrite) {
+      Write-Host "==> Syncing Sift template into $($tpl.Dst)"
+      $dstDir = Split-Path -Parent $tpl.Dst
+      if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+      if (Test-Path $tpl.Dst) {
+        $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+        Copy-Item -Path $tpl.Dst -Destination ("$($tpl.Dst).sift-backup.$stamp") -Force
+      }
+      [System.IO.File]::WriteAllText($tpl.Dst, $srcContent, (New-Object System.Text.UTF8Encoding($false)))
     }
   }
 }

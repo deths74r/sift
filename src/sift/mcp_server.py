@@ -1687,7 +1687,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="sift-mcp",
         description="Sift stdio Model Context Protocol server",
     )
-    parser.add_argument("--agent", required=True, help="Originating agent identity (antigravity|claude|codex)")
+    parser.add_argument("--agent", required=True, help="Originating agent identity (antigravity|claude|codex|opencode)")
     parser.add_argument("--workspace", default=None, help="Pinned workspace root (defaults to current directory)")
     parser.add_argument(
         "--multi-workspace",

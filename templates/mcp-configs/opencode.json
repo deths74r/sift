@@ -1,0 +1,17 @@
+{
+  "mcp": {
+    "servers": {
+      "sift": {
+        "type": "local",
+        "command": [
+          "sift-mcp",
+          "--agent",
+          "opencode",
+          "--multi-workspace",
+          "--workspace-base",
+          "/path/to/your/home/or/repos"
+        ]
+      }
+    }
+  }
+}

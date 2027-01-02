@@ -21,6 +21,16 @@ sift install --client all --apply
 | **Anthropic Claude Code CLI** | `~/.claude.json` (`mcpServers.sift`) | `--agent claude` (pinned to repo `cwd`) |
 | **Claude Desktop** | Windows MSIX `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude_desktop_config.json`, `%APPDATA%\Claude\`, macOS `~/Library/Application Support/Claude/`, Linux `~/.config/Claude/` | `--agent claude --multi-workspace --workspace-base <home>` |
 | **OpenAI Codex CLI + ChatGPT/Codex Desktop** | `~/.codex/config.toml` (`[mcp_servers.sift]`, with `default_tools_approval_mode = "approve"`) | `--agent codex` (pinned to repo `cwd`) |
+| **OpenCode CLI + OpenCode Desktop** | `~/.config/opencode/opencode.json` (or `$XDG_CONFIG_HOME/opencode/opencode.json`, `mcp.servers.sift` in native OpenCode V2 schema) | `--agent opencode --multi-workspace --workspace-base <home>` |
+
+### OpenCode CLI & Desktop Tooling
+
+`sift install --client opencode --apply` configures the global `mcp.servers.sift` server entry (shared by both OpenCode CLI and OpenCode Desktop via the local background service) and ensures `opencode` is registered as an authorized MCP participant in `~/.config/sift/config.json`.
+
+Running `./scripts/install.sh` (Linux/macOS) or `.\scripts\install.ps1` (Windows) also installs the global OpenCode collaboration templates into `~/.config/opencode/`:
+- `templates/opencode/AGENTS.md` -> `~/.config/opencode/AGENTS.md` (upserted cleanly between `<!-- sift:start -->` and `<!-- sift:end -->` markers)
+- `templates/opencode/skills/sift/SKILL.md` -> `~/.config/opencode/skills/sift/SKILL.md`
+- `templates/opencode/commands/sift-*.md` -> `~/.config/opencode/commands/` (`/sift-brief`, `/sift-consult`, `/sift-review`, `/sift-handoff`)
 
 ### Codex / ChatGPT Desktop Tool Approvals
 

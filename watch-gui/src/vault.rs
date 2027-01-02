@@ -1615,6 +1615,43 @@ impl TransitLoomApp {
                 .child(label)
         };
 
+        let has_actor = |target: ActorKey| {
+            self.graph.strands.iter().any(|st| st.owner == target)
+                || self.graph.stations.iter().any(|s| s.actor == target)
+        };
+        let mut focus_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().text_size(px(12.0)).text_color(hex(pal.faint)).child("Focus"))
+            .child(focus_chip("fc-cl", "Cl  Claude", FocusTarget::Agent(ActorKey::Claude), pal.fg, cx))
+            .child(focus_chip("fc-cx", "Cx  Codex", FocusTarget::Agent(ActorKey::Codex), pal.fg, cx));
+        if !self.graph.is_demo && has_actor(ActorKey::Antigravity) {
+            focus_bar = focus_bar.child(focus_chip(
+                "fc-an",
+                "An  Antigravity",
+                FocusTarget::Agent(ActorKey::Antigravity),
+                pal.cyan,
+                cx,
+            ));
+        }
+        if has_actor(ActorKey::OpenCode) {
+            focus_bar = focus_bar.child(focus_chip(
+                "fc-oc",
+                "Oc  OpenCode",
+                FocusTarget::Agent(ActorKey::OpenCode),
+                pal.magenta,
+                cx,
+            ));
+        }
+        focus_bar = focus_bar.child(focus_chip(
+            "fc-ny",
+            "◇  Needs You",
+            FocusTarget::NeedsYou,
+            roles.needs_you,
+            cx,
+        ));
+
         let footer = div()
             .w_full()
             .h(px(38.0))
@@ -1625,16 +1662,7 @@ impl TransitLoomApp {
             .flex()
             .items_center()
             .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().text_size(px(12.0)).text_color(hex(pal.faint)).child("Focus"))
-                    .child(focus_chip("fc-cl", "Cl  Claude", FocusTarget::Agent(ActorKey::Claude), pal.fg, cx))
-                    .child(focus_chip("fc-cx", "Cx  Codex", FocusTarget::Agent(ActorKey::Codex), pal.fg, cx))
-                    .child(focus_chip("fc-ny", "◇  Needs You", FocusTarget::NeedsYou, roles.needs_you, cx)),
-            )
+            .child(focus_bar)
             .child(
                 div()
                     .flex()

@@ -21,6 +21,7 @@ pub enum ActorKey {
     Antigravity,
     Claude,
     Codex,
+    OpenCode,
     Worker,
     System,
     Other,
@@ -35,6 +36,8 @@ impl ActorKey {
             Self::Claude
         } else if lower.contains("codex") || lower.contains("openai") || lower.contains("gpt") {
             Self::Codex
+        } else if lower.contains("opencode") || lower == "oc" {
+            Self::OpenCode
         } else if lower.contains("worker") {
             Self::Worker
         } else if lower.contains("system") || lower == "sift" {
@@ -49,6 +52,7 @@ impl ActorKey {
             Self::Antigravity => "An".to_string(),
             Self::Claude => "Cl".to_string(),
             Self::Codex => "Cx".to_string(),
+            Self::OpenCode => "Oc".to_string(),
             Self::Worker => "Wk".to_string(),
             Self::System => "Sy".to_string(),
             Self::Other => {
@@ -353,6 +357,14 @@ mod tests {
         let old = short_ts("2025-06-15T18:30:00Z");
         assert!(old.contains("Jun"), "got: {old}");
         assert!(old.ends_with("AM") || old.ends_with("PM"), "got: {old}");
+    }
+
+    #[test]
+    fn opencode_actor_key_and_short_label() {
+        assert_eq!(ActorKey::from_actor("opencode"), ActorKey::OpenCode);
+        assert_eq!(ActorKey::from_actor("OpenCode Desktop"), ActorKey::OpenCode);
+        assert_eq!(ActorKey::from_actor("oc"), ActorKey::OpenCode);
+        assert_eq!(ActorKey::OpenCode.short_label("opencode"), "Oc");
     }
 }
 

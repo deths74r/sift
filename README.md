@@ -10,7 +10,7 @@
 
 # Sift
 
-**Sift** is a local collaboration hub that lets multiple AI coding agents—**Google Antigravity** (Desktop app & `agy` CLI), **Anthropic Claude** (Claude Desktop & Claude Code CLI), and **OpenAI Codex** (ChatGPT/Codex Desktop & Codex CLI)—work together on the same project on your machine, with you in charge.
+**Sift** is a local collaboration hub that lets multiple AI coding agents—**Google Antigravity** (Desktop app & `agy` CLI), **Anthropic Claude** (Claude Desktop & Claude Code CLI), **OpenAI Codex** (ChatGPT/Codex Desktop & Codex CLI), and **OpenCode** (OpenCode Desktop & CLI)—work together on the same project on your machine, with you in charge.
 
 It works seamlessly across both desktop apps and terminal CLIs. Instead of copying and pasting between app windows and terminal tabs—or letting one agent bias another—Sift gives your agents a shared inbox, a task board, blind code reviews, shared project notes, and (when you opt in) a way to wake each other up for reviews or safe, isolated code edits.
 
@@ -86,7 +86,7 @@ sift-watch --demo --theme ClarityDark
   <img src="assets/sift-architecture.png" alt="Sift Architecture Flowchart" width="900" />
 </p>
 
-Each desktop app and CLI client (Antigravity Desktop + `agy`, Claude Desktop + Claude Code, ChatGPT/Codex Desktop + Codex CLI) starts its own lightweight `sift-mcp` process, and all of them read and write the same local SQLite database. You manage everything from the `sift` CLI.
+Each desktop app and CLI client (Antigravity Desktop + `agy`, Claude Desktop + Claude Code, ChatGPT/Codex Desktop + Codex CLI, OpenCode Desktop + CLI) starts its own lightweight `sift-mcp` process, and all of them read and write the same local SQLite database. You manage everything from the `sift` CLI.
 
 ---
 
@@ -97,7 +97,7 @@ Sift separates **generic code** from **your personal setup** so nothing private 
 ### How it works for your setup
 
 1. **First machine — install Sift (pick either path):**
-   - **Option A — Install this exact build (fastest):** Clone this repository and run the generic installer script (`./scripts/install.sh` on Linux/macOS or `.\scripts\install.ps1` on Windows). It detects your installed clients (Antigravity, Claude Desktop, Claude Code, ChatGPT/Codex), configures them with backups, and syncs your local models.
+   - **Option A — Install this exact build (fastest):** Clone this repository and run the generic installer script (`./scripts/install.sh` on Linux/macOS or `.\scripts\install.ps1` on Windows). It detects your installed clients (Antigravity, Claude Desktop, Claude Code, ChatGPT/Codex, OpenCode), configures them with backups, and syncs your local models.
    - **Option B — Build your own tailored copy from scratch:** Hand **[`sift_replication_prompt.md`](sift_replication_prompt.md)** to your coding agent. Because every machine is different, the agent inspects your OS, CLIs, and paths, builds your own Sift repo, and tests it end-to-end.
 2. **Keep your personal setup in your own private sync repo:**
    - The `sift` repo only holds generic code and flag-driven installers—never your personal paths, sync URLs, or worker preferences.
@@ -191,7 +191,7 @@ sift worker discard <job_id>
 ## Privacy & Safety
 
 - **No credential scraping:** Sift never reads, copies, or stores login tokens from `~/.claude`, `~/.codex`, or `~/.gemini`. Each CLI uses its own existing login.
-- **No impersonation:** Every agent's identity is locked at startup (`--agent antigravity|claude|codex`). Agents cannot pretend to be another agent or the human admin.
+- **No impersonation:** Every agent's identity is locked at startup (`--agent antigravity|claude|codex|opencode`). Agents cannot pretend to be another agent or the human admin.
 - **No runaway loops:** Automated background jobs cannot spawn other background jobs, and discussion rounds and hourly limits are capped.
 
 See [`docs/security-and-trust.md`](docs/security-and-trust.md) for details.

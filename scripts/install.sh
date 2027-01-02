@@ -34,7 +34,7 @@ connects cross-OS private Git sync and the background dispatch worker.
 
 Options:
   --clients <mode>          Clients to configure: auto (default), all, none, or
-                            comma-separated list (antigravity,claude,claude-desktop,codex)
+                            comma-separated list (antigravity,claude,claude-desktop,codex,opencode)
   --hooks / --no-hooks      Install or skip Claude Code auto-check hooks (default: auto)
   --sync-remote <git_url>   Initialize private Git sync and pull existing state if present
   --sync-label <label>      OS/machine label for sync (default: auto-detected e.g. fedora-45)
@@ -191,11 +191,12 @@ run_cmd uv tool install --editable --force "$REPO_ROOT"
 SIFT_BIN="$(command -v sift || printf '%s' "$HOME/.local/bin/sift")"
 
 # Determine which MCP clients to configure
+OPENCODE_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 SELECTED_CLIENTS=()
 if [[ "$CLIENTS" == "none" ]]; then
   SELECTED_CLIENTS=()
 elif [[ "$CLIENTS" == "all" ]]; then
-  SELECTED_CLIENTS=(antigravity claude claude-desktop codex)
+  SELECTED_CLIENTS=(antigravity claude claude-desktop codex opencode)
 elif [[ "$CLIENTS" == "auto" ]]; then
   if command -v agy >/dev/null 2>&1 || [[ -d "$HOME/.gemini" ]]; then
     SELECTED_CLIENTS+=(antigravity)
@@ -209,8 +210,21 @@ elif [[ "$CLIENTS" == "auto" ]]; then
   if command -v codex >/dev/null 2>&1 || [[ -d "$HOME/.codex" ]]; then
     SELECTED_CLIENTS+=(codex)
   fi
+  if command -v opencode >/dev/null 2>&1 || [[ -d "$OPENCODE_CONFIG_DIR" ]] || [[ -d "$HOME/.opencode" ]] || [[ -d "/opt/OpenCode" ]] || [[ -d "/Applications/OpenCode.app" ]]; then
+    SELECTED_CLIENTS+=(opencode)
+  fi
 else
   IFS=',' read -r -a SELECTED_CLIENTS <<< "$CLIENTS"
+fi
+
+OPENCODE_SELECTED="0"
+if [[ ${#SELECTED_CLIENTS[@]} -gt 0 ]]; then
+  for _c in "${SELECTED_CLIENTS[@]}"; do
+    _c="$(printf '%s' "$_c" | tr -d '[:space:]')"
+    if [[ "$_c" == "opencode" ]]; then
+      OPENCODE_SELECTED="1"
+    fi
+  done
 fi
 
 if [[ ${#SELECTED_CLIENTS[@]} -gt 0 ]]; then
@@ -284,9 +298,41 @@ if updated != existing:
     dst.write_text(updated, encoding="utf-8", newline="\n")
 PYEOF
 }
+sync_template_file() {
+  local src="$1" dst="$2"
+  [[ -f "$src" ]] || return 0
+  if [[ "$DRY_RUN" == "1" ]]; then
+    if [[ -f "$dst" ]]; then
+      echo "[dry-run] sync Sift template into existing $dst (with backup if changed)"
+    else
+      echo "[dry-run] write Sift template to $dst"
+    fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  echo "==> Syncing Sift template into $dst"
+  if [[ -f "$dst" ]]; then
+    local stamp
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    cp -p "$dst" "${dst}.sift-backup.${stamp}"
+  fi
+  cp "$src" "$dst"
+}
+
 [[ -d "$HOME/.claude" ]] && upsert_sift_rule "$REPO_ROOT/templates/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
 [[ -d "$HOME/.codex" ]] && upsert_sift_rule "$REPO_ROOT/templates/AGENTS.md" "$HOME/.codex/AGENTS.md"
 [[ -d "$HOME/.gemini" ]] && upsert_sift_rule "$REPO_ROOT/templates/antigravity-sift-rule.md" "$HOME/.gemini/config/GEMINI.md"
+if [[ "$OPENCODE_SELECTED" == "1" ]] || [[ -d "$OPENCODE_CONFIG_DIR" ]] || [[ -d "$HOME/.opencode" ]]; then
+  upsert_sift_rule "$REPO_ROOT/templates/opencode/AGENTS.md" "$OPENCODE_CONFIG_DIR/AGENTS.md"
+  sync_template_file "$REPO_ROOT/templates/opencode/skills/sift/SKILL.md" "$OPENCODE_CONFIG_DIR/skills/sift/SKILL.md"
+  for cmd_file in "$REPO_ROOT"/templates/opencode/commands/sift-*.md; do
+    [[ -f "$cmd_file" ]] || continue
+    sync_template_file "$cmd_file" "$OPENCODE_CONFIG_DIR/commands/$(basename "$cmd_file")"
+  done
+fi
 
 echo "==> Syncing locally installed model catalogs"
 run_cmd "$SIFT_BIN" models sync

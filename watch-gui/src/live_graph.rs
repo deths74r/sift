@@ -284,7 +284,9 @@ fn actor_from_str(s: &str) -> ActorKey {
         ActorKey::Claude
     } else if low.contains("codex") || low.contains("openai") || low.contains("gpt") {
         ActorKey::Codex
-    } else if low.contains("antigravity") || low.contains("gemini") {
+    } else if low.contains("opencode") || low == "oc" {
+        ActorKey::OpenCode
+    } else if low.contains("antigravity") || low.contains("gemini") || low == "agy" {
         ActorKey::Antigravity
     } else {
         ActorKey::Other
@@ -3253,5 +3255,13 @@ mod tests {
             "Release tag v1.0.0 should appear as a milestone landmark on the full timeline!"
         );
         assert!(g.macro_story.contains("120 mainline commits"), "macro story should report full 120 commits, got: {}", g.macro_story);
+    }
+
+    #[test]
+    fn actor_from_str_recognizes_opencode() {
+        assert_eq!(actor_from_str("opencode"), ActorKey::OpenCode);
+        assert_eq!(actor_from_str("OpenCode CLI"), ActorKey::OpenCode);
+        assert_eq!(actor_from_str("oc"), ActorKey::OpenCode);
+        assert_eq!(actor_from_str("agy"), ActorKey::Antigravity);
     }
 }

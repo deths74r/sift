@@ -335,3 +335,108 @@ def test_resolve_paths_preserves_state_dir_for_default_db_override(tmp_path, mon
     assert custom_paths.db_path == custom_db.resolve()
     assert custom_paths.data_dir == custom_db.parent.resolve()
     assert custom_paths.state_dir == custom_db.parent.resolve()
+
+
+def test_opencode_client_installer_v2_schema_and_participant_upgrade(sift_env):
+    from sift.config import ParticipantConfig, load_config, save_config
+    from sift.installers import inspect_client_configs
+
+    home: Path = sift_env["home_dir"]
+    paths = sift_env["paths"]
+
+    # Fresh default config includes opencode out of the box
+    fresh_cfg = load_config(paths.config_path)
+    assert fresh_cfg.get_participant("opencode") is not None
+    assert fresh_cfg.assert_mcp_agent_allowed("opencode").id == "opencode"
+
+    # Simulate an older pre-OpenCode config.json lacking the opencode participant
+    fresh_cfg.participants = [p for p in fresh_cfg.participants if p.id != "opencode"]
+    save_config(fresh_cfg, paths.config_path)
+    assert load_config(paths.config_path).get_participant("opencode") is None
+
+    # Pre-populate OpenCode config with unrelated keys, another MCP server, and a legacy V1 mcp.sift entry
+    oc_cfg = home / ".config" / "opencode" / "opencode.json"
+    oc_cfg.parent.mkdir(parents=True)
+    oc_cfg.write_text(
+        json.dumps(
+            {
+                "$schema": "https://opencode.ai/config.json",
+                "model": "anthropic/claude-sonnet-4-5",
+                "mcp": {
+                    "sift": {"type": "local", "command": ["old-sift-mcp"]},
+                    "servers": {
+                        "context7": {"type": "remote", "url": "https://mcp.context7.com/mcp"},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Dry-run leaves both opencode.json and config.json untouched
+    dr = install_client_config(
+        "opencode",
+        apply=False,
+        mcp_bin="/usr/local/bin/sift-mcp",
+        home_dir=home,
+        config_path=paths.config_path,
+    )
+    assert dr["dry_run"] is True
+    assert dr["applied"] is False
+    assert dr["participant"]["would_register"] is True
+    assert load_config(paths.config_path).get_participant("opencode") is None
+
+    # Apply writes native V2 mcp.servers.sift, cleans legacy mcp.sift, preserves siblings, and registers participant
+    r1 = install_client_config(
+        "opencode",
+        apply=True,
+        mcp_bin="/usr/local/bin/sift-mcp",
+        home_dir=home,
+        config_path=paths.config_path,
+    )
+    assert r1["applied"] is True
+    assert r1["backup_path"] is not None and Path(r1["backup_path"]).exists()
+    assert r1["participant"]["registered"] is True
+    assert r1["participant"]["backup_path"] is not None and Path(r1["participant"]["backup_path"]).exists()
+
+    saved_oc = json.loads(oc_cfg.read_text(encoding="utf-8"))
+    assert saved_oc["model"] == "anthropic/claude-sonnet-4-5"
+    assert "sift" not in saved_oc["mcp"]
+    assert "context7" in saved_oc["mcp"]["servers"]
+    assert saved_oc["mcp"]["servers"]["sift"]["type"] == "local"
+    assert saved_oc["mcp"]["servers"]["sift"]["command"][:3] == [
+        "/usr/local/bin/sift-mcp",
+        "--agent",
+        "opencode",
+    ]
+    assert "--multi-workspace" in saved_oc["mcp"]["servers"]["sift"]["command"]
+
+    upgraded_cfg = load_config(paths.config_path)
+    oc_part = upgraded_cfg.get_participant("opencode")
+    assert isinstance(oc_part, ParticipantConfig)
+    assert oc_part.role == "agent" and oc_part.allow_mcp is True and oc_part.provider is None
+
+    # Inspect detects opencode as configured
+    inspected = inspect_client_configs(home_dir=home)
+    assert inspected["opencode"]["sift_configured"] is True
+
+    # Idempotent second apply is a no-op
+    r2 = install_client_config(
+        "opencode",
+        apply=True,
+        mcp_bin="/usr/local/bin/sift-mcp",
+        home_dir=home,
+        config_path=paths.config_path,
+    )
+    assert r2["already_configured"] is True
+    assert r2["applied"] is False
+    assert r2["participant"]["already_registered"] is True
+
+    # Uninstall removes only sift and leaves context7 and top-level config intact
+    ur = uninstall_client_config("opencode", apply=True, home_dir=home)
+    assert ur["removed"] is True
+    after_un = json.loads(oc_cfg.read_text(encoding="utf-8"))
+    assert after_un["model"] == "anthropic/claude-sonnet-4-5"
+    assert "context7" in after_un["mcp"]["servers"]
+    assert "sift" not in after_un["mcp"]["servers"]
+    assert inspect_client_configs(home_dir=home)["opencode"]["sift_configured"] is False

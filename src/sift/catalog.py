@@ -851,6 +851,7 @@ class ModelCatalogService:
             "codex": ("claude", "antigravity"),
             "claude": ("codex", "antigravity"),
             "antigravity": ("claude", "codex"),
+            "opencode": ("claude", "codex", "antigravity"),
         }
         prefs = pref_map.get(caller_agent, ("claude", "codex", "antigravity"))
         ordered = [p for p in prefs if p in candidates and p != caller_agent]

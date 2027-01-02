@@ -404,7 +404,7 @@ def cmd_handoffs_create(
     ctx: typer.Context,
     title: str = typer.Option(..., "--title", "-t"),
     summary: str = typer.Option(..., "--summary", "-s"),
-    target: str | None = typer.Option(None, "--target", help="Target agent (antigravity|claude|codex|any)."),
+    target: str | None = typer.Option(None, "--target", help="Target agent (antigravity|claude|codex|opencode|any)."),
     next_step: list[str] = typer.Option([], "--next-step", help="Repeatable next step."),
     blocker: list[str] = typer.Option([], "--blocker", help="Repeatable blocker."),
     file_touched: list[str] = typer.Option([], "--file", help="Repeatable touched file path."),
@@ -621,7 +621,7 @@ def cmd_inbox(
 @app.command("inbox-brief")
 def cmd_inbox_brief(
     ctx: typer.Context,
-    agent: str = typer.Option(..., "--agent", "-a", help="Agent identity to check (antigravity | claude | codex)."),
+    agent: str = typer.Option(..., "--agent", "-a", help="Agent identity to check (antigravity | claude | codex | opencode)."),
     quiet_if_empty: bool = typer.Option(
         True,
         "--quiet-if-empty/--show-empty",
@@ -2039,14 +2039,19 @@ def cmd_sync_bootstrap(
 @app.command("install")
 def cmd_install(
     ctx: typer.Context,
-    client: str = typer.Option("all", "--client", help="all | antigravity | claude | claude-desktop | codex"),
+    client: str = typer.Option("all", "--client", help="all | antigravity | claude | claude-desktop | codex | opencode"),
     apply: bool = typer.Option(False, "--apply", help="Apply changes (with backups). Defaults to dry-run."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing."),
-    workspace_base: Path | None = typer.Option(None, "--workspace-base", help="Base directory for Antigravity multi-workspace mode."),
+    workspace_base: Path | None = typer.Option(
+        None,
+        "--workspace-base",
+        help="Base directory for multi-workspace clients (antigravity, claude-desktop, opencode).",
+    ),
 ) -> None:
     cli = _get_cli_ctx(ctx)
     do_apply = apply and not dry_run
     targets = list(SUPPORTED_CLIENTS) if client == "all" else [client]
+    paths = resolve_paths(db_override=cli.db_override, config_override=cli.config_override)
     try:
         results = [
             install_client_config(
@@ -2054,6 +2059,7 @@ def cmd_install(
                 apply=do_apply,
                 workspace_base=workspace_base,
                 db_path=cli.db_override,
+                config_path=paths.config_path,
             )
             for c in targets
         ]
@@ -2078,7 +2084,7 @@ def cmd_install(
 @app.command("uninstall")
 def cmd_uninstall(
     ctx: typer.Context,
-    client: str = typer.Option("all", "--client", help="all | antigravity | claude | claude-desktop | codex"),
+    client: str = typer.Option("all", "--client", help="all | antigravity | claude | claude-desktop | codex | opencode"),
     apply: bool = typer.Option(False, "--apply"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:

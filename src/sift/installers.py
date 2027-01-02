@@ -11,11 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sift.config import ParticipantConfig, ensure_participant_registered
 from sift.errors import ErrorCode, SiftError
 from sift.paths import SiftPaths, atomic_write_text, ensure_private_dir, set_private_file_permissions
 from sift.subprocess_utils import hidden_subprocess_kwargs, resolve_windowless_python
 
-SUPPORTED_CLIENTS = ("antigravity", "claude", "claude-desktop", "codex")
+SUPPORTED_CLIENTS = ("antigravity", "claude", "claude-desktop", "codex", "opencode")
 
 
 def resolve_sift_mcp_executable() -> str:
@@ -100,6 +101,14 @@ def _detect_claude_desktop_config_path(home: Path) -> Path:
     return home / ".config" / "Claude" / "claude_desktop_config.json"
 
 
+def _detect_opencode_config_path(home: Path) -> Path:
+    if os.name != "nt":
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg:
+            return Path(xdg).expanduser().resolve() / "opencode" / "opencode.json"
+    return home / ".config" / "opencode" / "opencode.json"
+
+
 def client_config_path(client: str, home_dir: Path | None = None) -> Path:
     home = (home_dir or Path.home()).expanduser().resolve()
     if client == "antigravity":
@@ -113,6 +122,11 @@ def client_config_path(client: str, home_dir: Path | None = None) -> Path:
         return _detect_claude_desktop_config_path(home)
     if client == "codex":
         return home / ".codex" / "config.toml"
+    if client == "opencode":
+        if home_dir is not None:
+            # Deterministic path when home_dir is explicitly injected in tests
+            return home / ".config" / "opencode" / "opencode.json"
+        return _detect_opencode_config_path(home)
     raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unknown client '{client}'.")
 
 
@@ -147,6 +161,17 @@ def build_client_entry(
         ]
     elif client == "codex":
         args = ["--agent", "codex"]
+    elif client == "opencode":
+        args = [
+            "--agent",
+            "opencode",
+            "--multi-workspace",
+            "--workspace-base",
+            str(ws_base),
+        ]
+        if db_path is not None:
+            args.extend(["--db", str(db_path.expanduser().resolve())])
+        return {"type": "local", "command": [exe, *args]}
     else:
         raise SiftError(ErrorCode.VALIDATION_ERROR, f"Unknown client '{client}'.")
 
@@ -163,6 +188,7 @@ def install_client_config(
     workspace_base: Path | None = None,
     db_path: Path | None = None,
     home_dir: Path | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Idempotently install Sift MCP server into a client's config file (dry-run by default)."""
     if client not in SUPPORTED_CLIENTS:
@@ -216,6 +242,79 @@ def install_client_config(
             "already_configured": already_matching,
             "backup_path": str(backup_path) if backup_path else None,
             "entry": entry,
+        }
+
+    if client == "opencode":
+        existing_data = {}
+        if cfg_path.exists():
+            raw_text = cfg_path.read_text(encoding="utf-8").strip()
+            if raw_text:
+                try:
+                    existing_data = json.loads(raw_text)
+                except json.JSONDecodeError as exc:
+                    raise SiftError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Existing config {cfg_path} is not valid JSON: {exc}",
+                    ) from exc
+        if not isinstance(existing_data, dict):
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Existing config {cfg_path} root must be a JSON object.",
+            )
+
+        raw_mcp = existing_data.get("mcp")
+        if raw_mcp is not None and not isinstance(raw_mcp, dict):
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Existing config {cfg_path} key 'mcp' must be a JSON object.",
+            )
+        mcp_root = dict(raw_mcp or {})
+        raw_servers = mcp_root.get("servers")
+        if raw_servers is not None and not isinstance(raw_servers, dict):
+            raise SiftError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Existing config {cfg_path} key 'mcp.servers' must be a JSON object.",
+            )
+        servers = dict(raw_servers or {})
+        had_legacy_v1 = isinstance(mcp_root.get("sift"), dict)
+        already_matching = servers.get("sift") == entry and not had_legacy_v1
+        servers["sift"] = entry
+        if had_legacy_v1:
+            mcp_root.pop("sift", None)
+        mcp_root["servers"] = servers
+        new_data = dict(existing_data)
+        new_data["mcp"] = mcp_root
+        rendered = json.dumps(new_data, indent=2) + "\n"
+
+        backup_path = None
+        if apply and not already_matching:
+            ensure_private_dir(cfg_path.parent)
+            backup_path = _backup_file(cfg_path)
+            atomic_write_text(cfg_path, rendered)
+
+        participant_info = None
+        if config_path is not None:
+            participant_info = ensure_participant_registered(
+                config_path,
+                ParticipantConfig(
+                    id="opencode",
+                    display_name="OpenCode CLI / Desktop",
+                    role="agent",
+                    provider=None,
+                    allow_mcp=True,
+                ),
+                apply=apply,
+            )
+
+        return {
+            "client": client,
+            "config_path": str(cfg_path),
+            "applied": bool(apply and not already_matching),
+            "dry_run": not apply,
+            "already_configured": already_matching,
+            "backup_path": str(backup_path) if backup_path else None,
+            "entry": entry,
+            "participant": participant_info,
         }
 
     # Codex TOML
@@ -287,6 +386,40 @@ def uninstall_client_config(
             "backup_path": str(backup_path) if backup_path else None,
         }
 
+    if client == "opencode":
+        raw_text = cfg_path.read_text(encoding="utf-8").strip()
+        data = json.loads(raw_text) if raw_text else {}
+        mcp_root = dict(data.get("mcp") or {}) if isinstance(data.get("mcp"), dict) else {}
+        servers = dict(mcp_root.get("servers") or {}) if isinstance(mcp_root.get("servers"), dict) else {}
+        found_v2 = "sift" in servers
+        found_v1 = isinstance(mcp_root.get("sift"), dict)
+        if not found_v2 and not found_v1:
+            return {
+                "client": client,
+                "config_path": str(cfg_path),
+                "removed": False,
+                "dry_run": not apply,
+                "reason": "sift_not_configured",
+            }
+        if found_v2:
+            del servers["sift"]
+            mcp_root["servers"] = servers
+        if found_v1:
+            del mcp_root["sift"]
+        data["mcp"] = mcp_root
+        backup_path = None
+        if apply:
+            backup_path = _backup_file(cfg_path)
+            atomic_write_text(cfg_path, json.dumps(data, indent=2) + "\n")
+        return {
+            "client": client,
+            "config_path": str(cfg_path),
+            "removed": bool(apply),
+            "would_remove": True,
+            "dry_run": not apply,
+            "backup_path": str(backup_path) if backup_path else None,
+        }
+
     existing_text = cfg_path.read_text(encoding="utf-8")
     new_text, found = _remove_codex_toml_section(existing_text)
     backup_path = None
@@ -315,6 +448,14 @@ def inspect_client_configs(home_dir: Path | None = None) -> dict[str, dict[str, 
                 if client in ("antigravity", "claude", "claude-desktop"):
                     data = json.loads(text) if text.strip() else {}
                     configured = isinstance(data, dict) and "sift" in (data.get("mcpServers") or {})
+                elif client == "opencode":
+                    data = json.loads(text) if text.strip() else {}
+                    mcp_root = data.get("mcp") if isinstance(data, dict) else None
+                    servers = mcp_root.get("servers") if isinstance(mcp_root, dict) else None
+                    configured = (
+                        (isinstance(servers, dict) and "sift" in servers)
+                        or (isinstance(mcp_root, dict) and isinstance(mcp_root.get("sift"), dict))
+                    )
                 else:
                     configured = "[mcp_servers.sift]" in text
             except Exception:

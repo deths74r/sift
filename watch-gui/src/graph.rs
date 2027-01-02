@@ -582,6 +582,7 @@ impl ProjectGraph {
                     ActorKey::Claude => "Claude",
                     ActorKey::Codex => "Codex",
                     ActorKey::Antigravity => "Antigravity",
+                    ActorKey::OpenCode => "OpenCode",
                     _ => "Agent",
                 };
                 let lit_stations: Vec<String> = self

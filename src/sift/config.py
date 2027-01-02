@@ -6,13 +6,15 @@ import getpass
 import json
 import platform
 import re
+import shutil
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from sift.errors import ErrorCode, SiftError
-from sift.paths import atomic_write_text
+from sift.paths import atomic_write_text, set_private_file_permissions
 
 EFFORT_RANK: dict[str, int] = {
     "none": 0,
@@ -174,6 +176,13 @@ def default_participants(human_admin_id: str | None = None) -> list[ParticipantC
             allow_mcp=True,
         ),
         ParticipantConfig(
+            id="opencode",
+            display_name="OpenCode CLI / Desktop",
+            role="agent",
+            provider=None,
+            allow_mcp=True,
+        ),
+        ParticipantConfig(
             id=admin_id,
             display_name=f"{admin_id} (Human Admin)",
             role="human_admin",
@@ -181,6 +190,89 @@ def default_participants(human_admin_id: str | None = None) -> list[ParticipantC
             allow_mcp=False,
         ),
     ]
+
+
+def ensure_participant_registered(
+    config_path: Path,
+    participant: ParticipantConfig,
+    apply: bool = True,
+) -> dict[str, Any]:
+    """Ensure a participant exists in config.json (idempotently upgrading older configs with a backup)."""
+    if not config_path.exists():
+        if not apply:
+            return {
+                "config_path": str(config_path),
+                "participant_id": participant.id,
+                "registered": False,
+                "already_registered": False,
+                "would_register": True,
+                "backup_path": None,
+            }
+        cfg = load_config(config_path, create_if_missing=True)
+        if cfg.get_participant(participant.id) is not None:
+            return {
+                "config_path": str(config_path),
+                "participant_id": participant.id,
+                "registered": True,
+                "already_registered": False,
+                "would_register": False,
+                "backup_path": None,
+            }
+        insert_at = next(
+            (idx for idx, p in enumerate(cfg.participants) if p.role == "human_admin" or p.id == cfg.human_admin_id),
+            len(cfg.participants),
+        )
+        cfg.participants.insert(insert_at, participant)
+        save_config(cfg, config_path)
+        return {
+            "config_path": str(config_path),
+            "participant_id": participant.id,
+            "registered": True,
+            "already_registered": False,
+            "would_register": False,
+            "backup_path": None,
+        }
+
+    cfg = load_config(config_path, create_if_missing=False)
+    if cfg.get_participant(participant.id) is not None:
+        return {
+            "config_path": str(config_path),
+            "participant_id": participant.id,
+            "registered": False,
+            "already_registered": True,
+            "would_register": False,
+            "backup_path": None,
+        }
+
+    if not apply:
+        return {
+            "config_path": str(config_path),
+            "participant_id": participant.id,
+            "registered": False,
+            "already_registered": False,
+            "would_register": True,
+            "backup_path": None,
+        }
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = config_path.with_name(f"{config_path.name}.sift-backup.{stamp}")
+    shutil.copy2(config_path, backup)
+    set_private_file_permissions(backup)
+
+    insert_at = next(
+        (idx for idx, p in enumerate(cfg.participants) if p.role == "human_admin" or p.id == cfg.human_admin_id),
+        len(cfg.participants),
+    )
+    cfg.participants.insert(insert_at, participant)
+    save_config(cfg, config_path)
+    return {
+        "config_path": str(config_path),
+        "participant_id": participant.id,
+        "registered": True,
+        "already_registered": False,
+        "would_register": False,
+        "backup_path": str(backup),
+    }
 
 
 def load_config(config_path: Path, create_if_missing: bool = True) -> SiftConfig:

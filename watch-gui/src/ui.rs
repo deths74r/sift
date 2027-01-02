@@ -55,6 +55,7 @@ fn actor_color(k: ActorKey, pal: &ThemePalette) -> u32 {
         ActorKey::Antigravity => pal.cyan,
         ActorKey::Claude => pal.copper,
         ActorKey::Codex => pal.violet,
+        ActorKey::OpenCode => pal.magenta,
         ActorKey::Worker => pal.green,
         ActorKey::System => pal.amber,
         ActorKey::Other => pal.teal,
