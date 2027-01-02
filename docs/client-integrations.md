@@ -21,11 +21,11 @@ sift install --client all --apply
 | **Anthropic Claude Code CLI** | `~/.claude.json` (`mcpServers.sift`) | `--agent claude` (pinned to repo `cwd`) |
 | **Claude Desktop** | Windows MSIX `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude_desktop_config.json`, `%APPDATA%\Claude\`, macOS `~/Library/Application Support/Claude/`, Linux `~/.config/Claude/` | `--agent claude --multi-workspace --workspace-base <home>` |
 | **OpenAI Codex CLI + ChatGPT/Codex Desktop** | `~/.codex/config.toml` (`[mcp_servers.sift]`, with `default_tools_approval_mode = "approve"`) | `--agent codex` (pinned to repo `cwd`) |
-| **OpenCode CLI + OpenCode Desktop** | `~/.config/opencode/opencode.json` (or `$XDG_CONFIG_HOME/opencode/opencode.json`, `mcp.servers.sift` in native OpenCode V2 schema) | `--agent opencode --multi-workspace --workspace-base <home>` |
+| **OpenCode CLI + OpenCode Desktop** | `~/.config/opencode/opencode.json` (or `$XDG_CONFIG_HOME/opencode/opencode.json`, `mcp.servers.sift` in native OpenCode V2 schema; plain JSON only — `opencode.jsonc` with comments is not currently supported) | `--agent opencode --multi-workspace --workspace-base <home>` |
 
 ### OpenCode CLI & Desktop Tooling
 
-`sift install --client opencode --apply` configures the global `mcp.servers.sift` server entry (shared by both OpenCode CLI and OpenCode Desktop via the local background service) and ensures `opencode` is registered as an authorized MCP participant in `~/.config/sift/config.json`.
+`sift install --client opencode --apply` configures the global `mcp.servers.sift` server entry (shared by both OpenCode CLI and OpenCode Desktop via the local background service) and ensures `opencode` is registered as an authorized MCP-only participant (`provider=None`) in `~/.config/sift/config.json`. It reads and writes plain JSON (`opencode.json`); if you use `opencode.jsonc` with comments or trailing commas, configure `mcp.servers.sift` manually.
 
 Running `./scripts/install.sh` (Linux/macOS) or `.\scripts\install.ps1` (Windows) also installs the global OpenCode collaboration templates into `~/.config/opencode/`:
 - `templates/opencode/AGENTS.md` -> `~/.config/opencode/AGENTS.md` (upserted cleanly between `<!-- sift:start -->` and `<!-- sift:end -->` markers)
@@ -60,7 +60,7 @@ approval_mode = "prompt"
 
 ## Instruction Templates & Auto-Check Hooks
 
-Copy the templates from `templates/` into your target repositories:
+Copy the user-facing templates from `templates/` into your target repositories (note that Sift's own repo-root `AGENTS.md` governs developing Sift itself):
 - `templates/AGENTS.md` -> `<repo>/AGENTS.md`
 - `templates/CLAUDE.md` -> `<repo>/CLAUDE.md`
 - `templates/antigravity-sift-rule.md` -> `<repo>/.agents/rules/sift.md`

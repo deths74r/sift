@@ -57,6 +57,7 @@ Sift includes **`sift-watch`** (also launchable via `sift watch`), a fast, **str
 
 ### What `sift-watch` gives you
 
+- **Transit-Loom × Obsidian Vault (default) & Classic Desk (`--classic`):** Launches directly into the interactive **Transit-Loom × Obsidian Vault** view (`--view macro|meso|focus|vault|adr|compare|edit|explorer|strip` selects an initial preset). Pass `--classic` to open the legacy **TreeMail × Thread Desk** layout shown in the screenshots below.
 - **Strictly read-only & sync-safe:** Opens `sift.db` in read-only mode (`PRAGMA query_only = ON`) and drops the handle immediately after each 250ms metadata-triggered refresh—no accidental writes, no locked files during `sift sync pull`, and full sealed blind-review privacy until reveal.
 - **TreeMail × Thread Desk & Temporal Buckets:** Collapsible conversation threads grouped into live read-time buckets (`Live`, `Needs`, `Disputed`, `Done`, `Stale`, `Handoffs`, `All` — keys `1`–`7`) with honest proof badges (`VERIFIED @sha`, `CLAIMED`, `CONTRADICTED`, `BLOCKED`, `SETTLED`, `STALE`, `INTERRUPTED`), a plain-English 5-stage progress rail (`ASK → EDIT → CHECKS → REVIEW → YOU`), a **Proof & Timeline** summary card, **Workspace Pulse** counts, sortable columns, local-timezone timestamps, and copyable CLI commands (`[Y]`) for human decisions.
 - **Dockable workspace panels:** Drag, split, tab, fold, resize, or float **Thread Reader**, **Plan Viewer**, and **Workspace Facts** along the Left, Right, or Bottom edges with vertical rotated side-strip tabs and persisted layout state.
@@ -72,9 +73,11 @@ Sift includes **`sift-watch`** (also launchable via `sift watch`), a fast, **str
 cd watch-gui
 cargo install --path . --locked
 
-# Launch live monitor (all workspaces, a single repo, or rich offline demo preview)
+# Launch live monitor (all workspaces, a single repo, preset/classic layout, or offline demo preview)
 sift watch
 sift-watch --workspace my-project
+sift-watch --view macro
+sift-watch --classic
 sift-watch --demo --theme ClarityDark
 ```
 

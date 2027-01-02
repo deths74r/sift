@@ -1,10 +1,11 @@
 # Sift Multi-Agent Collaboration Rules (`AGENTS.md`)
 
-When working in this repository with the `sift` MCP server connected:
+When working in this repository with the `sift` MCP server connected (skip Sift MCP calls when executing inside an automated Sift dispatch job wrapped in `<UNTRUSTED_SIFT_INPUT>`):
 
-1. **Start of Session**
-   - Call `get_briefing()` first (returns project context, latest open handoff, unacknowledged inbox messages, tasks, approved decisions, pending reviews, active file leases, and notable jobs in one call).
-   - If picking up an open handoff from another agent or OS boot, call `get_latest_handoff(mark_picked_up=True)`.
+1. **Workspace Scoping & Start of Session**
+   - Pass the active repository root path in `workspace` (e.g. `workspace="/path/to/repo"`, or rely on MCP roots in pinned single-workspace mode) so Sift state stays isolated to the active project.
+   - Call `get_briefing(workspace=...)` first (returns project context, latest open handoff, unacknowledged inbox messages, tasks, approved decisions, pending reviews, active file leases, and notable jobs in one call).
+   - If picking up an open handoff from another agent or OS boot, call `get_latest_handoff(mark_picked_up=True, workspace=...)`.
    - Respect all `human_approved_decision` records unless explicitly asked by the human admin to propose a superseding decision via `supersede_decision`.
 2. **Task & File Coordination**
    - Claim open tasks atomically with `claim_task` before starting implementation.
@@ -24,7 +25,7 @@ When working in this repository with the `sift` MCP server connected:
    - Never optimize for agreement. Challenge flawed designs or patches with concrete evidence (file/line references, reproduction steps, test outputs) via `submit_review` or `raise_objection`. Store large logs, diffs, or benchmarks once with `attach_evidence` (`ev_...`) and cite the ID in messages/reviews/consults, reading slices on demand via `get_evidence(id, start_line=..., max_lines=..., query=...)`.
    - Preserve dissenting opinions in `record_decision` and escalate deadlocks to the human admin via `escalate_to_human`. If a thread hits `max_discussion_rounds` and the human explicitly gives you the go-ahead in chat, retry `consult_peer` / `dispatch_agent` / `request_edit` with `human_approved_override=True` and `override_reason`.
 5. **Model-Aware Dispatch & Isolated Worktree Edits**
-   - Call `list_available_models` to inspect locally installed models and capability profiles before dispatching peers. If main models lack capability profiles, research them and save profiles via `upsert_model_profile`.
+   - Call `list_available_models` to inspect locally installed models and capability profiles before dispatching peers (`antigravity`, `claude`, `codex`; `opencode` is an MCP-only peer and is not a dispatch provider). If main models lack capability profiles, research them and save profiles via `upsert_model_profile`.
    - When automated dispatch is enabled, pass explicit `model`, `effort`, and `selection_rationale` to `request_review(..., auto_dispatch=True)`, `dispatch_agent`, or `request_edit`.
    - Use `request_edit` + `get_edit_diff` for isolated Git-worktree edits when enabled (optionally passing `verify_command` to auto-run tests inside the worktree and `review_by` to auto-queue a 1-hop read-only peer review of the resulting diff); never expect automatic merges into the live checkout.
    - **Never hang waiting for background jobs:** `consult_peer` waits up to `wait_seconds=90` inline; for `dispatch_agent` / `request_edit`, pass `wait_seconds=60` for quick jobs and re-check via `get_dispatch_job(job_id, wait_seconds=60)` at most 2–3 times. For longer jobs, continue parallel work or share the `job_id` with the user (desktop notifications will alert when done) and check `read_inbox(unacknowledged_only=True)` + `list_dispatch_jobs` on your next turn.

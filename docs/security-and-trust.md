@@ -3,7 +3,8 @@
 ## Local Persistence vs. External Inference
 
 - **Sift itself is 100% local**: Zero telemetry, zero outbound HTTP calls, zero network listeners. All collaboration state stays in your local SQLite database.
-- **External AI providers**: When Antigravity, Claude Code, or Codex CLI processes a prompt (interactively or via the opt-in background worker), that provider's CLI sends prompts to its configured cloud inference endpoint using your existing CLI login. Sift never reads, copies, extracts, or stores credentials or tokens from `~/.claude`, `~/.codex`, or `~/.gemini`.
+- **External AI providers**: When Antigravity, Claude Code, Codex CLI, or OpenCode processes a prompt (interactively, or for Antigravity/Claude/Codex via the opt-in background worker), that client sends prompts to its configured inference endpoint using your existing login. Sift never reads, copies, extracts, or stores credentials or tokens from `~/.claude`, `~/.codex`, `~/.gemini`, or `~/.config/opencode`.
+- **OpenCode scope**: OpenCode (`opencode`) is configured as an MCP-only participant (`provider=None` in `src/sift/config.py`). It can read, coordinate, and dispatch allowlisted peer providers (`antigravity`, `claude`, `codex`), but is not itself a background dispatch provider.
 
 ## Identity & Impersonation Boundaries
 
