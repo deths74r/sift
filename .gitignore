@@ -13,3 +13,4 @@ build/
 *.db-shm
 .DS_Store
 watch-gui/target/
+planning/.obsidian/workspace*.json

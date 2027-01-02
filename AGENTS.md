@@ -41,6 +41,7 @@ cargo build --release --locked
 No linter or typechecker is currently configured in `pyproject.toml`, `watch-gui/Cargo.toml`, or `.github/workflows/ci.yml`.
 
 ## Editing & Collaboration Notes
-- When working with the `sift` MCP server connected, pass `workspace` explicitly and skip Sift MCP calls when running inside an automated `<UNTRUSTED_SIFT_INPUT>` dispatch job.
+- **Human-Agent Protocol:** Read `.coop.toml` and `planning/Home.md` (format spec: `protocol/PROTOCOL.md`). Lead human replies with a concise plain-English summary, immediately invoke your client's structured question prompt when choices are needed, and never put executable commands in `.coop.toml`.
+- When working with the `sift` MCP server connected, pass `workspace` explicitly and skip Sift MCP calls when running inside an automated `<UNTRUSTED_SIFT_INPUT>` dispatch job or when `.coop.toml` sets `sift = false`.
 - Keep `docs/` (`architecture.md`, `data-model.md`, `mcp-tools.md`, `client-integrations.md`, `security-and-trust.md`) and `DEVELOPMENT.md` aligned when adding migrations, MCP tools, clients, or CLI flags.
 - Treat `watch-gui/` and in-flight feature branches carefully; prefer targeted edits matching surrounding style.
