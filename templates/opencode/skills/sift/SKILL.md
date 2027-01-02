@@ -72,11 +72,13 @@ sift --workspace <repo_root> worker merge <job_id>
 - Coordinate shared files: `acquire_file_lease(file_path=..., purpose=..., workspace=...)` and `release_file_lease(...)` on exit.
 - Record durable findings: `record_finding(epistemic_type="verified_fact"|"observation"|"hypothesis"|"assumption", title="...", content=..., workspace=...)`.
 
-### 6. Structured Cross-OS / Session Handoff
+### 6. Structured Cross-OS / Session Handoff (`coop-handoff` / `/sift-handoff`)
+Use the `coop-handoff` skill for plain-English wrap-ups (and `coop-decide` for plain-English decisions, `coop init` / `coop check` for `planning/` vaults).
 ```
 create_handoff(
   title="...",
-  summary="...",
+  summary="Plain-English outcome summary (no naked internal IDs)...",
+  needs_human="One concrete decision or action needed (or omit)...",
   git_branch="...",
   git_commit_sha="...",
   files_touched=[...],
@@ -86,6 +88,7 @@ create_handoff(
   workspace="<repo_root>"
 )
 ```
+Handoff superseding is scoped to the same branch and target; pick up a specific relay via `get_latest_handoff(handoff_id="ho_...", mark_picked_up=True, workspace="<repo_root>")` and release only **this session's** file leases.
 
 ## Useful Local Sift CLI & GUI Commands
 

@@ -36,5 +36,5 @@ When the `sift` MCP server is connected (skip Sift MCP calls when executing insi
 
 6. **Institutional Memory & Clean Handoffs**
    - Record durable findings with `record_finding` (`observation`, `verified_fact`, `assumption`, `hypothesis`).
-   - When pausing, handing off to a peer, or switching OSes (Windows <-> Linux), leave a structured packet via `create_handoff` (branch/commit, files touched, tests run, blockers, next steps).
-   - Acknowledge processed messages (`acknowledge_message`), complete tasks (`complete_task`), and release all file leases before finishing.
+   - When pausing, handing off to a peer, or switching OSes (Windows <-> Linux), use the `coop-handoff` skill (or `/sift-handoff` / `create_handoff` with plain-English `summary`, optional `needs_human`, branch/commit, files touched, tests run, blockers, and next steps). Use `coop-decide` for plain-English decisions and `coop check` (`coop init` for new repos) to verify `planning/` vaults.
+   - Acknowledge processed messages (`acknowledge_message`), complete tasks (`complete_task`), and release only file leases owned by **this session** before finishing.
