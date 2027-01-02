@@ -327,7 +327,7 @@ sync_template_file() {
 [[ -d "$HOME/.gemini" ]] && upsert_sift_rule "$REPO_ROOT/templates/antigravity-sift-rule.md" "$HOME/.gemini/config/GEMINI.md"
 
 # Sync universal coop-* lifecycle skills across all detected agent tools (no symlinks)
-for coop_skill in coop-decide coop-handoff; do
+for coop_skill in coop-decide coop-handoff coop-align; do
   src_skill="$REPO_ROOT/templates/coop/skills/$coop_skill/SKILL.md"
   [[ -f "$src_skill" ]] || continue
   [[ -d "$HOME/.claude" ]] && sync_template_file "$src_skill" "$HOME/.claude/skills/$coop_skill/SKILL.md"

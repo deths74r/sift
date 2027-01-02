@@ -73,7 +73,7 @@ sift --workspace <repo_root> worker merge <job_id>
 - Record durable findings: `record_finding(epistemic_type="verified_fact"|"observation"|"hypothesis"|"assumption", title="...", content=..., workspace=...)`.
 
 ### 6. Structured Cross-OS / Session Handoff (`coop-handoff` / `/sift-handoff`)
-Use the `coop-handoff` skill for plain-English wrap-ups (and `coop-decide` for plain-English decisions, `coop init` / `coop check` for `planning/` vaults).
+Use the `coop-handoff` skill for plain-English wrap-ups (and `coop-decide` for decisions, `coop-align` for messy legacy vaults, `coop init` / `coop check` for `planning/` vaults). Keep one canonical `Roadmap.md` and never spawn rival roadmaps, dated snapshots, or loose scratch notes.
 ```
 create_handoff(
   title="...",

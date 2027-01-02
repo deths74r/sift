@@ -209,7 +209,7 @@ foreach ($rp in $rulePairs) {
 }
 
 # Sync universal coop-* lifecycle skills across all detected agent tools (no symlinks)
-$coopSkills = @("coop-decide", "coop-handoff")
+$coopSkills = @("coop-decide", "coop-handoff", "coop-align")
 $coopTargets = @(
   @{ Active = (Test-Path (Join-Path $HOME ".claude")); Root = (Join-Path $HOME ".claude\skills") },
   @{ Active = (Test-Path (Join-Path $HOME ".codex"));  Root = (Join-Path $HOME ".codex\skills") },

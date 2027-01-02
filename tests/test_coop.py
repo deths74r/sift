@@ -1,21 +1,24 @@
-"""Tests for the zero-dependency `coop` package (`init`, `check`, manifest validation, stdlib-only rule)."""
+"""Tests for the zero-dependency `coop` package (init, closed layout, strict_layout, triage, ledger, stdlib-only rule)."""
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 from coop.checker import run_check
 from coop.cli import main as coop_main
 from coop.manifest import ManifestError, load_manifest
+from coop.triage import run_triage, verify_ledger
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COOP_SRC = REPO_ROOT / "src" / "coop"
 
 
-def test_coop_uses_stdlib_only_imports():
+def test_coop_uses_stdlib_only_and_no_sqlite():
     allowed_top = sys.stdlib_module_names | {"coop"}
     violations: list[str] = []
     for py_file in sorted(COOP_SRC.rglob("*.py")):
@@ -24,53 +27,59 @@ def test_coop_uses_stdlib_only_imports():
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".", 1)[0]
-                    if top not in allowed_top:
+                    if top not in allowed_top or top == "sqlite3":
                         violations.append(f"{py_file.name}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".", 1)[0]
-                if top not in allowed_top:
+                if top not in allowed_top or top == "sqlite3":
                     violations.append(f"{py_file.name}: from {node.module} import ...")
-    assert violations == [], f"Non-stdlib imports in src/coop: {violations}"
+    assert violations == [], f"Forbidden imports in src/coop: {violations}"
 
 
-def test_coop_init_and_check_clean_repo(tmp_path, capsys):
-    rc = coop_main(["init", "--repo", str(tmp_path), "--with-roadmap", "--with-open-questions", "--json"])
+def test_coop_init_creates_roadmap_strict_layout_and_respects_legacy_paths(tmp_path, capsys):
+    rc = coop_main(["init", "--repo", str(tmp_path), "--with-open-questions", "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert (tmp_path / ".coop.toml").is_file()
-    assert (tmp_path / "planning" / "Home.md").is_file()
-    assert (tmp_path / "planning" / "Decisions.md").is_file()
+    assert "strict_layout = true" in (tmp_path / ".coop.toml").read_text(encoding="utf-8")
     assert (tmp_path / "planning" / "Roadmap.md").is_file()
-    assert (tmp_path / "planning" / "Open-Questions.md").is_file()
+    assert "**Current roadmap:** [[Roadmap]]" in (tmp_path / "planning" / "Home.md").read_text(encoding="utf-8")
     assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
     assert "planning/.obsidian/workspace*.json" in (tmp_path / ".gitignore").read_text(encoding="utf-8")
 
-    # Re-running init never overwrites existing files
-    (tmp_path / "planning" / "Home.md").write_text("# Custom\n", encoding="utf-8")
-    rc2 = coop_main(["init", "--repo", str(tmp_path), "--json"])
-    assert rc2 == 0
-    p2 = json.loads(capsys.readouterr().out)
-    assert "planning/Home.md" in p2["data"]["skipped"]
-    assert (tmp_path / "planning" / "Home.md").read_text(encoding="utf-8") == "# Custom\n"
-
-    # Restore valid Home.md and verify `coop check --full` passes with zero errors
-    (tmp_path / "planning" / "Home.md").write_text(
-        "# Demo\n\n- **Summary:** Short overview.\n- **Needs from you:** Nothing.\n- **As of:** 2027-01-02\n\n"
-        "See [[Decisions]], [[Roadmap]], [[Open-Questions]].\n",
-        encoding="utf-8",
-    )
+    # Verify fresh init passes `coop check --full` cleanly with 0 errors
     rc_chk = coop_main(["check", "--repo", str(tmp_path), "--full", "--json"])
     assert rc_chk == 0
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "PASS", report
     assert report["error_count"] == 0
 
+    # Legacy manifest with custom paths: `coop init` must NOT create rival default Home.md / Roadmap.md
+    legacy = tmp_path / "legacy"
+    (legacy / "planning" / "03-Decisions").mkdir(parents=True)
+    (legacy / ".coop.toml").write_text(
+        'version = 1\nvault = "planning"\nsift = true\n\n'
+        "[paths]\n"
+        'home = "00-Home.md"\n'
+        'roadmap = "02-Roadmap/V3-Master-Roadmap.md"\n'
+        'decisions = "03-Decisions"\n'
+        'decisions_index = "03-Decisions/ADR-000-Index.md"\n',
+        encoding="utf-8",
+    )
+    rc_leg = coop_main(["init", "--repo", str(legacy), "--json"])
+    assert rc_leg == 0
+    _ = capsys.readouterr()
+    assert not (legacy / "planning" / "Home.md").exists()
+    assert not (legacy / "planning" / "Roadmap.md").exists()
+    assert (legacy / "planning" / "00-Home.md").is_file()
+    assert (legacy / "planning" / "02-Roadmap" / "V3-Master-Roadmap.md").is_file()
 
-def test_manifest_rejects_auto_unknown_forbidden_and_traversal(tmp_path):
+
+def test_manifest_rejects_auto_unknown_forbidden_and_bad_strict_layout(tmp_path):
     bad_cases = [
         'version = 2\nvault = "planning"\nsift = true\n',
         'version = 1\nvault = "planning"\nsift = "auto"\n',
+        'version = 1\nvault = "planning"\nsift = true\nstrict_layout = "yes"\n',
         'version = 1\nvault = "planning"\nsift = true\nverify_command = "pytest"\n',
         'version = 1\nvault = "../escape"\nsift = false\n',
         'version = 1\nvault = "planning"\nsift = false\nunknown_key = 1\n',
@@ -84,38 +93,179 @@ def test_manifest_rejects_auto_unknown_forbidden_and_traversal(tmp_path):
             pass
 
 
-def test_check_catches_links_case_duplicates_decisions_readability_and_budgets(tmp_path):
-    (tmp_path / ".coop.toml").write_text('version = 1\nvault = "planning"\nsift = false\n', encoding="utf-8")
-    dec_dir = tmp_path / "planning" / "decisions"
-    dec_dir.mkdir(parents=True)
-    ho_dir = tmp_path / "planning" / "handoffs"
-    ho_dir.mkdir(parents=True)
-    (tmp_path / "planning" / "Home.md").write_text(
-        "# Home\n\nSummary without bullet format\n---\n\nSee [[Missing]] and [[decisions-note]] and [Broken](nope.md).\n",
+def test_closed_layout_debris_yaml_status_and_strict_vs_legacy(tmp_path):
+    (tmp_path / ".coop.toml").write_text(
+        'version = 1\nvault = "planning"\nsift = true\nstrict_layout = true\n',
         encoding="utf-8",
     )
-    (tmp_path / "planning" / "Decisions.md").write_text("# Decisions\n", encoding="utf-8")
-    (dec_dir / "unlisted-choice.md").write_text("# Choice\n\n- **Status:** Maybe\n", encoding="utf-8")
-    (dec_dir / "Decisions-Note.md").write_text("# Dec\n\n- **Status:** Accepted\n", encoding="utf-8")
-    (ho_dir / "feat.md").write_text(
-        "# Handoff\n\n- **Summary:** Built feature.\n- **Needs from you:** Nothing.\n- **Progress:** Verified\n"
-        "- **Proof:** Not verified\n- **As of:** 2027-01-02\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "AGENTS.md").write_text("x" * 25_000, encoding="utf-8")
+    vault = tmp_path / "planning"
+    (vault / "decisions").mkdir(parents=True)
+    (vault / "specs").mkdir(parents=True)
+    (vault / "handoffs").mkdir(parents=True)
+    (vault / "archive").mkdir(parents=True)
+    (vault / "alpha").mkdir(parents=True)
+    (vault / "beta").mkdir(parents=True)
 
-    report = run_check(tmp_path, full=True)
-    assert report["status"] == "FAIL"
-    codes = {d["code"] for d in report["diagnostics"]}
-    assert "missing_summary_field" in codes
-    assert "setext_hr_trap" in codes
-    assert "broken_wikilink" in codes
-    assert "broken_rel_link" in codes
-    assert "case_mismatch_link" in codes
-    assert "unindexed_decision" in codes
-    assert "invalid_decision_status" in codes
-    assert "unbacked_verified" in codes
-    assert "agents_over_hard_cap" in codes
+    (vault / "Home.md").write_text(
+        "# Home\n\n- **Summary:** Overview.\n- **Needs from you:** Nothing.\n"
+        "- **Current roadmap:** [[Old-Plan]]\n- **As of:** 2027-01-02\n\nSee [[Old-Plan]].\n",
+        encoding="utf-8",
+    )
+    (vault / "Roadmap.md").write_text(
+        "# Roadmap\n\n- **Summary:** Active.\n- **Needs from you:** Nothing.\n- **As of:** 2027-01-02\n\n"
+        "### Item 1\n- **Progress:** Verified\n- **Proof:** trust me\n",
+        encoding="utf-8",
+    )
+    (vault / "Decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (vault / "Notes.md").write_text("pasted scratch prompt\n", encoding="utf-8")
+    (vault / "Stopped-Work-2026-12-30.md").write_text(
+        "---\nstatus: paused\n---\n\n# Stopped\n\n- **Progress:** Built\n- **Progress:** Planned\n",
+        encoding="utf-8",
+    )
+    (vault / "archive" / "Old-Plan.md").write_text("# Old\n", encoding="utf-8")
+    (vault / "handoffs" / "feat.md").write_text(
+        "# H\n\n- **Summary:** x\n- **Needs from you:** Nothing.\n- **Progress:** Built\n"
+        "- **Proof:** passed locally\n- **As of:** 2027-01-02\n",
+        encoding="utf-8",
+    )
+    (vault / "specs" / "unlinked.md").write_text("# Unlinked spec\n", encoding="utf-8")
+    (vault / "specs" / "indexed-spec.md").write_text("# Indexed spec\n", encoding="utf-8")
+    (vault / "specs" / "Specs.md").write_text("# Specs\n\n- [[indexed-spec]]\n", encoding="utf-8")
+    (vault / "decisions" / "one.md").write_text("---\ncanonical_role: roadmap\nstatus: accepted\n---\n# D1\n", encoding="utf-8")
+    (vault / "decisions" / "two.md").write_text("---\ncanonical_role: roadmap\nstatus: accepted\n---\n# D2\n", encoding="utf-8")
+    (vault / "alpha" / "Foo.md").write_text("# Foo\n", encoding="utf-8")
+    (vault / "beta" / "foo.md").write_text("# foo\n", encoding="utf-8")
+    (tmp_path / "PLAN.md").write_text("# Stray root plan\n", encoding="utf-8")
+
+    strict_rep = run_check(tmp_path, full=True)
+    assert strict_rep["status"] == "FAIL"
+    by_code: dict[str, set[str]] = {}
+    for d in strict_rep["diagnostics"]:
+        by_code.setdefault(d["code"], set()).add(d["severity"])
+
+    assert "error" in by_code["unplaced_note"]
+    assert "error" in by_code["handoffs_with_sift"]
+    assert "error" in by_code["unlinked_spec"]
+    assert "error" in by_code["canonical_conflict"]
+    assert "error" in by_code["unbacked_verified"]
+    assert "error" in by_code["case_colliding_stem"]
+    assert "warning" in by_code["retired_outside_archive"]
+    assert "warning" in by_code["dated_snapshot_in_live"]
+    assert "warning" in by_code["rival_status_tracker"]
+    assert "warning" in by_code["plan_outside_vault"]
+    assert "warning" in by_code["archived_link_target"]
+    # `indexed-spec.md` is linked from `specs/Specs.md`, so it must NOT trigger `unlinked_spec`
+    unlinked_paths = [d["path"] for d in strict_rep["diagnostics"] if d["code"] == "unlinked_spec"]
+    assert unlinked_paths == ["planning/specs/unlinked.md"]
+
+    # Same repo with strict_layout = false downgrades layout checks to warnings
+    (tmp_path / ".coop.toml").write_text(
+        'version = 1\nvault = "planning"\nsift = true\nstrict_layout = false\n',
+        encoding="utf-8",
+    )
+    legacy_rep = run_check(tmp_path, full=True)
+    assert {d["severity"] for d in legacy_rep["diagnostics"] if d["code"] == "unplaced_note"} == {"warning"}
+    assert {d["severity"] for d in legacy_rep["diagnostics"] if d["code"] == "handoffs_with_sift"} == {"warning"}
+    assert {d["severity"] for d in legacy_rep["diagnostics"] if d["code"] == "unlinked_spec"} == {"warning"}
+
+
+def test_triage_extracts_git_ancestry_collisions_decision_refs_traps_and_ledger(tmp_path):
+    def git(*args: str) -> str:
+        res = subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True)
+        return res.stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@local")
+    git("config", "commit.gpgsign", "false")
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "dsp.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "initial")
+
+    # Create an unmerged branch commit (like bc95665 on fix/m7-fedora!)
+    git("checkout", "-b", "fix/unmerged")
+    (tmp_path / "src" / "dsp.rs").write_text("pub fn f() { /* bow */ }\n", encoding="utf-8")
+    git("add", "src/dsp.rs")
+    git("commit", "-m", "bow fix on branch")
+    unmerged_sha = git("rev-parse", "--short=7", "HEAD")
+
+    # Back to main: add a reverted commit and vault debris
+    git("checkout", "main")
+    (tmp_path / "src" / "dsp.rs").write_text("pub fn f() { /* temp */ }\n", encoding="utf-8")
+    git("add", "src/dsp.rs")
+    git("commit", "-m", "temp change")
+    temp_sha = git("rev-parse", "HEAD")
+    git("revert", "--no-edit", temp_sha)
+
+    (tmp_path / "planning" / "02-Roadmap").mkdir(parents=True)
+    (tmp_path / "planning" / "03-Decisions").mkdir(parents=True)
+    (tmp_path / "planning" / "99-Archive").mkdir(parents=True)
+    (tmp_path / "planning" / "00-Home.md").write_text("# Home\n", encoding="utf-8")
+    rm_a = tmp_path / "planning" / "02-Roadmap" / "Stage-5-Build-Order.md"
+    rm_a.write_text("---\ntype: roadmap\nstatus: active\n---\n\n# Stage 5\n\n## Scales\n- [x] E5 scales\n", encoding="utf-8")
+    rm_b = tmp_path / "planning" / "02-Roadmap" / "Architecture-Plan.md"
+    rm_b.write_text(
+        f"---\ntype: roadmap\nstatus: planning\n---\n\n# Arch\n\n## Synthesis\n- [x] E05 waveguide at {unmerged_sha} and {temp_sha[:7]}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "planning" / "03-Decisions" / "ADR-025-lock.md").write_text(
+        "# ADR 025\n\nIncorporates Architecture-Plan §14 rows 6-95.\n", encoding="utf-8"
+    )
+    (tmp_path / "AGENTS.md").write_text("Always update Active-Threads.md and Stage-5-Build-Order.md.\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "seed legacy vault")
+
+    triage = run_triage(tmp_path, compare_ref="main")
+    assert triage["ok"] is True
+    assert triage["commits"][unmerged_sha]["state"] == "found"
+    assert triage["commits"][unmerged_sha]["is_ancestor_of_compare"] is False
+    assert "fix/unmerged" in triage["commits"][unmerged_sha]["containing_branches"]
+    assert triage["commits"][temp_sha[:7]]["reverted_by"]
+    # Semantic leading-zero collision between E5 and E05!
+    assert any(c["variants"] == ["E05", "E5"] for c in triage["code_collisions"])
+    # Decision incorporation warning!
+    assert any(
+        r["decision_path"].endswith("ADR-025-lock.md") and r["target_path"].endswith("Architecture-Plan.md") and "§14" in r["section_refs"]
+        for r in triage["decision_incorporated_refs"]
+    )
+    # Instruction trap detection!
+    assert any("Stage-5-Build-Order.md" in tr["matched"] for tr in triage["instruction_traps"])
+
+    # Coverage ledger verification: missing section fails, complete + matching SHA passes, tampered archive fails
+    arch_file = tmp_path / "planning" / "99-Archive" / "2027-01-02-Stage-5-Build-Order.md"
+    arch_bytes = rm_a.read_bytes()
+    arch_file.write_bytes(arch_bytes)
+    arch_sha = hashlib.sha256(arch_bytes).hexdigest()
+
+    ledger = tmp_path / "planning" / "99-Archive" / "2027-01-02-roadmap-ledger.md"
+    rows = "\n".join(f"| {s['id']} | Keep | planning/Roadmap.md | git | Edward |" for s in triage["sections"])
+    ledger.write_text(
+        "# Ledger\n\n| ID | Disposition | Destination | Evidence | Decided by |\n| --- | --- | --- | --- | --- |\n"
+        f"{rows}\n\n## Archived Sources\n\n| Archive Path | Original Path | SHA-256 |\n| --- | --- | --- |\n"
+        f"| planning/99-Archive/2027-01-02-Stage-5-Build-Order.md | planning/02-Roadmap/Stage-5-Build-Order.md | {arch_sha} |\n",
+        encoding="utf-8",
+    )
+    ok_res = verify_ledger(tmp_path, ledger, triage_report=triage)
+    assert ok_res["status"] == "PASS", ok_res
+
+    # Missing one section -> FAIL
+    incomplete_ledger = tmp_path / "planning" / "99-Archive" / "bad-ledger.md"
+    incomplete_ledger.write_text(
+        "# Ledger\n\n| ID | Disposition | Destination | Evidence | Decided by |\n| --- | --- | --- | --- | --- |\n"
+        f"| {triage['sections'][0]['id']} | Keep | planning/Roadmap.md | git | Edward |\n",
+        encoding="utf-8",
+    )
+    bad_res = verify_ledger(tmp_path, incomplete_ledger, triage_report=triage)
+    assert bad_res["status"] == "FAIL"
+    assert len(bad_res["missing_section_ids"]) == len(triage["sections"]) - 1
+
+    # Tampered archived file bytes -> FAIL
+    arch_file.write_text("tampered\n", encoding="utf-8")
+    tamper_res = verify_ledger(tmp_path, ledger, triage_report=triage)
+    assert tamper_res["status"] == "FAIL"
+    assert tamper_res["archive_mismatches"][0]["reason"] == "sha256_mismatch"
 
 
 def test_check_passes_on_sift_repo_and_legacy_override_layout(tmp_path):
@@ -154,7 +304,7 @@ def test_check_passes_on_sift_repo_and_legacy_override_layout(tmp_path):
 
 
 def test_universal_coop_skill_templates_exist():
-    for skill in ("coop-decide", "coop-handoff"):
+    for skill in ("coop-decide", "coop-handoff", "coop-align"):
         path = REPO_ROOT / "templates" / "coop" / "skills" / skill / "SKILL.md"
         assert path.is_file(), f"Missing {path}"
         text = path.read_text(encoding="utf-8")

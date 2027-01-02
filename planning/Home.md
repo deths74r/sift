@@ -1,23 +1,24 @@
 # Sift Planning Home
 
-- **Summary:** Sift is a local collaboration hub for Antigravity, Claude Code, Codex, and OpenCode. We are piloting our plain-English Human-Agent Collaboration Protocol right here on `sift` alongside TECTON-07.
-- **Needs from you:** Use the new `planning/` layout and plain-English handoffs for ~10 real sessions, then decide whether we're ready to build the tiny `coop` checker CLI.
+- **Summary:** Sift is a local collaboration hub for Antigravity, Claude Code, Codex, and OpenCode. Phases 1–4 are merged on `main`, and we are now hardening anti-debris guards and legacy vault alignment.
+- **Needs from you:** Review the read-only TECTON-07 triage output once Batch 1 lands before we build `coop migrate-layout` and the OpenCode V2 plugin.
+- **Current roadmap:** [[Roadmap]]
 - **As of:** 2027-01-02
 
 ## Where Everything Lives
 
-- **[[Roadmap]]** — What we're building next, what's proven, and what isn't checked yet.
+- **[[Roadmap]]** — The single current roadmap (outcomes, blockers, and proof).
 - **[[Decisions]]** — Locked choices we don't want to keep re-debating.
 - **[[Open-Questions]]** — Open choices waiting on future feedback or evidence.
 - Protocol spec: `protocol/PROTOCOL.md` (lives outside `planning/` so Obsidian stays focused on project notes).
 
 ## Current Top 3 Outcomes
 
-1. **Reliable parallel sessions & safe vault viewing** — Parallel agents no longer overwrite each other's handoffs or file locks, and `sift-watch` refuses stale saves and scans `planning/` properly. *(Built; Linux tests pass, Windows untested.)*
-2. **Readable Human-Agent Protocol (`v0.1`) & `coop` CLI** — `protocol/PROTOCOL.md`, zero-dependency `coop init` / `coop check`, and `coop-decide` / `coop-handoff` skills are built. *(Built; Linux tests pass, ~10-session usability pilot in progress.)*
-3. **Transit-Loom × Obsidian Vault desktop monitor** — Merged to `main`; live graph + Markdown vault on the default view (with `--classic` for the legacy desk). *(Built; Linux tests pass, Windows untested.)*
+1. **Reliable parallel sessions & safe vault viewing** — Per-worktree/session file locks, branch-scoped handoffs with `needs_human`, and conflict-safe `sift-watch` saves are merged on `main`. *(Built; Linux tests pass, Windows untested.)*
+2. **Human-Agent Protocol & `coop` CLI** — `protocol/PROTOCOL.md`, `coop init`, `coop check`, and `coop-decide` / `coop-handoff` are merged on `main` and installed locally. *(Built; Linux tests pass, Windows untested.)*
+3. **Anti-debris guards & legacy alignment (`feat/coop-anti-debris`)** — Closed layout, `strict_layout`, read-only `coop check --triage`, coverage-ledger validation, and `coop-align`. *(In progress.)*
 
 ## Agent details
-- Repo root manifest: `.coop.toml` (`sift = true`, `vault = "planning"`).
+- Repo root manifest: `.coop.toml` (`sift = true`, `vault = "planning"`, `strict_layout = true`).
 - Live tasks, file locks, handoffs, and second opinions live in Sift—never duplicated here.
-- Update this file only on milestones or merges to `main`.
+- Update this file only on milestones or merges to `main`, and never add a second roadmap file.

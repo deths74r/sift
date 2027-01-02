@@ -9,9 +9,11 @@ from typing import Any
 
 MANIFEST_FILENAME = ".coop.toml"
 
-ALLOWED_TOP_KEYS = frozenset({"version", "vault", "sift", "paths", "budgets", "cache_worktrees"})
+ALLOWED_TOP_KEYS = frozenset(
+    {"version", "vault", "sift", "strict_layout", "paths", "budgets", "cache_worktrees"}
+)
 ALLOWED_PATH_KEYS = frozenset(
-    {"home", "decisions", "decisions_index", "archive", "roadmap", "open_questions"}
+    {"home", "guide", "decisions", "decisions_index", "archive", "roadmap", "open_questions"}
 )
 ALLOWED_BUDGET_KEYS = frozenset({"root_agents_bytes", "subdir_agents_bytes", "hard_cap_bytes"})
 FORBIDDEN_KEYS = frozenset({"verify_command", "command", "cmd", "exec", "shell", "script"})
@@ -24,6 +26,7 @@ class ManifestError(ValueError):
 @dataclass(frozen=True)
 class CoopPaths:
     home: str = "Home.md"
+    guide: str = "Guide.md"
     decisions: str = "decisions"
     decisions_index: str = "Decisions.md"
     archive: str = "archive"
@@ -44,7 +47,9 @@ class CoopManifest:
     version: int = 1
     vault: str = "planning"
     sift: bool | None = None
+    strict_layout: bool = False
     paths: CoopPaths = field(default_factory=CoopPaths)
+    explicit_path_keys: frozenset[str] = field(default_factory=frozenset)
     budgets: CoopBudgets = field(default_factory=CoopBudgets)
     cache_worktrees: tuple[str, ...] = ()
 
@@ -61,7 +66,7 @@ def validate_relative_path(raw: Any, field_name: str) -> str:
         raise ManifestError(f"'{field_name}' cannot be empty.")
     if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha()):
         raise ManifestError(f"'{field_name}' must be a relative path (got {raw!r}).")
-    norm = cleaned.lstrip("./") if cleaned.startswith("./") else cleaned
+    norm = cleaned[2:] if cleaned.startswith("./") else cleaned
     norm = norm.rstrip("/")
     if not norm:
         raise ManifestError(f"'{field_name}' must point to a relative path inside the repository.")
@@ -105,8 +110,7 @@ def load_manifest(repo_root: Path) -> CoopManifest:
     if isinstance(version, bool) or version != 1:
         raise ManifestError(f"{MANIFEST_FILENAME} requires integer 'version = 1' (got {version!r}).")
 
-    vault_raw = data.get("vault", "planning")
-    vault = validate_relative_path(vault_raw, "vault")
+    vault = validate_relative_path(data.get("vault", "planning"), "vault")
 
     if "sift" not in data:
         raise ManifestError(f"{MANIFEST_FILENAME} requires explicit 'sift = true' or 'sift = false'.")
@@ -114,6 +118,12 @@ def load_manifest(repo_root: Path) -> CoopManifest:
     if not isinstance(sift_val, bool):
         raise ManifestError(
             f"'sift' must be explicit boolean true or false (no 'auto' mode; got {sift_val!r})."
+        )
+
+    strict_val = data.get("strict_layout", False)
+    if not isinstance(strict_val, bool):
+        raise ManifestError(
+            f"'strict_layout' must be a boolean true or false (got {strict_val!r})."
         )
 
     paths_raw = data.get("paths", {})
@@ -126,6 +136,7 @@ def load_manifest(repo_root: Path) -> CoopManifest:
     defaults_p = CoopPaths()
     paths = CoopPaths(
         home=validate_relative_path(paths_raw["home"], "paths.home") if "home" in paths_raw else defaults_p.home,
+        guide=validate_relative_path(paths_raw["guide"], "paths.guide") if "guide" in paths_raw else defaults_p.guide,
         decisions=validate_relative_path(paths_raw["decisions"], "paths.decisions")
         if "decisions" in paths_raw
         else defaults_p.decisions,
@@ -175,7 +186,9 @@ def load_manifest(repo_root: Path) -> CoopManifest:
         version=version,
         vault=vault,
         sift=sift_val,
+        strict_layout=strict_val,
         paths=paths,
+        explicit_path_keys=frozenset(paths_raw.keys()),
         budgets=budgets,
         cache_worktrees=tuple(x.strip() for x in cache_raw),
     )

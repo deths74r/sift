@@ -1,30 +1,37 @@
 # Sift & Protocol Roadmap
 
-- **Summary:** Phase 1 safety and readability fixes are built and passing on Linux. We are now piloting the plain-English `planning/` format before writing the `coop` CLI.
-- **Needs from you:** Nothing right now—try reading `sift-watch` and new handoffs over the next ~10 sessions and note anything that still feels cryptic or noisy.
+- **Summary:** Phases 1–4 (Sift session/handoff fixes, protocol spec, starter vault, and `coop` CLI) are merged on `main`. Anti-debris guards and safe legacy vault alignment are now in progress.
+- **Needs from you:** Review the read-only TECTON-07 triage output once Batch 1 lands before starting Batch 2 (`coop migrate-layout`, `canonical_docs`, and the OpenCode V2 plugin).
 - **As of:** 2027-01-02
 
 ## Active Outcomes
 
-### 1. Safe parallel sessions & trustworthy `sift-watch` editing (Phase 1)
-- **What gets better:** Two agents on separate branches or sessions no longer overwrite each other's handoffs or file locks; `sift-watch` refuses stale `Ctrl+S` overwrites and indexes `planning/` accurately.
+### 1. Safe parallel sessions & frozen `sift-watch` (Phase 1)
+- **What gets better:** Separate branches and sessions no longer overwrite each other's handoffs or file locks; `sift-watch` refuses stale `Ctrl+S` overwrites and scans `planning/` accurately. `watch-gui/` is now frozen while we build the lighter OpenCode V2 plugin.
 - **Progress:** Built
-- **Proof:** `SIFT_DISABLE_NOTIFICATIONS=1 uv run pytest -v` passed (55 passed, 3 live smoke skipped) and `cargo test --locked` passed (29 passed) on Linux at `fba9162`. Not checked yet: Windows test run and live interactive UI smoke check.
+- **Proof:** Merged on `main`; Linux Python tests passed (55 passed, 3 live smoke skipped at `fba9162`) and Rust `watch-gui` tests passed (29 passed). Not checked yet: Windows test run and live interactive UI smoke check.
 
-### 2. Human-Agent Protocol v0.1 spec & real-world pilot (Phases 2–3)
-- **What gets better:** Plans, roadmaps, decisions, and handoffs stay readable in 10–15 seconds without decoding internal IDs, and decisions are prompted cleanly instead of buried in prose.
+### 2. Human-Agent Protocol v0.1, `coop` CLI & universal skills (Phases 2 & 4)
+- **What gets better:** One zero-dependency CLI (`coop init`, `coop check`) plus universal skills synced across all four AI apps keep plans readable and decisions interactive.
+- **Progress:** Built
+- **Proof:** Merged on `main` (`6f8c053` / `297765e`); Linux Python tests passed (61 passed, 3 live smoke skipped), `coop check --full` passed (0 errors, 0 warnings), and global binaries/skills verified on Fedora. Not checked yet: Windows `install.ps1` run and ~10-session usability pilot.
+
+### 3. Anti-debris guards, triage & `coop-align` (Batch 1)
+- **What gets better:** Stops agents from spawning competing roadmaps, dated pause snapshots, or loose scratch notes, and extracts Git/section facts plus a coverage-ledger check so messy legacy vaults can be safely reconciled without dropping commitments.
 - **Progress:** In progress
-- **Proof:** `protocol/PROTOCOL.md` drafted and pilot vault created in `sift`. Still needs ~10 real handoffs across `sift` and TECTON-07 to prove readability holds up in daily use.
+- **Proof:** Not verified yet (being built on `feat/coop-anti-debris`).
 
-### 3. Tiny `coop` CLI & 2 skills (Phase 4)
-- **What gets better:** One zero-dependency command (`coop init`, `coop check`) to scaffold and check any repo's `planning/` vault, plus `coop-decide` and `coop-handoff` skills installed across all four AI tools.
-- **Progress:** Built
-- **Proof:** Verified locally on Linux via `pytest` (including stdlib-only import audit, legacy TECTON-style `[paths]` test, and live check on `sift`). Not checked yet: Windows run of `install.ps1` and the ~10-session usability pilot.
+### 4. Safe mechanical rename, `canonical_docs` & OpenCode V2 plugin (Batch 2)
+- **What gets better:** Adds `coop migrate-layout` (reconcile/archive first, rename folders and strip `ADR-NNN-` second), returns `canonical_docs` in `get_briefing`, and adds a read-only OpenCode Desktop side panel + cache-friendly auto-brief hook in `opencode-plugin/`.
+- **Progress:** Planned
+- **Blocked by:** Waiting on review of Batch 1's read-only TECTON-07 triage run.
+- **Proof:** Not verified (not built yet).
 
-### 4. Land `feat/transit-loom-vault` onto `main`
-- **What gets better:** Makes the Transit-Loom × Obsidian Vault monitor, OpenCode support, and Phase 1 fixes the default Sift build.
-- **Progress:** Built
-- **Proof:** Fast-forward merged onto `main` with Linux Python tests (55 passed, 3 live smoke skipped) and Rust `watch-gui` tests (29 passed) passing. Not checked yet: Windows test run and live interactive visual check.
+### 5. Align TECTON-07 planning vault (Batch 3)
+- **What gets better:** Replaces TECTON-07's 237 KB of overlapping `02-Roadmap/` docs with one plain-English `Roadmap.md` while archiving every original byte-for-byte with a full coverage ledger.
+- **Progress:** Planned
+- **Blocked by:** Waiting on Batches 1–2, Windows `coop` upgrade, and a clean worktree (never touching the 56 unstaged M7 mirror files).
+- **Proof:** Not verified (not started yet).
 
 ## Agent details
-- See [[Home]] and [[Decisions]]. Live task ownership and worktree jobs live in Sift.
+- See [[Home]], [[Decisions]], and [[Open-Questions]]. Live task ownership and worktree jobs live in Sift.

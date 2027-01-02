@@ -35,7 +35,7 @@ Use this skill whenever a design choice, trade-off, or open question needs the h
    Related files, Sift decision/evidence IDs, and links.
    ```
    *(If replacing an older decision, keep the old file and mark its Status `Replaced` pointing to the new file—never delete history.)*
-2. Add a 1-line link in `planning/Decisions.md` (and remove the resolved item from `planning/Open-Questions.md` if present).
+2. Add a 1-line link in `planning/Decisions.md` (and remove the resolved item from `planning/Open-Questions.md` and update `planning/Roadmap.md` / `planning/Home.md` **in the same commit** if the decision changes an active outcome).
 3. If `sift = true`, record/link the Sift decision pointing to the vault note (Sift holds the binding human approval ruling; the vault note holds the full rationale).
 
 ## 4. Verify

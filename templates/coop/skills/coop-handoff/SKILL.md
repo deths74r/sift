@@ -38,8 +38,10 @@ Write one ephemeral note at `planning/handoffs/<branch>.md` (archive/delete on p
 Branch, commit SHA, files touched, test counts, and next steps.
 ```
 
-## 3. Sync Hub Notes Only When Earned
-Update `planning/Home.md` only on milestones or merges to the default branch (never per commit). If you touched `planning/`, run `coop check` and confirm `STATUS: PASS`.
+## 3. Keep Canonical Vault Docs Current (Same Commit)
+- Never spawn a second roadmap, master plan, dated pause snapshot, or loose scratch note in `planning/`—edit the single canonical `Roadmap.md` in place.
+- If this session changed an outcome's progress/proof or settled an open question, update `Roadmap.md`, `Open-Questions.md`, and `Home.md` (on milestones or merges) **in the same commit**.
+- If you touched `planning/`, run `coop check` and confirm `STATUS: PASS`. If `coop check` flags legacy planning debris, offer to run `coop-align`.
 
 ## 4. Close with a Short Plain-English Reply
 Lead with what changed, what is still unproven, and (if a choice is needed) immediately invoke your client's interactive question prompt.
