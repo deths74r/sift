@@ -101,15 +101,31 @@ impl SiftPaths {
         PathBuf::from(s)
     }
 
-    /// Lightweight metadata fingerprint across sift.db, sift.db-wal, sync_state.json, and worker.pid.
+    /// Lightweight metadata fingerprint across sift.db, sift.db-wal, sync_state.json, worker.pid,
+    /// and optionally the active workspace's `.git/HEAD` + `packed-refs` + `refs/heads`.
     /// Does not open any SQLite handle, so Windows `sift sync pull` is never blocked.
     pub fn poll_fingerprint(&self) -> String {
-        let files = [
+        self.poll_fingerprint_for(None)
+    }
+
+    pub fn poll_fingerprint_for(&self, workspace_path: Option<&Path>) -> String {
+        let mut files = vec![
             self.db_path.clone(),
             self.db_wal_path(),
             self.sync_state_path(),
             self.worker_pid_path(),
         ];
+        if let Some(ws) = workspace_path {
+            let git_dir = ws.join(".git");
+            if git_dir.is_dir() {
+                files.push(git_dir.join("HEAD"));
+                files.push(git_dir.join("packed-refs"));
+                files.push(git_dir.join("refs").join("heads"));
+                files.push(git_dir.join("logs").join("HEAD"));
+            } else if git_dir.is_file() {
+                files.push(git_dir);
+            }
+        }
         let mut parts = Vec::with_capacity(files.len());
         for path in &files {
             match fs::metadata(path) {

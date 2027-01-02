@@ -6,6 +6,7 @@ mod docs;
 mod fonts;
 mod graph;
 mod icons;
+mod live_graph;
 mod loom_canvas;
 mod math;
 mod model;

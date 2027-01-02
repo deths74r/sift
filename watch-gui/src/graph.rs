@@ -43,6 +43,86 @@ pub enum StrandStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
+pub enum StrandKind {
+    Trunk,
+    Branch,
+    Worktree,
+    ConsultStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum EdgeKind {
+    Along,
+    Fork,
+    Merge,
+    FastForward,
+    Forecast,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct GraphEdge {
+    pub from_station_id: String,
+    pub to_station_id: String,
+    pub kind: EdgeKind,
+    pub strand_id: String,
+    pub provenance: ProvenanceTier,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ConsultArchOverlay {
+    pub id: String,
+    pub strand_id: String,
+    pub from_station_id: String,
+    pub to_station_id: String,
+    pub caller: ActorKey,
+    pub peer: ActorKey,
+    pub count: usize,
+    pub failed_count: usize,
+    pub live: bool,
+    pub label: String,
+    pub note_id: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct FoldedRunOverlay {
+    pub id: String,
+    pub strand_id: String,
+    pub from_station_id: String,
+    pub to_station_id: String,
+    pub count: usize,
+    pub label: String,
+    pub commits: Vec<FoldedCommit>,
+    pub note_id: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct HandoffGateOverlay {
+    pub id: String,
+    pub at_station_id: String,
+    pub from_machine: String,
+    pub to_machine: String,
+    pub label: String,
+    pub handoff_count: usize,
+    pub note_id: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct PivotZoneOverlay {
+    pub id: String,
+    pub at_station_id: String,
+    pub label: String,
+    pub sublabel: String,
+    pub note_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
 pub enum StationKind {
     Shaping,
     Commit,
@@ -179,13 +259,17 @@ pub struct SettledStrand {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct Strand {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    pub kind: StrandKind,
     pub owner: ActorKey,
     pub status: StrandStatus,
     pub lane: usize,
+    /// Terraced vertical row in Macro view (`0` = v1 baseline, `1` = v2 upper terrace, `-1`/`-2` = lower spurs, `2` = upper branch).
+    pub macro_row: i8,
     pub birth_u: f32,
     pub death_u: f32,
     pub primary_note_id: String,
@@ -200,7 +284,9 @@ pub struct Station {
     pub u: f32,
     pub kind: StationKind,
     pub label: String,
+    pub short_label: String,
     pub sublabel: String,
+    pub priority: u8,
     pub sha: Option<String>,
     pub actor: ActorKey,
     pub provenance: ProvenanceTier,
@@ -335,10 +421,16 @@ pub struct ProjectGraph {
     pub settled_strands: Vec<SettledStrand>,
     pub folded_run_commits: Vec<FoldedCommit>,
     pub stations: Vec<Station>,
+    pub edges: Vec<GraphEdge>,
+    pub consult_arches: Vec<ConsultArchOverlay>,
+    pub folded_runs: Vec<FoldedRunOverlay>,
+    pub handoff_gates: Vec<HandoffGateOverlay>,
+    pub pivot_zones: Vec<PivotZoneOverlay>,
     pub notes: Vec<VaultNote>,
     pub backlinks_by_note: HashMap<String, Vec<BacklinkEntry>>,
     pub outgoing_by_note: HashMap<String, Vec<String>>,
     pub default_note_id: String,
+    pub workspace_path: Option<PathBuf>,
     pub pivot_weir_u: f32,
     pub handoff_gate_u: f32,
     pub now_u: f32,
@@ -665,9 +757,11 @@ impl ProjectGraph {
                 id: "wg".into(),
                 title: "Waveguide Clamp (±0.98)".into(),
                 subtitle: "Claude → Codex approved · awaiting your merge".into(),
+                kind: StrandKind::Worktree,
                 owner: ActorKey::Claude,
                 status: StrandStatus::NeedsMerge,
                 lane: 0,
+                macro_row: -1,
                 birth_u: 580.0,
                 death_u: 918.0,
                 primary_note_id: "Waveguide-Clamp".into(),
@@ -676,9 +770,11 @@ impl ProjectGraph {
                 id: "core".into(),
                 title: "Core DSP Foundation".into(),
                 subtitle: "Shared · 14 commits · settled".into(),
+                kind: StrandKind::Trunk,
                 owner: ActorKey::Antigravity,
                 status: StrandStatus::Settled,
                 lane: 1,
+                macro_row: 0,
                 birth_u: 46.0,
                 death_u: 642.0,
                 primary_note_id: "Stage-1-Core-DSP".into(),
@@ -687,9 +783,11 @@ impl ProjectGraph {
                 id: "rt2x".into(),
                 title: "2× Real-Time Lock".into(),
                 subtitle: "Claude · merged 9917a64 → v2 mainline".into(),
+                kind: StrandKind::Branch,
                 owner: ActorKey::Claude,
                 status: StrandStatus::Merged,
                 lane: 2,
+                macro_row: 1,
                 birth_u: 580.0,
                 death_u: 702.0,
                 primary_note_id: "M7-Stage-2-Plan".into(),
@@ -698,9 +796,11 @@ impl ProjectGraph {
                 id: "qa".into(),
                 title: "Audio QA & Linux Handoff".into(),
                 subtitle: "Codex · qualifying Fedora 45".into(),
+                kind: StrandKind::Branch,
                 owner: ActorKey::Codex,
                 status: StrandStatus::Active,
                 lane: 3,
+                macro_row: 1,
                 birth_u: 702.0,
                 death_u: 978.0,
                 primary_note_id: "M7-Stage-2-Evidence".into(),
@@ -709,9 +809,11 @@ impl ProjectGraph {
                 id: "os4x".into(),
                 title: "4× Oversampling Path".into(),
                 subtitle: "Retired at Plan Rev 2 · 1.94 ms".into(),
+                kind: StrandKind::Branch,
                 owner: ActorKey::Claude,
                 status: StrandStatus::Retired,
                 lane: 4,
+                macro_row: 0,
                 birth_u: 342.0,
                 death_u: 460.0,
                 primary_note_id: "Blind-Review-audio-rs-148".into(),
@@ -761,7 +863,9 @@ impl ProjectGraph {
                 u: 46.0,
                 kind: StationKind::Shaping,
                 label: "Shaping · v1".into(),
+                short_label: "8d99b3c".into(),
                 sublabel: "8d99b3c".into(),
+                priority: 80,
                 sha: Some("8d99b3c".into()),
                 actor: ActorKey::Antigravity,
                 provenance: ProvenanceTier::Recorded,
@@ -777,7 +881,9 @@ impl ProjectGraph {
                 u: 215.0,
                 kind: StationKind::FoldedRun,
                 label: "14 commits · 3d".into(),
+                short_label: "14 commits".into(),
                 sublabel: "SIMD filter · 18/18".into(),
+                priority: 65,
                 sha: Some("4cb4f85".into()),
                 actor: ActorKey::Claude,
                 provenance: ProvenanceTier::Derived,
@@ -793,7 +899,9 @@ impl ProjectGraph {
                 u: 440.0,
                 kind: StationKind::Commit,
                 label: "d9a6ec1".into(),
+                short_label: "d9a6ec1".into(),
                 sublabel: "Core DSP parent".into(),
+                priority: 45,
                 sha: Some("d9a6ec1".into()),
                 actor: ActorKey::Claude,
                 provenance: ProvenanceTier::Recorded,
@@ -809,7 +917,9 @@ impl ProjectGraph {
                 u: 398.0,
                 kind: StationKind::BlindReview,
                 label: "1.94 ms > 1.50 ms".into(),
+                short_label: "1.94 ms".into(),
                 sublabel: "Blind review · Cl × Cx".into(),
+                priority: 85,
                 sha: Some("ef62a29".into()),
                 actor: ActorKey::Codex,
                 provenance: ProvenanceTier::Recorded,
@@ -825,7 +935,9 @@ impl ProjectGraph {
                 u: 520.0,
                 kind: StationKind::PlanPivot,
                 label: "Plan Rev 2".into(),
+                short_label: "Rev 2".into(),
                 sublabel: "Stage 2 refraction".into(),
+                priority: 95,
                 sha: Some("e559fdd".into()),
                 actor: ActorKey::Antigravity,
                 provenance: ProvenanceTier::Recorded,
@@ -841,7 +953,9 @@ impl ProjectGraph {
                 u: 584.0,
                 kind: StationKind::Commit,
                 label: "e559fdd".into(),
+                short_label: "e559fdd".into(),
                 sublabel: "1.18 ms · 0 xruns".into(),
+                priority: 60,
                 sha: Some("e559fdd".into()),
                 actor: ActorKey::Claude,
                 provenance: ProvenanceTier::Recorded,
@@ -857,7 +971,9 @@ impl ProjectGraph {
                 u: 642.0,
                 kind: StationKind::Merge,
                 label: "Merge 9917a64".into(),
+                short_label: "9917a64".into(),
                 sublabel: "2 parents".into(),
+                priority: 90,
                 sha: Some("9917a64".into()),
                 actor: ActorKey::Claude,
                 provenance: ProvenanceTier::Recorded,
@@ -873,7 +989,9 @@ impl ProjectGraph {
                 u: 702.0,
                 kind: StationKind::Handoff,
                 label: "Win 11 → Fedora 45".into(),
+                short_label: "Win 11 → F45".into(),
                 sublabel: "OS handoff · 14m ago".into(),
+                priority: 88,
                 sha: Some("9917a64".into()),
                 actor: ActorKey::Codex,
                 provenance: ProvenanceTier::Recorded,
@@ -889,7 +1007,9 @@ impl ProjectGraph {
                 u: 918.0,
                 kind: StationKind::NeedsMerge,
                 label: "Waveguide Clamp".into(),
+                short_label: "Clamp ◇".into(),
                 sublabel: "Claude awaiting merge · 42/42".into(),
+                priority: 100,
                 sha: Some("job_d385d261".into()),
                 actor: ActorKey::Claude,
                 provenance: ProvenanceTier::Recorded,
@@ -905,7 +1025,9 @@ impl ProjectGraph {
                 u: 918.0,
                 kind: StationKind::LiveHead,
                 label: "NOW · Fedora QA".into(),
+                short_label: "NOW".into(),
                 sublabel: "Codex qualifying · r-123".into(),
+                priority: 98,
                 sha: None,
                 actor: ActorKey::Codex,
                 provenance: ProvenanceTier::Recorded,
@@ -921,7 +1043,9 @@ impl ProjectGraph {
                 u: 978.0,
                 kind: StationKind::Forecast,
                 label: "Stage 3 · M7 Tag".into(),
+                short_label: "M7 Tag".into(),
                 sublabel: "forecast".into(),
+                priority: 55,
                 sha: None,
                 actor: ActorKey::Antigravity,
                 provenance: ProvenanceTier::Forecast,
@@ -1520,10 +1644,16 @@ impl ProjectGraph {
             settled_strands,
             folded_run_commits,
             stations,
+            edges: vec![],
+            consult_arches: vec![],
+            folded_runs: vec![],
+            handoff_gates: vec![],
+            pivot_zones: vec![],
             notes,
             backlinks_by_note: HashMap::new(),
             outgoing_by_note: HashMap::new(),
             default_note_id: "Waveguide-Clamp".into(),
+            workspace_path: None,
             pivot_weir_u: 520.0,
             handoff_gate_u: 702.0,
             now_u: 918.0,
@@ -1616,9 +1746,17 @@ impl ProjectGraph {
                 id: st.id.clone(),
                 title: trunc_ellipsis(&st.title, 54),
                 subtitle: trunc_ellipsis(&format!("{} · {}", st.status_badge, st.plain_status), 48),
+                kind: if lane == 0 { StrandKind::Trunk } else if st.needs_you { StrandKind::Worktree } else { StrandKind::Branch },
                 owner,
                 status,
                 lane,
+                macro_row: match lane {
+                    0 => 0,
+                    1 => 1,
+                    2 => -1,
+                    3 => 2,
+                    _ => -2,
+                },
                 birth_u,
                 death_u,
                 primary_note_id: st.id.clone(),
@@ -1658,8 +1796,10 @@ impl ProjectGraph {
                     u,
                     kind,
                     label: trunc_ellipsis(&node.headline, 24),
+                    short_label: trunc_ellipsis(&node.headline, 14),
                     sublabel: format!("{} · {}", node.actor, node.ts),
-                    sha: st.branch.clone(),
+                    priority: if st.needs_you && ni + 1 == node_count { 95 } else if ni + 1 == node_count { 80 } else { 55 },
+                    sha: None,
                     actor: node.actor_key,
                     provenance: ProvenanceTier::Recorded,
                     citation: format!("Recorded · {} · {}", node.kind, node.id),
@@ -1928,10 +2068,16 @@ impl ProjectGraph {
             settled_strands,
             folded_run_commits: vec![],
             stations,
+            edges: vec![],
+            consult_arches: vec![],
+            folded_runs: vec![],
+            handoff_gates: vec![],
+            pivot_zones: vec![],
             notes,
             backlinks_by_note: HashMap::new(),
             outgoing_by_note: HashMap::new(),
             default_note_id,
+            workspace_path: Some(workspace_root),
             pivot_weir_u: 520.0,
             handoff_gate_u: 702.0,
             now_u: 918.0,
@@ -2021,7 +2167,7 @@ impl ProjectGraph {
     }
 }
 
-fn trunc_ellipsis(s: &str, max_chars: usize) -> String {
+pub(crate) fn trunc_ellipsis(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_string()

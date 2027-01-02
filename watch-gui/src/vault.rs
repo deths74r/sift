@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -32,6 +33,7 @@ use crate::graph::{
     save_repo_markdown,
 };
 use crate::icons::{Icon, icon};
+use crate::live_graph::build_live_graph;
 use crate::loom_canvas::{
     MapRenderParams, SharedHitTargets, SharedStarTargets, StripDetent, StripRenderParams,
     render_main_map_canvas, render_star_graph_canvas, render_transit_strip_canvas,
@@ -76,7 +78,7 @@ pub struct TransitLoomApp {
     paths: SiftPaths,
     workspace_filter: Option<String>,
     snapshot: WatchSnapshot,
-    graph: ProjectGraph,
+    graph: Arc<ProjectGraph>,
     dock: DockState,
     demo_mode: bool,
     classic_mode: bool,
@@ -157,17 +159,17 @@ impl TransitLoomApp {
         if let Some(ref th) = theme_override {
             dock.theme = ThemeId::from_id_str(th);
         }
-        let last_fingerprint = paths.poll_fingerprint();
         let snapshot = if demo_mode {
             demo_snapshot()
         } else {
             load_snapshot(&paths, workspace_filter.as_deref())
         };
         let graph = if demo_mode {
-            ProjectGraph::demo_tecton07()
+            Arc::new(ProjectGraph::demo_tecton07())
         } else {
-            ProjectGraph::from_snapshot(&snapshot)
+            Arc::new(build_live_graph(&paths, workspace_filter.as_deref(), &snapshot))
         };
+        let last_fingerprint = paths.poll_fingerprint_for(graph.workspace_path.as_deref());
 
         let active_note_id = graph.default_note_id.clone();
         let initial_tabs = if graph.is_demo {
@@ -343,7 +345,7 @@ impl TransitLoomApp {
                     if view.demo_mode || view.classic_mode || view.edit_mode {
                         return None;
                     }
-                    let fp = view.paths.poll_fingerprint();
+                    let fp = view.paths.poll_fingerprint_for(view.graph.workspace_path.as_deref());
                     if fp != view.last_fingerprint {
                         Some((view.paths.clone(), view.workspace_filter.clone(), fp))
                     } else {
@@ -352,15 +354,19 @@ impl TransitLoomApp {
                 });
                 let Ok(maybe) = poll else { break };
                 if let Some((paths, ws, new_fp)) = maybe {
-                    let snap = cx
+                    let (snap, new_graph) = cx
                         .background_executor()
-                        .spawn(async move { load_snapshot(&paths, ws.as_deref()) })
+                        .spawn(async move {
+                            let snap = load_snapshot(&paths, ws.as_deref());
+                            let g = Arc::new(build_live_graph(&paths, ws.as_deref(), &snap));
+                            (snap, g)
+                        })
                         .await;
                     let res = this.update(cx, |view, cx| {
                         if !view.demo_mode {
                             view.last_fingerprint = new_fp;
                             view.snapshot = snap;
-                            view.graph = ProjectGraph::from_snapshot(&view.snapshot);
+                            view.graph = new_graph;
                             if view.graph.note(&view.active_note_id).is_none() {
                                 view.active_note_id = view.graph.default_note_id.clone();
                             }
@@ -528,13 +534,14 @@ impl TransitLoomApp {
         if self.edit_mode {
             // Pull edits back into memory before returning to Reading View
             let updated = self.md_editor.read(cx).text();
-            if let Some(n) = self.graph.note_mut(&self.active_note_id) {
+            let g_mut = Arc::make_mut(&mut self.graph);
+            if let Some(n) = g_mut.note_mut(&self.active_note_id) {
                 if n.markdown != updated {
                     n.markdown = updated;
                     self.edit_dirty = true;
                 }
             }
-            self.graph.rebuild_link_index();
+            g_mut.rebuild_link_index();
             self.edit_mode = false;
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -560,10 +567,11 @@ impl TransitLoomApp {
             .graph
             .note(&self.active_note_id)
             .map(|n| (n.is_writable_repo_doc, n.disk_path.clone(), n.slug.clone()));
-        if let Some(n) = self.graph.note_mut(&self.active_note_id) {
+        let g_mut = Arc::make_mut(&mut self.graph);
+        if let Some(n) = g_mut.note_mut(&self.active_note_id) {
             n.markdown = updated.clone();
         }
-        self.graph.rebuild_link_index();
+        g_mut.rebuild_link_index();
 
         match disk_info {
             Some((true, Some(path), slug)) => match save_repo_markdown(&path, &updated) {
@@ -602,10 +610,11 @@ impl TransitLoomApp {
         self.edit_mode = false;
         if self.demo_mode {
             self.snapshot = demo_snapshot();
-            self.graph = ProjectGraph::demo_tecton07();
+            self.graph = Arc::new(ProjectGraph::demo_tecton07());
         } else {
             self.snapshot = load_snapshot(&self.paths, self.workspace_filter.as_deref());
-            self.graph = ProjectGraph::from_snapshot(&self.snapshot);
+            self.graph = Arc::new(build_live_graph(&self.paths, self.workspace_filter.as_deref(), &self.snapshot));
+            self.last_fingerprint = self.paths.poll_fingerprint_for(self.graph.workspace_path.as_deref());
         }
         self.active_note_id = self.graph.default_note_id.clone();
         self.tabs = if self.graph.is_demo {
@@ -637,7 +646,8 @@ impl TransitLoomApp {
         self.demo_mode = false;
         self.workspace_filter = ws_id;
         self.snapshot = load_snapshot(&self.paths, self.workspace_filter.as_deref());
-        self.graph = ProjectGraph::from_snapshot(&self.snapshot);
+        self.graph = Arc::new(build_live_graph(&self.paths, self.workspace_filter.as_deref(), &self.snapshot));
+        self.last_fingerprint = self.paths.poll_fingerprint_for(self.graph.workspace_path.as_deref());
         self.active_note_id = self.graph.default_note_id.clone();
         self.tabs = self.graph.notes.iter().take(4).map(|n| n.id.clone()).collect();
         self.sync_editor_from_active(cx);
@@ -1325,7 +1335,7 @@ impl TransitLoomApp {
 
         // GPU Canvas container with pointer hover, click & wheel zoom
         let canvas_el = render_main_map_canvas(MapRenderParams {
-            graph: self.graph.clone(),
+            graph: Arc::clone(&self.graph),
             pal: *pal,
             morph_t: self.morph_t,
             pan_x: self.pan_x,
@@ -1755,7 +1765,7 @@ impl TransitLoomApp {
 
         // 1. Top Docked 3-Detent Transit Strip
         let strip_canvas = render_transit_strip_canvas(StripRenderParams {
-            graph: self.graph.clone(),
+            graph: Arc::clone(&self.graph),
             pal: *pal,
             detent: self.strip_detent,
             active_station_id: active_station_id.clone(),
@@ -1858,8 +1868,8 @@ impl TransitLoomApp {
             let title = self
                 .graph
                 .note(tid)
-                .map(|n| n.title.clone())
-                .unwrap_or_else(|| tid.clone());
+                .map(|n| crate::graph::trunc_ellipsis(&n.title, 26))
+                .unwrap_or_else(|| crate::graph::trunc_ellipsis(tid, 26));
             let open_id = tid.clone();
             let close_id = tid.clone();
             tab_strip = tab_strip.child(

@@ -4,8 +4,10 @@
 //! `dash_array`), `linear_gradient`, and `ShapedLine` text painting — zero CPU SVG rasterization.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Bounds, Font, FontStyle, FontWeight, Hsla, PathBuilder, Pixels, Point,
@@ -15,7 +17,7 @@ use gpui::{
 
 use crate::fonts::{FONT_MONO, FONT_SANS};
 use crate::graph::{
-    BacklinkRelation, FocusTarget, ProjectGraph, StarNeighbor, StationKind, StrandStatus,
+    BacklinkRelation, EdgeKind, FocusTarget, ProjectGraph, StarNeighbor, StationKind, StrandStatus,
 };
 use crate::theme::{MapRoles, ThemePalette, hex, tint};
 
@@ -329,9 +331,134 @@ fn with_alpha(c: u32, a: f32) -> Hsla {
     tint(c, byte).into()
 }
 
+fn measure_label_width(
+    window: &mut Window,
+    text: &str,
+    size_px: f32,
+    weight: FontWeight,
+    mono: bool,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let clean = text.replace('\n', " ");
+    let family = if mono { FONT_MONO } else { FONT_SANS };
+    let font = Font {
+        family: SharedString::from(family),
+        features: Default::default(),
+        fallbacks: None,
+        weight,
+        style: FontStyle::Normal,
+    };
+    let run = TextRun {
+        len: clean.len(),
+        font,
+        color: Hsla::transparent_black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window.text_system().shape_line(
+        SharedString::from(clean),
+        px(size_px),
+        &[run],
+        None,
+    );
+    f32::from(shaped.width)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Rect2D {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl Rect2D {
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    pub fn intersects(&self, other: &Rect2D, margin: f32) -> bool {
+        !(self.x1 + margin <= other.x0
+            || other.x1 + margin <= self.x0
+            || self.y1 + margin <= other.y0
+            || other.y1 + margin <= self.y0)
+    }
+
+    pub fn inside(&self, bounds: &Rect2D) -> bool {
+        self.x0 >= bounds.x0 && self.x1 <= bounds.x1 && self.y0 >= bounds.y0 && self.y1 <= bounds.y1
+    }
+}
+
+/// Deterministic collision-free label placer: reserves occupied rectangles for glyphs/pills/labels
+/// and places candidate labels in priority order across `(below, above, right, left)` slots.
+pub struct LabelPlacer {
+    bounds: Rect2D,
+    occupied: Vec<Rect2D>,
+    margin: f32,
+}
+
+impl LabelPlacer {
+    pub fn new(bounds: Rect2D, margin: f32) -> Self {
+        Self {
+            bounds,
+            occupied: Vec::new(),
+            margin,
+        }
+    }
+
+    pub fn reserve(&mut self, r: Rect2D) {
+        self.occupied.push(r);
+    }
+
+    pub fn try_place(&mut self, r: Rect2D) -> bool {
+        if !r.inside(&self.bounds) {
+            return false;
+        }
+        if self.occupied.iter().any(|o| o.intersects(&r, self.margin)) {
+            return false;
+        }
+        self.occupied.push(r);
+        true
+    }
+
+    /// Try clean non-midline slots around `(ax, ay)`.
+    /// `allow_side`: only true for terminal endpoints (`NeedsMerge`, `LiveHead`) so labels NEVER sit on top of horizontal lines!
+    pub fn place_around(&mut self, ax: f32, ay: f32, w: f32, h: f32, gap: f32, allow_side: bool) -> Option<(f32, f32)> {
+        let mut candidates = vec![
+            // Below centered
+            (ax - w * 0.5, ay + gap),
+            // Above centered
+            (ax - w * 0.5, ay - gap - h),
+            // Above right-aligned (great for NOW on the far right!)
+            (ax - w + 12.0, ay - gap - h),
+            // Below right-aligned
+            (ax - w + 12.0, ay + gap),
+            // Below left-aligned (great near left edge)
+            (ax - 10.0, ay + gap),
+            // Above left-aligned
+            (ax - 10.0, ay - gap - h),
+        ];
+        if allow_side {
+            // Terminal endpoints (worktree diamonds, NOW) can sit neatly to the right
+            candidates.insert(0, (ax + gap + 4.0, ay - h * 0.5));
+            candidates.push((ax - gap - 4.0 - w, ay - h * 0.5));
+        }
+        for (x, y) in candidates {
+            let rect = Rect2D::new(x, y, x + w, y + h);
+            if self.try_place(rect) {
+                return Some((x, y));
+            }
+        }
+        None
+    }
+}
+
 #[allow(dead_code)]
 pub struct MapRenderParams {
-    pub graph: ProjectGraph,
+    pub graph: Arc<ProjectGraph>,
     pub pal: ThemePalette,
     pub morph_t: f32,
     pub pan_x: f32,
@@ -938,9 +1065,9 @@ fn paint_demo_transit_loom(
 fn paint_live_transit_loom(
     window: &mut Window,
     cx: &mut App,
-    _ox: f32,
+    ox: f32,
     oy: f32,
-    _w: f32,
+    w: f32,
     h: f32,
     s: f32,
     ux: &dyn Fn(f32) -> f32,
@@ -952,81 +1079,548 @@ fn paint_live_transit_loom(
     let pal = params.pal;
     let g = &params.graph;
 
+    // Clean label cross-fade: Macro labels fade out by t=0.22, Meso labels fade in over 0.78..1.0!
+    let macro_alpha = ((0.22 - params.morph_t) / 0.22).clamp(0.0, 1.0);
+    let meso_alpha = ((params.morph_t - 0.78) / 0.22).clamp(0.0, 1.0);
+
+    // 1. Stage columns & headers
     for stg in &g.stages {
         let sx0 = ux(stg.u_start);
         let sx1 = ux(stg.u_end);
         let smid = (sx0 + sx1) * 0.5;
-        paint_line_stroke(window, sx0, oy + 18.0, sx0, oy + h - 22.0, 1.0, with_alpha(pal.border_dim, 0.35), Some(&[2.0, 5.0]));
-        paint_label(window, cx, &stg.header, smid, oy + 18.0, 12.0, with_alpha(pal.faint, 0.9), FontWeight::SEMIBOLD, false, TextAlign::Center);
-        if s < 0.4 && !stg.caption.is_empty() {
-            paint_label(window, cx, &stg.caption, smid, oy + 38.0, 12.0, with_alpha(pal.dim, 0.85 * (1.0 - s * 2.0).max(0.0)), FontWeight::NORMAL, false, TextAlign::Center);
+        paint_line_stroke(
+            window,
+            sx0,
+            oy + 18.0,
+            sx0,
+            oy + h - 22.0,
+            1.0,
+            with_alpha(pal.border_dim, 0.36),
+            Some(&[2.0, 5.0]),
+        );
+        paint_label(
+            window,
+            cx,
+            &stg.header,
+            smid,
+            oy + 16.0,
+            12.0,
+            with_alpha(pal.faint, 0.92),
+            FontWeight::SEMIBOLD,
+            false,
+            TextAlign::Center,
+        );
+        if macro_alpha > 0.02 && !stg.caption.is_empty() {
+            paint_label(
+                window,
+                cx,
+                &stg.caption,
+                smid,
+                oy + 35.0,
+                12.0,
+                with_alpha(pal.dim, 0.85 * macro_alpha),
+                FontWeight::NORMAL,
+                false,
+                TextAlign::Center,
+            );
         }
     }
 
-    let macro_y = oy + h * 0.52;
-    let meso_top = oy + 96.0;
+    // 2. Terraced Macro Y & Multi-lane Meso Y coordinate maps!
+    // Macro: Trunk sits at v1 (`oy + h * 0.56`), active branch/merged arc terraces UP to v2 (`v1 - row_step`),
+    // worktrees peel cleanly BELOW mainline (`v1 + row_step`, `v1 + 2*row_step`) — NEVER a single flat line!
+    let row_step = ((h - 170.0) / 4.2).clamp(52.0, 86.0);
+    let macro_v1 = (oy + h * 0.56).clamp(oy + 140.0, oy + h - 120.0);
+    let macro_row_y = |row: i8| -> f32 {
+        (macro_v1 - (row as f32) * row_step).clamp(oy + 88.0, oy + h - 54.0)
+    };
+
     let n_lanes = g.strands.len().max(1);
-    let gap = ((h - 160.0) / n_lanes as f32).clamp(62.0, 118.0);
+    let meso_top = oy + 96.0;
+    let lane_gap = if n_lanes <= 1 {
+        0.0
+    } else {
+        ((h - 164.0) / (n_lanes as f32 - 1.0)).clamp(62.0, 128.0)
+    };
+    let meso_lane_y = |lane: usize| -> f32 {
+        if n_lanes == 1 {
+            oy + h * 0.52
+        } else {
+            meso_top + (lane as f32) * lane_gap
+        }
+    };
 
-    for strand in &g.strands {
-        let ly = lerp(macro_y, meso_top + (strand.lane as f32) * gap, s);
-        let x0 = ux(strand.birth_u);
-        let x1 = ux(strand.death_u);
-        let col = match strand.status {
-            StrandStatus::NeedsMerge => roles.worktree,
-            StrandStatus::Active => roles.now,
-            StrandStatus::Retired => roles.retired,
+    let strand_y = |strand_id: &str| -> f32 {
+        if let Some(st) = g.strand(strand_id) {
+            lerp(macro_row_y(st.macro_row), meso_lane_y(st.lane), s)
+        } else {
+            macro_v1
+        }
+    };
+    let strand_color = |strand_id: &str| -> u32 {
+        match g.strand(strand_id).map(|st| (st.kind, st.status)) {
+            Some((crate::graph::StrandKind::Worktree, _)) | Some((_, StrandStatus::NeedsMerge)) => roles.worktree,
+            Some((crate::graph::StrandKind::Branch, StrandStatus::Active)) | Some((_, StrandStatus::Active)) => roles.now,
+            Some((crate::graph::StrandKind::Branch, StrandStatus::Merged)) => roles.pivot,
+            Some((_, StrandStatus::Retired)) => roles.retired,
             _ => roles.mainline,
-        };
-        let alpha = is_lit("", &strand.id);
-        paint_line_stroke(window, x0, ly, x1, ly, 2.5, with_alpha(col, alpha), None);
-        if s > 0.3 {
-            paint_label(window, cx, &strand.title, x0, ly - 24.0, 12.5, with_alpha(pal.fg, alpha * s), FontWeight::SEMIBOLD, false, TextAlign::Left);
+        }
+    };
+
+    // Subtle Macro terrace guide hairlines (`v1` / `v2`) when >= 2 terrace rows exist
+    let has_upper_terrace = g.strands.iter().any(|st| st.macro_row >= 1);
+    if macro_alpha > 0.02 && has_upper_terrace {
+        let y_v1 = macro_row_y(0);
+        let y_v2 = macro_row_y(1);
+        paint_line_stroke(window, ox + 30.0, y_v1, ox + w - 24.0, y_v1, 1.0, with_alpha(pal.border_dim, 0.34 * macro_alpha), Some(&[2.0, 6.0]));
+        paint_line_stroke(window, ox + 30.0, y_v2, ox + w - 24.0, y_v2, 1.0, with_alpha(pal.border_dim, 0.34 * macro_alpha), Some(&[2.0, 6.0]));
+        paint_label(window, cx, "main", ox + 8.0, y_v1 - 8.0, 11.5, with_alpha(pal.faint, macro_alpha), FontWeight::MEDIUM, true, TextAlign::Left);
+        paint_label(window, cx, "next", ox + 8.0, y_v2 - 8.0, 11.5, with_alpha(pal.faint, macro_alpha), FontWeight::MEDIUM, true, TextAlign::Left);
+    }
+
+    // Meso subtle lane guide hairlines
+    if meso_alpha > 0.02 {
+        for lane in 0..n_lanes {
+            let ly = meso_lane_y(lane);
+            paint_line_stroke(
+                window,
+                ox + 8.0,
+                ly,
+                ox + w - 20.0,
+                ly,
+                1.0,
+                with_alpha(pal.border_dim, 0.24 * meso_alpha),
+                None,
+            );
         }
     }
 
+    // Build exact station screen positions `(sx, sy)`
+    let mut pos_by_id: HashMap<&str, (f32, f32)> = HashMap::new();
     for st in &g.stations {
-        let lane = g.strand(&st.strand_id).map(|l| l.lane).unwrap_or(0);
-        let ly = lerp(macro_y, meso_top + (lane as f32) * gap, s);
         let sx = ux(st.u);
-        let alpha = is_lit(&st.id, &st.strand_id);
-        match st.kind {
-            StationKind::NeedsMerge => {
-                paint_diamond(window, sx, ly, 8.0, Some(hex(pal.chassis).into()), Some((with_alpha(roles.needs_you, alpha), 2.3)));
+        let sy = strand_y(&st.strand_id);
+        pos_by_id.insert(st.id.as_str(), (sx, sy));
+    }
+
+    // 3. Pivot Zone amber refraction wash (e.g., 2-parent merge clasp or accepted plan pivot)
+    for pv in &g.pivot_zones {
+        if let Some(&(px_c, _)) = pos_by_id.get(pv.at_station_id.as_str()) {
+            let half_w = 42.0_f32;
+            let top = oy + 62.0;
+            let bot = oy + h - 34.0;
+            let zh = (bot - top).max(40.0);
+            let wash_a = if pal.is_light { 0.10 } else { 0.13 };
+            window.paint_quad(fill(
+                Bounds::new(point(px(px_c - half_w), px(top)), size(px(half_w), px(zh))),
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(with_alpha(roles.pivot, 0.0), 0.0),
+                    linear_color_stop(with_alpha(roles.pivot, wash_a), 1.0),
+                ),
+            ));
+            window.paint_quad(fill(
+                Bounds::new(point(px(px_c), px(top)), size(px(half_w), px(zh))),
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(with_alpha(roles.pivot, wash_a), 0.0),
+                    linear_color_stop(with_alpha(roles.pivot, 0.0), 1.0),
+                ),
+            ));
+            paint_line_stroke(window, px_c, top, px_c, bot, 1.0, with_alpha(roles.pivot, 0.48), None);
+        }
+    }
+
+    // 4. Real OS Handoff Gate dashed vertical axis breaks (e.g. `» WIN 11 → FEDORA 45`)
+    for gate in &g.handoff_gates {
+        if let Some(&(gx, _)) = pos_by_id.get(gate.at_station_id.as_str()) {
+            paint_line_stroke(
+                window,
+                gx,
+                oy + 60.0,
+                gx,
+                oy + h - 28.0,
+                1.3,
+                with_alpha(roles.mainline, 0.56),
+                Some(&[4.0, 5.0]),
+            );
+            paint_label(
+                window,
+                cx,
+                &format!("» {} · {} handoffs", gate.label, gate.handoff_count),
+                gx,
+                oy + 48.0,
+                11.5,
+                with_alpha(pal.ink(roles.mainline), 0.92),
+                FontWeight::SEMIBOLD,
+                false,
+                TextAlign::Center,
+            );
+        }
+    }
+
+    // Vertical NOW hairline on active head
+    if let Some(live_st) = g.stations.iter().find(|st| st.kind == StationKind::LiveHead) {
+        if let Some(&(nx, _)) = pos_by_id.get(live_st.id.as_str()) {
+            paint_line_stroke(
+                window,
+                nx,
+                oy + 62.0,
+                nx,
+                oy + h - 28.0,
+                1.0,
+                with_alpha(roles.now, 0.34),
+                None,
+            );
+            if meso_alpha > 0.05 {
+                paint_label(
+                    window,
+                    cx,
+                    "● NOW",
+                    nx,
+                    oy + 46.0,
+                    12.0,
+                    with_alpha(pal.ink(roles.now), meso_alpha),
+                    FontWeight::BOLD,
+                    false,
+                    TextAlign::Center,
+                );
             }
-            StationKind::LiveHead => {
-                paint_circle(window, sx, ly, 10.0, Some(with_alpha(roles.now, alpha * 0.22)), None);
-                paint_circle(window, sx, ly, 5.5, Some(with_alpha(roles.now, alpha)), None);
+        }
+    }
+
+    // 5. Paint real DAG Edges (smooth Hermite Fork/Merge curves & crisp Along spans!)
+    if !g.edges.is_empty() {
+        for edge in &g.edges {
+            let (Some(&(x0, y0)), Some(&(x1, y1))) = (
+                pos_by_id.get(edge.from_station_id.as_str()),
+                pos_by_id.get(edge.to_station_id.as_str()),
+            ) else {
+                continue;
+            };
+            let col = strand_color(&edge.strand_id);
+            let alpha = is_lit(&edge.to_station_id, &edge.strand_id);
+            let dash = match edge.kind {
+                EdgeKind::Forecast => Some(&[4.0_f32, 4.0][..]),
+                _ => None,
+            };
+            let sw = if matches!(edge.kind, EdgeKind::Fork | EdgeKind::Merge) { 2.6 } else { 2.5 };
+            if (y1 - y0).abs() > 2.0 {
+                paint_hermite_stroke(window, x0, y0, x1, y1, sw, with_alpha(col, alpha), dash);
+            } else {
+                paint_line_stroke(window, x0, y0, x1, y1, sw, with_alpha(col, alpha), dash);
+            }
+        }
+    } else {
+        // Fallback for DB-only graphs without Git edges: draw each strand on its own terraced row/lane
+        for strand in &g.strands {
+            let ly = strand_y(&strand.id);
+            let x0 = ux(strand.birth_u);
+            let x1 = ux(strand.death_u);
+            let col = strand_color(&strand.id);
+            let alpha = is_lit("", &strand.id);
+            paint_line_stroke(window, x0, ly, x1, ly, 2.5, with_alpha(col, alpha), None);
+        }
+    }
+
+    // Initialize deterministic collision-free LabelPlacer!
+    let mut placer = LabelPlacer::new(
+        Rect2D::new(ox + 10.0, oy + 62.0, ox + w - 12.0, oy + h - 14.0),
+        4.0,
+    );
+
+    // Reserve all station glyph bounding circles (radius 8px + 4px margin = 12px < 15px label gap!)
+    for st in &g.stations {
+        if let Some(&(sx, sy)) = pos_by_id.get(st.id.as_str()) {
+            placer.reserve(Rect2D::new(sx - 8.0, sy - 8.0, sx + 8.0, sy + 8.0));
+        }
+    }
+
+    // 6. Paint Folded Commit Run Pills (`22 commits · Win 11`, `7 commits · Fedora`)
+    for run in &g.folded_runs {
+        let (Some(&(x0, y0)), Some(&(x1, y1))) = (
+            pos_by_id.get(run.from_station_id.as_str()),
+            pos_by_id.get(run.to_station_id.as_str()),
+        ) else {
+            continue;
+        };
+        if (x1 - x0).abs() < 70.0 {
+            continue;
+        }
+        let mx = (x0 + x1) * 0.5;
+        let my = (y0 + y1) * 0.5;
+        let tw = measure_label_width(window, &run.label, 11.5, FontWeight::MEDIUM, true);
+        let avail = (x1 - x0).abs() - 28.0;
+        let (lbl_txt, pw) = if tw + 18.0 <= avail {
+            (run.label.clone(), tw + 18.0)
+        } else {
+            let short = format!("{}c", run.count);
+            let sw = measure_label_width(window, &short, 11.5, FontWeight::MEDIUM, true);
+            if sw + 14.0 <= avail {
+                (short, sw + 14.0)
+            } else {
+                continue;
+            }
+        };
+        let ph = 20.0_f32;
+        let pill_rect = Rect2D::new(mx - pw * 0.5, my - ph * 0.5, mx + pw * 0.5, my + ph * 0.5);
+        let col = strand_color(&run.strand_id);
+        let alpha = is_lit("", &run.strand_id);
+
+        window.paint_quad(fill(
+            Bounds::new(point(px(pill_rect.x0), px(pill_rect.y0)), size(px(pw), px(ph))),
+            hex(pal.panel),
+        ));
+        {
+            let mut b = PathBuilder::stroke(px(1.2));
+            b.move_to(point(px(pill_rect.x0), px(pill_rect.y0)));
+            b.line_to(point(px(pill_rect.x1), px(pill_rect.y0)));
+            b.line_to(point(px(pill_rect.x1), px(pill_rect.y1)));
+            b.line_to(point(px(pill_rect.x0), px(pill_rect.y1)));
+            b.close();
+            if let Ok(path) = b.build() {
+                window.paint_path(path, with_alpha(col, alpha * 0.85));
+            }
+        }
+        paint_label(
+            window,
+            cx,
+            &lbl_txt,
+            mx,
+            my - 7.5,
+            11.5,
+            with_alpha(pal.ink(col), alpha),
+            FontWeight::MEDIUM,
+            true,
+            TextAlign::Center,
+        );
+        placer.reserve(pill_rect);
+        hits.push(HitTarget {
+            id: run.id.clone(),
+            note_id: run.note_id.clone(),
+            label: run.label.clone(),
+            citation: format!("Derived · {} commits folded along branch", run.count),
+            center: point(px(mx), px(my)),
+            radius: pw * 0.45,
+            is_folded_run: false,
+        });
+    }
+
+    // 7. Paint Grouped Peer Consult Arches (`Codex → Claude · 38 consults`)
+    for arch in &g.consult_arches {
+        let (Some(&(x0, y0)), Some(&(x1, y1))) = (
+            pos_by_id.get(arch.from_station_id.as_str()),
+            pos_by_id.get(arch.to_station_id.as_str()),
+        ) else {
+            continue;
+        };
+        if (x1 - x0).abs() < 48.0 {
+            continue;
+        }
+        let span = (x1 - x0).abs();
+        let ax0 = x0 + (span * 0.10).min(24.0);
+        let ax1 = x1 - (span * 0.10).min(24.0);
+        let ay0 = y0 - 8.0;
+        let ay1 = y1 - 8.0;
+        let lift = -((span * 0.22).clamp(32.0, 56.0));
+        let alpha = is_lit("", &arch.strand_id);
+        paint_arch(
+            window,
+            ax0,
+            ay0,
+            ax1,
+            ay1,
+            lift,
+            1.6,
+            with_alpha(roles.consult, alpha * 0.9),
+            Some(&[3.0, 3.0]),
+        );
+        let mx = (ax0 + ax1) * 0.5;
+        let apex_y = ay0.min(ay1) + lift * 0.72;
+        paint_circle(
+            window,
+            mx,
+            apex_y,
+            4.0,
+            Some(with_alpha(roles.consult, alpha)),
+            None,
+        );
+        let tw = measure_label_width(window, &arch.label, 11.5, FontWeight::SEMIBOLD, false);
+        let lbl_rect = Rect2D::new(mx - tw * 0.5 - 4.0, apex_y - 21.0, mx + tw * 0.5 + 4.0, apex_y - 4.0);
+        if placer.try_place(lbl_rect) {
+            paint_label(
+                window,
+                cx,
+                &arch.label,
+                mx,
+                apex_y - 19.0,
+                11.5,
+                with_alpha(pal.ink(roles.consult), alpha),
+                FontWeight::SEMIBOLD,
+                false,
+                TextAlign::Center,
+            );
+        }
+        hits.push(HitTarget {
+            id: arch.id.clone(),
+            note_id: arch.note_id.clone(),
+            label: arch.label.clone(),
+            citation: format!("Recorded · {} read-only peer consultations", arch.count),
+            center: point(px(mx), px(apex_y)),
+            radius: 18.0,
+            is_folded_run: false,
+        });
+    }
+
+    // 8. Paint Station Glyphs & Register Hit Targets
+    for st in &g.stations {
+        let Some(&(sx, sy)) = pos_by_id.get(st.id.as_str()) else {
+            continue;
+        };
+        let alpha = is_lit(&st.id, &st.strand_id);
+        let hovered = params.hovered_station.as_deref() == Some(st.id.as_str());
+        let selected = params.selected_station.as_deref() == Some(st.id.as_str());
+        let col = strand_color(&st.strand_id);
+
+        if hovered || selected {
+            paint_circle(
+                window,
+                sx,
+                sy,
+                13.5,
+                Some(with_alpha(roles.now, 0.16)),
+                Some((with_alpha(roles.now, 0.72), 1.4)),
+            );
+        }
+
+        match st.kind {
+            StationKind::Shaping => {
+                paint_circle(window, sx, sy, 6.2, Some(hex(pal.chassis).into()), Some((with_alpha(roles.mainline, alpha), 2.3)));
+            }
+            StationKind::Merge => {
+                paint_diamond(window, sx, sy, 7.2, Some(with_alpha(roles.mainline, alpha)), Some((hex(pal.chassis).into(), 1.6)));
             }
             StationKind::PlanPivot => {
-                paint_diamond(window, sx, ly, 6.5, Some(with_alpha(roles.pivot, alpha)), None);
+                paint_star_seed(window, sx, sy, 8.0, with_alpha(roles.pivot, alpha));
+            }
+            StationKind::NeedsMerge => {
+                paint_diamond(window, sx, sy, 10.5, Some(with_alpha(roles.needs_you, alpha * 0.16)), None);
+                paint_diamond(window, sx, sy, 7.8, Some(hex(pal.chassis).into()), Some((with_alpha(roles.needs_you, alpha), 2.4)));
+                paint_diamond(window, sx, sy, 2.6, Some(with_alpha(roles.needs_you, alpha)), None);
+            }
+            StationKind::LiveHead => {
+                paint_circle(window, sx, sy, 11.5, Some(with_alpha(roles.now, alpha * 0.22)), None);
+                paint_circle(window, sx, sy, 6.5, Some(hex(pal.chassis).into()), Some((with_alpha(roles.now, alpha), 2.5)));
+                paint_circle(window, sx, sy, 2.8, Some(with_alpha(roles.now, alpha)), None);
+            }
+            StationKind::BlindReview => {
+                paint_diamond(window, sx, sy, 6.8, Some(hex(pal.chassis).into()), Some((with_alpha(roles.consult, alpha), 2.2)));
+            }
+            StationKind::Handoff => {
+                paint_circle(window, sx, sy, 6.0, Some(with_alpha(roles.mainline, alpha)), Some((hex(pal.chassis).into(), 1.5)));
             }
             _ => {
-                paint_circle(window, sx, ly, 5.0, Some(with_alpha(roles.mainline, alpha)), None);
+                paint_circle(window, sx, sy, 4.8, Some(with_alpha(col, alpha)), None);
             }
         }
-        let lbl_align = if st.u < 160.0 {
-            TextAlign::Left
-        } else if st.u > 840.0 {
-            TextAlign::Right
-        } else {
-            TextAlign::Center
-        };
-        paint_label(window, cx, &st.label, sx, ly + 12.0, 12.0, with_alpha(pal.dim, alpha), FontWeight::NORMAL, false, lbl_align);
+
         hits.push(HitTarget {
             id: st.id.clone(),
             note_id: st.note_id.clone(),
             label: st.label.clone(),
             citation: st.citation.clone(),
-            center: point(px(sx), px(ly)),
+            center: point(px(sx), px(sy)),
             radius: 16.0,
             is_folded_run: false,
         });
     }
+
+    // 9. Collision-Free Priority-Ordered Station Labels (ZERO overlaps guaranteed by LabelPlacer!)
+    let label_alpha = macro_alpha.max(meso_alpha);
+    if label_alpha > 0.04 {
+        let mut sorted: Vec<&crate::graph::Station> = g.stations.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.u.total_cmp(&b.u))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        for st in sorted {
+            let Some(&(sx, sy)) = pos_by_id.get(st.id.as_str()) else {
+                continue;
+            };
+            let alpha = is_lit(&st.id, &st.strand_id) * label_alpha;
+            let primary_weight = if st.priority >= 90 { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+            let primary_col = match st.kind {
+                StationKind::NeedsMerge => pal.ink(roles.needs_you),
+                StationKind::LiveHead => pal.ink(roles.now),
+                StationKind::PlanPivot => pal.ink(roles.pivot),
+                StationKind::BlindReview => pal.ink(roles.consult),
+                _ => pal.fg,
+            };
+
+            let w_full = measure_label_width(window, &st.label, 12.0, primary_weight, false);
+            let sub_text = if st.priority >= 82 { st.sublabel.as_str() } else { "" };
+            let w_sub = if sub_text.is_empty() {
+                0.0
+            } else {
+                measure_label_width(window, sub_text, 11.0, FontWeight::NORMAL, false)
+            };
+            let box_w = w_full.max(w_sub);
+            let box_h = if sub_text.is_empty() { 16.0 } else { 31.0 };
+
+            let allow_side = matches!(st.kind, StationKind::NeedsMerge);
+            if let Some((lx, ly)) = placer.place_around(sx, sy, box_w, box_h, 15.0, allow_side) {
+                paint_label(
+                    window,
+                    cx,
+                    &st.label,
+                    lx,
+                    ly,
+                    12.0,
+                    with_alpha(primary_col, alpha),
+                    primary_weight,
+                    false,
+                    TextAlign::Left,
+                );
+                if !sub_text.is_empty() {
+                    paint_label(
+                        window,
+                        cx,
+                        sub_text,
+                        lx,
+                        ly + 15.0,
+                        11.0,
+                        with_alpha(pal.dim, alpha * 0.9),
+                        FontWeight::NORMAL,
+                        false,
+                        TextAlign::Left,
+                    );
+                }
+            } else if !st.short_label.is_empty() {
+                let sw = measure_label_width(window, &st.short_label, 11.5, FontWeight::MEDIUM, true);
+                if let Some((lx, ly)) = placer.place_around(sx, sy, sw, 15.0, 14.0, allow_side) {
+                    paint_label(
+                        window,
+                        cx,
+                        &st.short_label,
+                        lx,
+                        ly,
+                        11.5,
+                        with_alpha(pal.dim, alpha),
+                        FontWeight::MEDIUM,
+                        true,
+                        TextAlign::Left,
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub struct StripRenderParams {
-    pub graph: ProjectGraph,
+    pub graph: Arc<ProjectGraph>,
     pub pal: ThemePalette,
     pub detent: StripDetent,
     pub active_station_id: String,
@@ -1066,7 +1660,160 @@ pub fn render_transit_strip_canvas(params: StripRenderParams) -> AnyElement {
             let span = (w - pad_l - pad_r).max(160.0);
             let ux = |u: f32| -> f32 { ox + pad_l + (u / 1000.0) * span };
 
-            if params.detent == StripDetent::Expanded && params.graph.is_demo {
+            if !params.graph.is_demo {
+                // Honest live-workspace Vault Transit Strip (34px / 82px terraced ribbon OR 168px multi-lane mini-Meso)
+                let g = &params.graph;
+                let is_expanded = params.detent == StripDetent::Expanded;
+                let is_compact = params.detent == StripDetent::Compact;
+
+                let lane_count = g.strands.len().max(1);
+                let lane_step = if lane_count <= 1 {
+                    0.0
+                } else {
+                    ((h - 54.0) / (lane_count as f32 - 1.0)).clamp(18.0, 28.0)
+                };
+                let exp_lane_y = |l: usize| -> f32 {
+                    if lane_count == 1 { oy + h * 0.54 } else { oy + 36.0 + (l as f32) * lane_step }
+                };
+                let row_y = |row: i8| -> f32 {
+                    let base = oy + if is_compact { 18.0 } else { 44.0 };
+                    let step = if is_compact { 8.0 } else { 15.0 };
+                    (base - (row as f32) * step).clamp(oy + 9.0, oy + h - 10.0)
+                };
+                let st_y = |strand_id: &str| -> f32 {
+                    if let Some(st) = g.strand(strand_id) {
+                        if is_expanded { exp_lane_y(st.lane) } else { row_y(st.macro_row) }
+                    } else {
+                        oy + h * 0.5
+                    }
+                };
+                let strand_col = |strand_id: &str| -> u32 {
+                    match g.strand(strand_id).map(|st| (st.kind, st.status)) {
+                        Some((crate::graph::StrandKind::Worktree, _)) | Some((_, StrandStatus::NeedsMerge)) => roles.worktree,
+                        Some((crate::graph::StrandKind::Branch, StrandStatus::Active)) | Some((_, StrandStatus::Active)) => roles.now,
+                        Some((crate::graph::StrandKind::Branch, StrandStatus::Merged)) => roles.pivot,
+                        Some((_, StrandStatus::Retired)) => roles.retired,
+                        _ => roles.mainline,
+                    }
+                };
+
+                if is_expanded {
+                    let active_lane = g
+                        .station(&params.active_station_id)
+                        .and_then(|st| g.strand(&st.strand_id))
+                        .map(|s| s.lane)
+                        .unwrap_or(0);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(ox), px(exp_lane_y(active_lane) - 11.0)), size(px(w), px(22.0))),
+                        with_alpha(roles.now, if pal.is_light { 0.08 } else { 0.11 }),
+                    ));
+                    paint_label(window, cx, "COMMITMENTS", ox + 12.0, oy + 5.0, 11.5, with_alpha(pal.faint, 0.9), FontWeight::BOLD, false, TextAlign::Left);
+                    for st in &g.strands {
+                        let is_act = st.lane == active_lane;
+                        let lbl = crate::graph::trunc_ellipsis(&st.title, 18);
+                        paint_label(
+                            window,
+                            cx,
+                            &lbl,
+                            ox + 12.0,
+                            exp_lane_y(st.lane) - 7.0,
+                            11.5,
+                            if is_act { hex(pal.ink(roles.now)).into() } else { with_alpha(pal.dim, 0.85) },
+                            if is_act { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
+                            false,
+                            TextAlign::Left,
+                        );
+                    }
+                }
+
+                let mut pos_by_id = HashMap::<String, (f32, f32)>::new();
+                for st in &g.stations {
+                    let sx = ux(st.u);
+                    let sy = st_y(&st.strand_id);
+                    pos_by_id.insert(st.id.clone(), (sx, sy));
+                }
+
+                // Handoff gate vertical guide on live strip
+                for gate in &g.handoff_gates {
+                    if let Some(&(gx, _)) = pos_by_id.get(&gate.at_station_id) {
+                        paint_line_stroke(window, gx, oy + 14.0, gx, oy + h - 8.0, 1.0, with_alpha(roles.mainline, 0.45), Some(&[3.0, 4.0]));
+                        if is_expanded {
+                            paint_label(window, cx, &gate.label, gx, oy + 5.0, 11.5, with_alpha(pal.faint, 0.9), FontWeight::SEMIBOLD, false, TextAlign::Center);
+                        }
+                    }
+                }
+
+                // Paint real live DAG edges on strip
+                if !g.edges.is_empty() {
+                    for edge in &g.edges {
+                        let (Some(&(x0, y0)), Some(&(x1, y1))) = (
+                            pos_by_id.get(&edge.from_station_id),
+                            pos_by_id.get(&edge.to_station_id),
+                        ) else {
+                            continue;
+                        };
+                        let col = strand_col(&edge.strand_id);
+                        if (y1 - y0).abs() > 2.0 {
+                            paint_hermite_stroke(window, x0, y0, x1, y1, 2.0, hex(col).into(), None);
+                        } else {
+                            paint_line_stroke(window, x0, y0, x1, y1, 2.0, hex(col).into(), None);
+                        }
+                    }
+                } else {
+                    for st in &g.strands {
+                        let sy = st_y(&st.id);
+                        paint_line_stroke(window, ux(st.birth_u), sy, ux(st.death_u), sy, 2.0, hex(strand_col(&st.id)).into(), None);
+                    }
+                }
+
+                // Consult arches on non-compact live strip
+                if !is_compact {
+                    for arch in &g.consult_arches {
+                        if let (Some(&(x0, y0)), Some(&(x1, y1))) = (
+                            pos_by_id.get(&arch.from_station_id),
+                            pos_by_id.get(&arch.to_station_id),
+                        ) {
+                            paint_arch(window, x0 + 6.0, y0 - 2.0, x1 - 6.0, y1 - 2.0, -14.0, 1.2, with_alpha(roles.consult, 0.78), Some(&[2.0, 3.0]));
+                        }
+                    }
+                }
+
+                // Live station markers & hit targets
+                for st in &g.stations {
+                    let Some(&(sx, sy)) = pos_by_id.get(&st.id) else { continue };
+                    paint_strip_station_marker(
+                        window,
+                        pal,
+                        roles,
+                        st.kind,
+                        sx,
+                        sy,
+                        st.id == params.active_station_id,
+                        params.highlight_station_id.as_deref() == Some(st.id.as_str()),
+                    );
+                    hit_list.push(HitTarget {
+                        id: st.id.clone(),
+                        note_id: st.note_id.clone(),
+                        label: st.label.clone(),
+                        citation: st.citation.clone(),
+                        center: point(px(sx), px(sy)),
+                        radius: 13.0,
+                        is_folded_run: false,
+                    });
+                }
+
+                // Hover wikilink / backlink route arc
+                if let (Some(hi), Some(&(ax, ay))) = (
+                    params.highlight_station_id.as_deref(),
+                    pos_by_id.get(&params.active_station_id),
+                ) {
+                    if hi != params.active_station_id {
+                        if let Some(&(bx, by)) = pos_by_id.get(hi) {
+                            paint_arch(window, ax, ay, bx, by, -16.0, 1.5, with_alpha(roles.now, 0.85), Some(&[3.0, 3.0]));
+                        }
+                    }
+                }
+            } else if params.detent == StripDetent::Expanded && params.graph.is_demo {
                 // 168px expanded 5-lane mini-Meso neighbourhood right above the Obsidian note!
                 let lane_y = |l: usize| -> f32 { oy + 36.0 + (l as f32) * 26.0 };
                 let labels = ["Waveguide Clamp", "Core DSP", "2× RT Lock", "Audio QA", "4× Retired"];
@@ -1429,5 +2176,38 @@ mod tests {
             let dist = ((nx - wx).powi(2) + (ny - wy).powi(2)).sqrt();
             assert!(dist >= min_dist, "{detent:?} distance {dist} < {min_dist}");
         }
+    }
+
+    #[test]
+    fn label_placer_guarantees_zero_overlapping_rectangles() {
+        let mut placer = LabelPlacer::new(Rect2D::new(0.0, 0.0, 800.0, 400.0), 4.0);
+        // Simulate 6 stations crowded around the exact same point (400, 200)
+        let mut placed = Vec::new();
+        for _ in 0..6 {
+            if let Some((x, y)) = placer.place_around(400.0, 200.0, 110.0, 18.0, 12.0, false) {
+                placed.push(Rect2D::new(x, y, x + 110.0, y + 18.0));
+            }
+        }
+        assert!(placed.len() >= 2, "should place at least below and above");
+        for i in 0..placed.len() {
+            for j in (i + 1)..placed.len() {
+                assert!(
+                    !placed[i].intersects(&placed[j], 3.5),
+                    "labels {i} and {j} overlapped: {:?} vs {:?}",
+                    placed[i],
+                    placed[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn label_placer_clears_own_reserved_glyph_for_below_and_above_slots() {
+        let mut placer = LabelPlacer::new(Rect2D::new(0.0, 0.0, 1200.0, 600.0), 4.0);
+        placer.reserve(Rect2D::new(600.0 - 8.0, 300.0 - 8.0, 600.0 + 8.0, 300.0 + 8.0));
+        let first = placer.place_around(600.0, 300.0, 140.0, 30.0, 15.0, false);
+        assert!(first.is_some(), "below slot must clear own reserved glyph!");
+        let second = placer.place_around(600.0, 300.0, 140.0, 30.0, 15.0, false);
+        assert!(second.is_some(), "above slot must also clear own reserved glyph!");
     }
 }
