@@ -1,7 +1,7 @@
 # Sift & Protocol Roadmap
 
-- **Summary:** Phases 1–4 (Sift session/handoff fixes, protocol spec, starter vault, and `coop` CLI) are merged on `main`. Anti-debris guards and safe legacy vault alignment are now in progress.
-- **Needs from you:** Review the read-only TECTON-07 triage output once Batch 1 lands before starting Batch 2 (`coop migrate-layout`, `canonical_docs`, and the OpenCode V2 plugin).
+- **Summary:** Phases 1–4 plus Batches 1–2 (anti-debris guards, `coop check --triage`, `coop migrate-layout`, `canonical_docs`, and the OpenCode V2 `Sift & Vault` panel) are merged on `main`. Only Windows verification and aligning TECTON-07 remain.
+- **Needs from you:** Upgrade `coop` on Windows before pulling `.coop.toml` (`strict_layout = true`), and start Batch 3 on TECTON-07 from a clean worktree whenever you're ready.
 - **As of:** 2027-01-02
 
 ## Active Outcomes
@@ -19,17 +19,17 @@
 ### 3. Anti-debris guards, triage & `coop-align` (Batch 1)
 - **What gets better:** Stops agents from spawning competing roadmaps, dated pause snapshots, or loose scratch notes, and extracts Git/section facts plus a coverage-ledger check so messy legacy vaults can be safely reconciled without dropping commitments.
 - **Progress:** Built
-- **Proof:** Committed and pushed on `feat/coop-anti-debris` (`35d7ed2`); Linux Python tests passed (62 passed, 3 live smoke skipped), `coop check --full` passed (0 errors, 0 warnings, `strict_layout = true`), and read-only `--triage` verified on TECTON-07 (caught 3 competing plans, 9 `E01..E09`/`E1..E9` collisions, 21 decision refs, 4 `AGENTS.md` traps, 80 sections, 85 commits). Not checked yet: Windows `install.ps1` / `coop` upgrade.
+- **Proof:** Merged on `main` (`35d7ed2`..`74d2c06`); Linux Python tests passed (62 passed, 3 live smoke skipped), `coop check --full` passed (0 errors, 0 warnings, `strict_layout = true`), and read-only `--triage` verified on TECTON-07 (caught 3 competing plans, 9 `E01..E09`/`E1..E9` collisions, 21 decision refs, 4 `AGENTS.md` traps, 80 sections, 85 commits). Not checked yet: Windows `install.ps1` / `coop` upgrade.
 
 ### 4. Safe mechanical rename, `canonical_docs` & OpenCode V2 plugin (Batch 2)
 - **What gets better:** Adds `coop migrate-layout` (reconcile/archive first, rename folders and strip `ADR-NNN-` second), returns `canonical_docs` in `get_briefing`, and adds a read-only OpenCode Desktop side panel (active locks, worker status, diagnostics, clickable wikilinks) + cache-friendly auto-brief hook in `opencode-plugin/`.
 - **Progress:** Built
-- **Proof:** Verified on Linux via `pytest` (63 passed, 3 live smoke skipped), live render inside OpenCode Desktop on Fedora (`Vault health: PASS`, canonical doc buttons, native `ui.markdown`), and wired into `scripts/install.sh` / `scripts/install.ps1`. Not checked yet: Windows run of `install.ps1` / `coop` and live OpenCode Desktop test of the new diagnostics/locks section after reload.
+- **Proof:** Merged on `main` (`5e41457`, `74d2c06`, `96bbbe9`); Linux tests passed (63 passed, 3 live smoke skipped), live OpenCode Desktop panel verified on Fedora across both `sift` and `tecton07-plugin / Phonon` (handoff, active locks, worker status, diagnostics, and native `ui.markdown`), and wired into `scripts/install.sh` / `scripts/install.ps1`. Not checked yet: Windows run of `install.ps1` / `coop`.
 
 ### 5. Align TECTON-07 planning vault (Batch 3)
 - **What gets better:** Replaces TECTON-07's 237 KB of overlapping `02-Roadmap/` docs with one plain-English `Roadmap.md` while archiving every original byte-for-byte with a full coverage ledger.
 - **Progress:** Planned
-- **Blocked by:** Waiting on Batches 1–2, Windows `coop` upgrade, and a clean worktree (never touching the 56 unstaged M7 mirror files).
+- **Blocked by:** Waiting on Windows `coop` upgrade and a clean worktree (never touching the 56 unstaged M7 mirror files).
 - **Proof:** Not verified (not started yet).
 
 ## Agent details
