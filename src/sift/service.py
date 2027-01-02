@@ -5208,6 +5208,65 @@ class SiftService:
             created_at=row["created_at"],
         )
 
+    @staticmethod
+    def _resolve_canonical_docs(ws: ResolvedWorkspace) -> dict[str, Any]:
+        """Read optional `.coop.toml` via stdlib `tomllib` to expose canonical vault doc paths in `get_briefing`."""
+        manifest_path = ws.workspace_path / ".coop.toml"
+        vault_rel = "planning"
+        home_rel = "Home.md"
+        roadmap_rel = "Roadmap.md"
+        dec_idx_rel = "Decisions.md"
+        dec_dir_rel = "decisions"
+        open_q_rel = "Open-Questions.md"
+        sift_cfg: bool | None = None
+        strict_layout = False
+        present = False
+
+        if manifest_path.is_file():
+            present = True
+            try:
+                import tomllib
+
+                data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if isinstance(data.get("vault"), str) and data["vault"].strip():
+                        vault_rel = data["vault"].strip().replace("\\", "/").rstrip("/")
+                    if isinstance(data.get("sift"), bool):
+                        sift_cfg = data["sift"]
+                    if isinstance(data.get("strict_layout"), bool):
+                        strict_layout = data["strict_layout"]
+                    paths_raw = data.get("paths")
+                    if isinstance(paths_raw, dict):
+                        if isinstance(paths_raw.get("home"), str) and paths_raw["home"].strip():
+                            home_rel = paths_raw["home"].strip().replace("\\", "/").lstrip("./")
+                        if isinstance(paths_raw.get("roadmap"), str) and paths_raw["roadmap"].strip():
+                            roadmap_rel = paths_raw["roadmap"].strip().replace("\\", "/").lstrip("./")
+                        if isinstance(paths_raw.get("decisions_index"), str) and paths_raw["decisions_index"].strip():
+                            dec_idx_rel = paths_raw["decisions_index"].strip().replace("\\", "/").lstrip("./")
+                        if isinstance(paths_raw.get("decisions"), str) and paths_raw["decisions"].strip():
+                            dec_dir_rel = paths_raw["decisions"].strip().replace("\\", "/").rstrip("/")
+                        if isinstance(paths_raw.get("open_questions"), str) and paths_raw["open_questions"].strip():
+                            open_q_rel = paths_raw["open_questions"].strip().replace("\\", "/").lstrip("./")
+            except Exception:
+                present = False
+
+        def _entry(rel_in_vault: str) -> dict[str, Any]:
+            full_rel = f"{vault_rel}/{rel_in_vault}"
+            target = ws.workspace_path / full_rel
+            return {"path": full_rel, "exists": target.exists()}
+
+        return {
+            "manifest_present": present,
+            "vault": vault_rel,
+            "sift": sift_cfg,
+            "strict_layout": strict_layout,
+            "home": _entry(home_rel),
+            "roadmap": _entry(roadmap_rel),
+            "decisions_index": _entry(dec_idx_rel),
+            "decisions_dir": _entry(dec_dir_rel),
+            "open_questions": _entry(open_q_rel),
+        }
+
     def get_briefing(
         self,
         ws: ResolvedWorkspace,
@@ -5542,6 +5601,7 @@ class SiftService:
                 "updated_at": ctx.updated_at,
             },
             "workspace_pulse": workspace_pulse,
+            "canonical_docs": self._resolve_canonical_docs(ws),
             "latest_handoff": latest_handoff,
             "unacknowledged_messages": unack_messages,
             "my_tasks": my_tasks,

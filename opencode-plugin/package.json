@@ -1,0 +1,19 @@
+{
+  "name": "sift-coop-opencode-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 plugin for Sift + coop: cache-friendly auto-brief hook and strictly read-only experimental Desktop side panel.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "src",
+    "gui",
+    "README.md"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

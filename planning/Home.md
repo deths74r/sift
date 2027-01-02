@@ -16,7 +16,7 @@
 
 1. **Reliable parallel sessions & safe vault viewing** — Per-worktree/session file locks, branch-scoped handoffs with `needs_human`, and conflict-safe `sift-watch` saves are merged on `main`. *(Built; Linux tests pass, Windows untested.)*
 2. **Human-Agent Protocol & `coop` CLI** — `protocol/PROTOCOL.md`, `coop init`, `coop check`, and `coop-decide` / `coop-handoff` are merged on `main` and installed locally. *(Built; Linux tests pass, Windows untested.)*
-3. **Anti-debris guards & legacy alignment (`feat/coop-anti-debris`)** — Closed layout, `strict_layout`, read-only `coop check --triage`, coverage-ledger validation, and `coop-align`. *(In progress.)*
+3. **Anti-debris guards, `coop migrate-layout` & OpenCode V2 plugin (`feat/coop-anti-debris`)** — Closed layout, `strict_layout`, read-only `--triage`, coverage ledger, `coop-align`, `coop migrate-layout`, `canonical_docs` in `get_briefing`, and read-only `opencode-plugin/`. *(Built; Linux tests pass, live OpenCode Desktop plugin load & Windows untested.)*
 
 ## Agent details
 - Repo root manifest: `.coop.toml` (`sift = true`, `vault = "planning"`, `strict_layout = true`).

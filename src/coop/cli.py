@@ -11,6 +11,7 @@ from typing import Any
 
 from coop.checker import run_check
 from coop.manifest import ManifestError, load_manifest, validate_relative_path
+from coop.migrate import run_migrate_layout
 from coop.templates import (
     render_agents_md,
     render_decisions_index,
@@ -269,6 +270,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--verify-ledger", type=Path, default=None, help="Validate a roadmap reconciliation ledger and archived SHA-256 digests.")
     p_check.add_argument("--triage-json", type=Path, default=None, help="Optional saved --triage --json snapshot to check --verify-ledger against.")
     p_check.add_argument("--json", action="store_true", help="Output structured JSON.")
+
+    p_mig = sub.add_parser(
+        "migrate-layout",
+        help="Mechanically rename legacy numbered folders and strip ADR-NNN- prefixes (dry-run by default).",
+    )
+    p_mig.add_argument("--repo", type=Path, default=Path("."), help="Target repository root (default: .).")
+    mode_grp = p_mig.add_mutually_exclusive_group()
+    mode_grp.add_argument("--dry-run", dest="apply", action="store_false", help="Preview moves and link rewrites (default).")
+    mode_grp.add_argument("--apply", dest="apply", action="store_true", help="Apply git mv renames and link rewrites on a clean checkout.")
+    p_mig.set_defaults(apply=False)
+    p_mig.add_argument("--json", action="store_true", help="Output structured JSON.")
     return parser
 
 
@@ -330,6 +342,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
         else:
             _print_check_human(report)
+        return 0 if report["status"] == "PASS" else 1
+
+    if args.command == "migrate-layout":
+        report = run_migrate_layout(args.repo, apply=bool(args.apply))
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            prefix = "[dry-run] " if report.get("dry_run") else ""
+            if report.get("error"):
+                print(f"ERROR: {report['error']}", file=sys.stderr)
+            print(f"{prefix}migrate-layout: {len(report.get('moves', []))} move(s), {len(report.get('rewrites', []))} rewrite(s)")
+            for mv in report.get("moves", []):
+                tag = f" [strip {mv['stripped_adr_id']}]" if mv["stripped_adr_id"] else ""
+                print(f"  {mv['old_path']} -> {mv['new_path']}{tag}")
+            if report.get("deferred"):
+                print("Deferred (handle in Commit A first):")
+                for df in report["deferred"]:
+                    print(f"  - {df}")
+            if report.get("other_worktrees_warning"):
+                print(f"Warning: {len(report['other_worktrees_warning'])} other worktree(s) exist — merge or isolate first.")
+            print(f"\nSTATUS: {report['status']}")
         return 0 if report["status"] == "PASS" else 1
 
     return 2

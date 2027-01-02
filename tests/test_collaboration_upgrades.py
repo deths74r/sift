@@ -259,6 +259,8 @@ def test_handoff_branch_scoping_needs_human_and_explicit_pickup(sift_env):
     brief = svc.get_briefing(ws, agent_id="opencode")
     assert brief["counts"]["has_open_handoff"] is True
     assert brief["counts"]["other_open_handoffs_count"] == 1
+    assert "canonical_docs" in brief
+    assert brief["canonical_docs"]["home"]["path"] == "planning/Home.md"
 
     # Explicit handoff_id pickup only marks the targeted handoff picked_up
     picked_exact = svc.get_latest_handoff(

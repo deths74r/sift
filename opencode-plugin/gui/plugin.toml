@@ -1,0 +1,7 @@
+id = "sift-coop"
+name = "Sift & Coop"
+version = "0.1.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Read-only Sift status and planning/ vault panel with clickable Markdown docs and prompt buttons."
+capabilities = ["process"]

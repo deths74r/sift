@@ -12,6 +12,7 @@ from pathlib import Path
 from coop.checker import run_check
 from coop.cli import main as coop_main
 from coop.manifest import ManifestError, load_manifest
+from coop.migrate import run_migrate_layout
 from coop.triage import run_triage, verify_ledger
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -309,3 +310,101 @@ def test_universal_coop_skill_templates_exist():
         assert path.is_file(), f"Missing {path}"
         text = path.read_text(encoding="utf-8")
         assert f"name: {skill}" in text
+
+
+def test_migrate_layout_renames_strips_adr_preserves_archive_and_blocks_dirty_or_collisions(tmp_path):
+    def git(*args: str) -> str:
+        res = subprocess.run(["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True)
+        return res.stdout.strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@local")
+    git("config", "commit.gpgsign", "false")
+
+    (tmp_path / ".coop.toml").write_text(
+        'version = 1\nvault = "planning"\nsift = true\n\n'
+        "[paths]\n"
+        'home = "00-Home.md"\n'
+        'decisions = "03-Decisions"\n'
+        'decisions_index = "03-Decisions/ADR-000-Index.md"\n'
+        'archive = "99-Archive"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "planning" / "03-Decisions").mkdir(parents=True)
+    (tmp_path / "planning" / "04-Research").mkdir(parents=True)
+    (tmp_path / "planning" / "99-Archive").mkdir(parents=True)
+
+    (tmp_path / "planning" / "00-Home.md").write_text(
+        "# Home\n\nSee [[ADR-000-Index]], [[ADR-014-keep-pure]], and [Research](04-Research/dsp-study.md#top).\n"
+        "Per ADR-014, keep core pure.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "planning" / "03-Decisions" / "ADR-000-Index.md").write_text(
+        "# Decisions\n\n- [[ADR-014-keep-pure]]\n", encoding="utf-8"
+    )
+    (tmp_path / "planning" / "03-Decisions" / "ADR-014-keep-pure.md").write_text(
+        "---\nstatus: accepted\n---\n\n# Keep Core Pure\n", encoding="utf-8"
+    )
+    (tmp_path / "planning" / "04-Research" / "dsp-study.md").write_text(
+        "# DSP Study\n\nBack to [[00-Home]].\n", encoding="utf-8"
+    )
+    arch_orig_text = "# Old Archived\n\nDo not rewrite [[ADR-014-keep-pure]] here!\n"
+    (tmp_path / "planning" / "99-Archive" / "old-plan.md").write_text(arch_orig_text, encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Start at planning/00-Home.md and planning/03-Decisions/ADR-000-Index.md.\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "legacy layout")
+
+    # Dirty tree must be refused on --apply
+    (tmp_path / "AGENTS.md").write_text("dirty\n", encoding="utf-8")
+    refused = run_migrate_layout(tmp_path, apply=True)
+    assert refused["status"] == "FAIL"
+    assert "dirty" in refused["error"].lower()
+    git("checkout", "--", "AGENTS.md")
+
+    # Dry-run succeeds and flags bare prose mention
+    dry = run_migrate_layout(tmp_path, apply=False)
+    assert dry["status"] == "PASS", dry
+    assert dry["dry_run"] is True
+    assert any("bare mention 'ADR-014'" in f for f in dry["bare_prose_flags"])
+
+    # Apply performs git mv, rewrites links to [[slug|ADR-NNN]], injects YAML alias, preserves archive verbatim!
+    applied = run_migrate_layout(tmp_path, apply=True)
+    assert applied["status"] == "PASS", applied
+    assert (tmp_path / "planning" / "Home.md").is_file()
+    assert (tmp_path / "planning" / "Decisions.md").is_file()
+    assert (tmp_path / "planning" / "decisions" / "keep-pure.md").is_file()
+    assert (tmp_path / "planning" / "research" / "dsp-study.md").is_file()
+    assert (tmp_path / "planning" / "archive" / "old-plan.md").is_file()
+
+    home_txt = (tmp_path / "planning" / "Home.md").read_text(encoding="utf-8")
+    assert "[[Decisions]]" in home_txt
+    assert "[[keep-pure|ADR-014]]" in home_txt
+    assert "(research/dsp-study.md#top)" in home_txt
+    assert "aliases:" in (tmp_path / "planning" / "decisions" / "keep-pure.md").read_text(encoding="utf-8")
+    assert "ADR-014" in (tmp_path / "planning" / "decisions" / "keep-pure.md").read_text(encoding="utf-8")
+    assert "planning/Home.md" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "planning/Decisions.md" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    # Archived file bytes MUST remain strictly untouched!
+    assert (tmp_path / "planning" / "archive" / "old-plan.md").read_text(encoding="utf-8") == arch_orig_text
+    # Obsolete [paths] section dropped from .coop.toml
+    assert "[paths]" not in (tmp_path / ".coop.toml").read_text(encoding="utf-8")
+
+    # Collision check: two ADRs stripping to the same slug must fail cleanly without moving anything
+    coll = tmp_path / "coll"
+    coll.mkdir()
+    def git_c(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=coll, capture_output=True, text=True, check=True)
+    git_c("init", "-b", "main")
+    git_c("config", "user.name", "Test")
+    git_c("config", "user.email", "test@local")
+    git_c("config", "commit.gpgsign", "false")
+    (coll / "planning" / "03-Decisions").mkdir(parents=True)
+    (coll / "planning" / "03-Decisions" / "ADR-001-same.md").write_text("# 1\n", encoding="utf-8")
+    (coll / "planning" / "03-Decisions" / "ADR-002-same.md").write_text("# 2\n", encoding="utf-8")
+    git_c("add", ".")
+    git_c("commit", "-m", "collision")
+    coll_res = run_migrate_layout(coll, apply=True)
+    assert coll_res["status"] == "FAIL"
+    assert coll_res["collisions"]
+
